@@ -1,10 +1,12 @@
 """Source snapshots and file contracts shared by generation and evaluation."""
 import hashlib
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
+import tokenize
 
 
 class ArtifactIntegrityError(RuntimeError):
@@ -17,6 +19,32 @@ class ResponseFormatError(ValueError):
 
 BLOCK = re.compile(r'<file\s+path="([^"\n]+)">\n?(.*?)</file>|<delete\s+path="([^"\n]+)"\s*/>', re.DOTALL)
 FENCE = re.compile(r'^```[\w-]*\n(.*?)\n?```\s*$', re.DOTALL)
+PATCH = re.compile(r'(?m)^\s*(?:@@(?:\s.*)?|diff --git .+|\*\*\* (?:Begin Patch|Update File:.*|Add File:.*|Delete File:.*))\s*$|^--- [^\n]+\n\+\+\+ [^\n]+')
+
+
+def reject_patch(path, content):
+    if not PATCH.search(content):
+        return
+    if path.endswith('.py'):
+        lines = content.splitlines(keepends=True)
+        def mask(start, end):
+            for row in range(start[0] - 1, min(end[0], len(lines))):
+                first = start[1] if row == start[0] - 1 else 0
+                last = end[1] if row == end[0] - 1 else len(lines[row])
+                lines[row] = lines[row][:first] + ''.join(
+                    char if char in '\r\n' else ' ' for char in lines[row][first:last]) + lines[row][last:]
+        try:
+            for token in tokenize.generate_tokens(io.StringIO(content).readline):
+                if token.type in (tokenize.STRING, tokenize.COMMENT):
+                    mask(token.start, token.end)
+        except tokenize.TokenError as error:
+            if 'multi-line string' in str(error.args[0]):
+                mask(error.args[1], (len(lines), len(lines[-1])))
+        except (IndentationError, SyntaxError):
+            pass
+        if not PATCH.search(''.join(lines)):
+            return  # Even syntactically invalid Python may contain legitimate patch strings.
+    raise ResponseFormatError(f'Patch/diff content is not a complete file: {path}. Return its complete contents.')
 
 
 def _safe_path(value, protected_paths):
@@ -64,6 +92,7 @@ def parse_changes(response: str, *, current_files: dict, protected_paths: set[st
             raise ResponseFormatError(f'Nested file/delete markers or an unclosed file block: {path}')
         fence = FENCE.fullmatch(content.strip())
         updates[path] = fence.group(1) + '\n' if fence else content
+        reject_patch(path, updates[path])
     result = {'updates': updates, 'deletes': deletes}
     _validate_changes(result, current_files, protected_paths)
     return result
@@ -103,8 +132,12 @@ def write_json(path: Path, value) -> None:
 def read_generated_files(run_dir: Path, protected_paths: set[str]) -> dict[str, str]:
     source = Path(run_dir) / 'src'
     hashes = snapshot_hashes(source)  # Reject symlinks before reading any content.
-    return {'src/' + name: (source / name).read_text(encoding='utf-8')
-            for name in hashes if 'src/' + name not in protected_paths}
+    files = {}
+    for name in hashes:
+        if 'src/' + name not in protected_paths:
+            with (source / name).open(encoding='utf-8', newline='') as stream:
+                files['src/' + name] = stream.read()
+    return files
 
 
 def publish_revision(run_dir: Path, round_dir: Path, changes: dict, protected_paths: set[str]) -> dict:
@@ -144,3 +177,17 @@ def publish_revision(run_dir: Path, round_dir: Path, changes: dict, protected_pa
     changed = ['src/' + name for name in sorted(set(before) | set(after))
                if before.get(name) != after.get(name)]
     return {'source_hashes': after, 'source_hash': source_digest(after), 'changed_paths': changed}
+
+
+def restore_revision(run_dir, best_dir, restore_dir, protected_paths, expected_hashes):
+    """Restore only a verified saved candidate, preserving the rejected candidate."""
+    if snapshot_hashes(Path(best_dir) / 'src') != expected_hashes:
+        raise ArtifactIntegrityError('Best revision snapshot changed before rollback')
+    current = read_generated_files(run_dir, protected_paths)
+    best = read_generated_files(best_dir, protected_paths)
+    restored = publish_revision(run_dir, restore_dir,
+                                {'updates': best, 'deletes': sorted(set(current) - set(best))},
+                                protected_paths)
+    if restored['source_hashes'] != expected_hashes:
+        raise ArtifactIntegrityError('Restored source does not match the best validation')
+    return restored

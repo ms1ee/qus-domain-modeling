@@ -6,15 +6,18 @@ from pathlib import Path
 import shutil
 import sys
 import time
+from collections import Counter
 
 from llm import request_completion
 from artifacts import (ArtifactIntegrityError, ResponseFormatError, parse_changes,
                        publish_revision, read_generated_files, snapshot_hashes,
-                       source_digest, write_json)
+                       source_digest, write_json, restore_revision)
 from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report
 from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level
+from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
+                       validate_response_retries, usage_totals, execution_counts)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
 import evaluate as evaluation
@@ -46,9 +49,14 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
               or r.get('usage') is not None]
     if 'modeling_seconds' in state:
         usages.insert(0, state.get('modeling_usage') or {})
-    for key in ('input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens', 'http_attempts', 'retries'):
-        counts = [usage.get(key) for usage in usages]
-        state[key] = sum(counts) if all(count is not None for count in counts) else None
+    state.update(usage_totals(usages))
+    state.update(execution_counts(entries, 'modeling_seconds' in state))
+    state['failure_counts'] = validation.get('failure_counts', {}) if validation else None
+    failures = Counter()
+    for entry in entries:
+        if entry.get('evaluation_executed'):
+            failures.update(entry.get('failure_counts', {}))
+    state['evaluation_failure_counts'] = dict(failures)
     state['llm_seconds'] = state.get('modeling_seconds', 0) + sum(r.get('llm_seconds') or 0 for r in entries)
     state['validation_seconds'] = sum(r.get('validation_seconds') or 0 for r in entries)
     state['elapsed_seconds'] = (datetime.now(timezone.utc) - datetime.fromisoformat(state['started_at'])).total_seconds()
@@ -57,7 +65,7 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
              'files': ['src/' + name for name in hashes], 'status': status,
              'totals': {key: state[key] for key in ('input_tokens', 'output_tokens', 'reasoning_tokens',
                                                    'cache_read_tokens', 'http_attempts', 'retries',
-                                                   'llm_seconds', 'validation_seconds')}}
+                                                   'llm_seconds', 'validation_seconds', *USAGE_FIELDS, *COUNTER_FIELDS)}}
     if state.get('modeling_usage') is not None:
         usage['modeling'] = state['modeling_usage']
     write_json(run_dir / 'usage.json', usage)
@@ -66,7 +74,8 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
         result = {**validation, **{key: state[key] for key in ('status', 'repairs_used', 'first_pass_round',
                   'initial_passed', 'best_passed', 'final_passed', 'initial_round', 'best_round', 'final_round',
                   'llm_seconds', 'validation_seconds', 'input_tokens', 'output_tokens', 'reasoning_tokens',
-                  'http_attempts', 'retries')}}
+                  'http_attempts', 'retries', *USAGE_FIELDS, *COUNTER_FIELDS,
+                  'repair_policy', 'max_response_retries', 'last_attempt', 'evaluation_failure_counts')}}
         write_json(result_path, result)
     else:
         result_path.unlink(missing_ok=True)
@@ -77,15 +86,16 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
 
 
 def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: int = 10,
-              state: dict | None = None) -> dict:
+              state: dict | None = None, max_response_retries=DEFAULT_RESPONSE_RETRIES) -> dict:
     if not 0 <= max_repairs <= 30:
         raise ValueError('max_repairs must be between 0 and 30')
     feedback_level = validate_feedback_level(identity.get('feedback_level', DEFAULT_FEEDBACK_LEVEL))
+    validate_response_retries(max_response_retries)
     run_dir = Path(run_dir)
     benchmark = Path(evaluation.BENCHMARK_DIR) / identity['task']
     state = state if state is not None else create_state(
         run_dir, identity, max_repairs=max_repairs, inputs={'benchmark': snapshot_hashes(benchmark)},
-        settings=getattr(llm, 'settings', {}))
+        settings=getattr(llm, 'settings', {}), max_response_retries=max_response_retries)
     protected = set(fixed.get('provided_files', {}))
     validation, validation_round, feedback = None, None, None
     expected_source = {}
@@ -93,6 +103,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
     record = None
     phase = 'initializing'
     frozen = {}
+    best_validation, best_round = None, None
+    budget_round, response_retry = 0, 0
 
     def guard():
         if snapshot_hashes(benchmark) != expected_inputs or snapshot_hashes(run_dir / 'src') != expected_source:
@@ -114,11 +126,13 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                   for name in ('inputs.json', 'modeling.txt', 'modeling.json') if (run_dir / name).exists()}
         state['input_hashes']['fixed_artifacts'] = frozen
         write_json(run_dir / 'run.json', state)
-        for number in range(max_repairs + 1):
+        for number in range((max_repairs + 1) * (max_response_retries + 1)):
             started = time.monotonic()
             directory = run_dir / 'rounds' / f'{number:03d}'
             directory.mkdir(parents=True)
-            record = {'round': number, 'phase': 'preparing_input', 'request_started_at': None,
+            record = {'round': number, 'budget_round': budget_round, 'response_retry': response_retry,
+                      'counts_as_repair': False, 'evaluation_executed': False,
+                      'phase': 'preparing_input', 'request_started_at': None,
                       'response_status': None, 'changed_paths': [], 'usage': None,
                       'source_hash': source_digest(expected_source), 'validation': validation,
                       'validation_round': validation_round, 'llm_seconds': 0, 'validation_seconds': 0}
@@ -127,7 +141,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             write_json(run_dir / 'run.json', state)
             guard()
             files = read_generated_files(run_dir, protected)
-            request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs}
+            request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs,
+                             'budget_round': budget_round, 'response_retry': response_retry}
             if hasattr(llm, 'runtime'):
                 packed = fit_prompt(request_fixed, files, validation, state['rounds'],
                                     preflight=llm.runtime.preflight, format_error=feedback,
@@ -146,7 +161,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             record.update(phase=phase, request_started_at=now())
             write_json(directory / 'record.json', record)
             write_json(run_dir / 'run.json', state)
-            print(f'  [Round {number}/{max_repairs}] requesting code', flush=True)
+            print(f'  [Attempt {number}; repair {budget_round}/{max_repairs}; retry {response_retry}/{max_response_retries}] requesting code', flush=True)
             call_started = time.monotonic()
             try:
                 response, usage = request_completion(llm, prompt, cache=identity['pipeline'] == 'direct')
@@ -161,7 +176,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             phase = 'applying'
             feedback = None
             if not response_complete(response, usage):
-                record['response_status'] = usage.get('response_status', 'incomplete')
+                record['response_status'] = usage.get('response_status') or ('empty_response' if not response.strip() else 'incomplete')
                 feedback = usage.get('response_feedback') or (
                     'The last response was empty or truncated. Return complete file blocks; no partial files were applied.')
             else:
@@ -201,6 +216,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     state['phase'] = phase
                     write_json(run_dir / 'run.json', state)
                     validation_started = time.monotonic()
+                    record['evaluation_executed'] = True
                     try:
                         validation = evaluation.evaluate_snapshot(run_dir, identity, directory)
                     finally:
@@ -209,18 +225,48 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 else:
                     feedback = 'The code is unchanged from the previous evaluated version. Diagnose the unresolved failures before another repair.'
             guard()
-            if validation is not None:
-                write_json(directory / 'validation.json', validation)
-                write_json(run_dir / 'result.json', validation)
+            candidate_validation, candidate_round = validation, validation_round
+            # Capture measured candidate evidence before any interruptible restoration/write.
+            record.update(validation=candidate_validation, validation_round=candidate_round)
+            if validation is not None and (best_validation is None or validation['passed'] > best_validation['passed']):
+                best_validation, best_round = validation, validation_round
+            if (record['response_status'] == 'complete' and validation is not None
+                    and best_validation is not None and validation['passed'] < best_validation['passed']):
+                record['rollback_attempted'] = True
+                restored = restore_revision(run_dir, run_dir / 'rounds' / f'{best_round:03d}',
+                                            directory / 'restored', protected, best_validation['source_hashes'])
+                expected_source = restored['source_hashes']
+                record['rollback_to_round'] = best_round
+                feedback = (f'The candidate scored {validation["passed"]}/{validation["total"]}, below the best '
+                            f'{best_validation["passed"]}/{best_validation["total"]}. CurrentCode was restored '
+                            f'to request {best_round}; LatestValidation describes that restored source.')
+                validation, validation_round = best_validation, best_round
+                print(f'  [Rollback] candidate {candidate_validation["passed"]} -> active {validation["passed"]}; best request {best_round}', flush=True)
+                guard()
             record.update(phase='evaluated' if validation is not None else 'response_rejected',
-                          validation=validation, validation_round=validation_round,
+                          validation=candidate_validation, validation_round=candidate_round,
+                          active_passed=validation['passed'] if validation else None,
+                          active_source_hash=source_digest(expected_source), active_validation_round=validation_round,
+                          counts_as_repair=budget_round > 0 and record['response_status'] not in EXEMPT_RESPONSES,
                           format_error=feedback, elapsed_seconds=time.monotonic() - started)
+            if validation is not None:
+                write_json(directory / 'validation.json', candidate_validation)
+                write_json(run_dir / 'result.json', validation)
             record_round(run_dir, state, record)
             if validation and validation['all_passed']:
                 return finish_trial(run_dir, state, 'passed', validation)
-            print(f'  [Round {number}/{max_repairs}] '
+            print(f'  [Attempt {number}; repairs {state["repairs_used"]}/{max_repairs}] '
                   f'{validation["passed"] if validation else "unknown"}/{state["total"]}; '
                   f'{record["response_status"]}', flush=True)
+            if record['response_status'] in EXEMPT_RESPONSES:
+                if response_retry >= max_response_retries:
+                    return finish_trial(run_dir, state, 'response_retry_limit', validation)
+                response_retry += 1
+            else:
+                budget_round += 1
+                response_retry = 0
+                if budget_round > max_repairs:
+                    break
         return finish_trial(run_dir, state, 'repair_limit', validation)
     except BaseException as error:
         if isinstance(error, KeyboardInterrupt):
@@ -237,11 +283,29 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             if getattr(error, 'request_usage', None) is not None:
                 record['usage'] = error.request_usage
                 write_json(directory / 'usage.json', error.request_usage)
-            record.update(phase=status, error=str(error), validation=validation,
-                          elapsed_seconds=time.monotonic() - started)
-            if validation and validation['source_hash'] != record['source_hash']:
+            # Candidate evidence and the currently installed source may differ after rollback.
+            # Select active validation by actual bytes, never by the last request number.
+            try:
+                current_digest = source_digest(snapshot_hashes(run_dir / 'src'))
+            except (OSError, ArtifactIntegrityError):
+                current_digest = None
+            choices = [(validation, validation_round), (best_validation, best_round),
+                       (record.get('validation'), record.get('validation_round'))]
+            validation, validation_round = next(
+                ((value, number) for value, number in choices if value is not None
+                 and value['source_hash'] == current_digest and status != 'integrity_error'), (None, None))
+            candidate = record.get('validation')
+            if candidate and candidate['source_hash'] != record['source_hash']:
                 record['validation'] = None
-            record['validation_round'] = validation_round if record['validation'] is not None else None
+                record['validation_round'] = None
+            if record.get('rollback_attempted') and validation is best_validation:
+                record['rollback_to_round'] = best_round
+            record.update(phase=status, error=str(error),
+                          active_passed=validation['passed'] if validation else None,
+                          active_source_hash=current_digest, active_validation_round=validation_round,
+                          counts_as_repair=budget_round > 0 and record.get('request_started_at') is not None
+                          and record.get('response_status') not in EXEMPT_RESPONSES,
+                          elapsed_seconds=time.monotonic() - started)
             record_round(run_dir, state, record)
         finish_trial(run_dir, state, status, validation, error)
         if isinstance(error, (KeyboardInterrupt, SystemExit)):

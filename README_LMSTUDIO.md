@@ -23,7 +23,8 @@ PRD를 읽어 Python 코드를 만들고, 저장소의 단위 테스트로 검�
 - 기본 피드백은 **1: 전체 통과 수만 전달**이며, 독립 반복의 seed는 **42 → 43 → 44**다.
 - 피드백 1·2·3 모두 **회차별 점수·변경 파일·동일 코드 반복 이력**을 전달한다.
   이력의 테스트 정보에도 선택한 피드백 수준을 적용한다.
-- 각 실험은 **최초 생성 1회 + 최대 수정 10회**이며, 채점 대상이 모두 통과하면 바로 끝난다.
+- 각 실험은 **최초 생성 + 최대 수정 10회**이며, 채점 대상이 모두 통과하면 바로 끝난다.
+  빈 응답·형식 오류는 수정 횟수에서 제외하고 같은 단계에서 최대 3회 추가 요청한다.
 - 이 점수는 저장소의 단위 테스트 채점 결과다. PRDBench 전체 공식 점수,
   CLI 인수 테스트, human inspection까지 완료했다는 뜻은 아니다.
 - 테스트의 원본 대비 변경·제외 항목과 해석상 한계는 [PROVENANCE](benchmark/PROVENANCE.md)를 참고한다.
@@ -262,17 +263,35 @@ PRD·도메인 모델·코드를 자르지 않고 `context_limit`으로 중단�
 커밋과 회차별 `prompt.txt`·`context.json`으로 구분한다. 변경 사항은 새 실험에서 적용한다.
 
 수정 요청은 변경할 파일의 **전체 내용**을 `<file path="src/...">...</file>`로 받아 적용한다.
-도메인 모델, 요구사항, 제공 데이터, 채점 테스트는 수정하지 않는다. 형식 오류, 빈 응답,
-잘린 응답, 동일 코드 응답도 수정 예산을 소비한다. 형식 오류는 코드를 적용하지 않으며,
-현재 코드 해시와 일치하는 이전 검증이 있으면 그 결과를 유지한다. 최고 점수 코드로
-자동 복구하지 않고 최신 코드에서 다음 수정을 계속한다.
+도메인 모델, 요구사항, 제공 데이터, 채점 테스트는 수정하지 않는다.
+`empty_response`와 `format_error`는 수정 예산을 소비하지 않고 현재 코드를 유지한다.
+`--max-response-retries 3`은 최초 생성/각 수정 단계에서 **최대 3회 추가 요청**을 뜻한다.
+즉 한 단계의 응답 요청은 최대 4회이며 모두 거부되면 `response_retry_limit`로 해당 실험을
+끝내고 다음 독립 실험으로 넘어간다. 잘린 응답·프로토콜 오류·도구 호출·동일 코드 응답은
+기존대로 예산을 소비한다. 이 별도 응답 재요청과 HTTP 통신 재시도는 서로 다른 개념이다.
+
+`<file>` 내부의 명백한 unified diff/patch (`@@`, `diff --git`, `*** Begin Patch`,
+`---`/`+++` 파일 헤더)는 `format_error`로 거부한다. Python 문자열·주석 안의 정상적인
+패치 예시는 보존한다. 실행기가 패치를 적용하거나 프로그램을 임의로 고치지는 않는다.
+일반 문법 오류를 적용 전에 거부하는 기능은 추가하지 않았다.
+
+새 후보의 점수가 이전 최고점보다 **엄격하게 낮으면** 검증된 최고점 코드로 복구한다.
+점수가 같으면 새 후보를 유지한다. 실패한 후보 코드와 평가 결과는 해당 요청 폴더에
+그대로 보존하고, 복구본은 그 아래 `restored/src/`에도 기록한다. 복구할 최고점 스냅샷의
+해시가 맞지 않으면 무결성 오류로 중단한다. 복구 자체는 새로운 모델 요청·평가가 아니다.
+다음 요청의 `CurrentCode`와 `LatestValidation`은 항상 복구 후 활성 상태를 가리킨다.
+모든 피드백 수준의 이력에 후보 점수, 복구 여부와 활성 점수를 구분해 전달하며,
+level 1에는 테스트 함수·오류 상세를 추가하지 않는다.
+
+이 정책은 `best-rollback-response-retries-v1`으로 manifest/run/summary에 기록한다.
+기존 실험은 다시 쓰지 않으며, 이전 정책의 결과와 같은 실험 조건으로 간주하지 않는다.
 
 완결된 응답에는 **두 모델에 동일한 자동 태그 정리**를 적용한다. Python 문자열 밖의
 독립된 `</parameter>`·`</invoke>` 줄을 제거하고, 닫히지 않은 파일 블록이 동일 경로로
 재출력된 경우 마지막 완결 내용을 사용한다. `documented-tags-v2`는 마지막 Python 파일 블록
 뒤에 남은 독립된 여분 `</file>` 줄도 제거한다. 파일·문자열 경계가 명확할 때만 적용하며,
 파일 사이의 태그나 다른 형식·경로 오류는 기존대로 거부한다.
-프로그램 로직을 대신 고치지 않으며, 추가 LLM 호출이나 수정 예산 변경은 없다.
+태그 정리 자체는 프로그램 로직을 대신 고치거나 추가 LLM 호출을 하지 않는다.
 원본 응답, 정리한 응답, 실제 적용 여부를 회차별로 남긴다. 자세한 범위는
 [태그 정리 규칙](eval/README.md)에 설명했다.
 
@@ -282,10 +301,12 @@ LM Studio가 생성 출력을 파싱하지 못한 경우에는 `protocol_error`�
 같은 모델 식별자의 서버 오류 로그로 확인된 HTTP 400/500에만 적용한다.
 빈 최종 답변은 `empty_response`, 제공하지 않은 도구 호출은 `unsupported_tool_call`로
 구분한다. `usage.json`의 `response_diagnostics`에는 최종 답변 길이와 추론 필드 이름·길이를
-기록한다. 추론이나 도구 호출 내용을 실행할 코드로 바꾸지 않는다. 이런 응답은 적용하지 않으며
-**최초 생성 + 최대 10회 수정 예산 안에서** 다음 수정을 요청한다. 빈 답변 때문에 별도의
-숨은 재생성 요청을 추가하지 않으며, 추가 시스템 지침이 빈 답변을 완전히 방지한다고 보장하지 않는다.
-서버가 토큰 사용량을 제공하지 않으면 `null`로 남긴다. 확인되지 않은 API 오류는
+기록한다. 추론이나 도구 호출 내용을 실행할 코드로 바꾸지 않는다. 빈 응답과 형식 오류는
+위의 공개된 별도 재요청 한도를 사용하며, 모든 요청의 입력·응답·시간·사용량을 남긴다.
+기본값에서 코드 요청의 이론상 상한은 `(1+10)×(1+3)=44회`이고,
+modeling은 도메인 모델 요청 1회가 별도다. 실제로는 통과 또는 연속 응답 거부로 일찍 끝날 수 있다.
+서버가 사용량을 제공하지 않으면 정확한 총계는 `null`로 유지하고,
+확인된 부분 합계와 미상 요청 수를 별도로 제공한다. 확인되지 않은 API 오류는
 기존 정책에 따라 재시도 또는 배치 중단하며, 모든 HTTP 400을 무시하지 않는다.
 
 각 독립 실험을 시작할 때 **새 식별자·새 인스턴스**로 모델을 로드하고, 종료 시 해당 인스턴스를 해제한다.
@@ -311,6 +332,7 @@ LM Studio가 생성 출력을 파싱하지 못한 경우에는 `protocol_error`�
 | `--prd NAME` | `vanilla` | `vanilla`, `unambiguous_defect`, `complete_defect`, `consistent_defect` 중 하나 |
 | `--iters N` | `3` | 모델·프로젝트·방식별 독립 실험 횟수. 1 이상 |
 | `--max-repairs N` | `10` | 최초 생성 이후 수정 요청 횟수. 0~30 |
+| `--max-response-retries N` | `3` | 빈 응답·형식 오류일 때 같은 초기/수정 단계의 추가 요청 한도. 0~10 |
 | `--feedback-level N` | `1` | 모델에게 보여 줄 테스트 피드백 수준: 1·2·3 |
 | `--seed-base N` | `42` | 독립 반복의 시작 seed. 반복마다 1 증가하며 모델·프로젝트·방식 간 같은 반복 번호에 같은 값 사용 |
 | `--run-name NAME` | 자동 생성 | 새 결과 폴더 이름. 같은 이름의 결과가 있으면 중단 |
@@ -460,7 +482,10 @@ output/
       └─ rounds/000/, 001/, ...        최초 생성과 수정 회차별 기록
 ```
 
-`rounds/000`은 최초 생성, `001`은 첫 수정이다. 각 회차에서 다음을 확인할 수 있다.
+`rounds/000`, `001`, ...은 **코드 요청 시도 번호**다. 빈 응답·형식 오류도 별도 폴더에
+남으므로 이제 폴더 번호와 수정 횟수는 다를 수 있다. `record.json`의 `budget_round`가
+0이면 초기 생성 단계, 1~10이면 해당 수정 단계이며 `response_retry`가 추가 요청 번호다.
+`counts_as_repair`는 수정 예산 차감 여부다. 각 요청에서 다음을 확인할 수 있다.
 
 | 파일 | 용도 |
 |---|---|
@@ -482,7 +507,9 @@ output/
 
 전체 `summary`는 모델 하나의 작업이 모두 끝나 집계하거나 배치가 종료·중단될 때 생성된다.
 실행 중에는 먼저 `run.log`, 개별 `run.json`과 `result.json`을 본다.
-집계의 `passed`는 **최종 점수**이며 `best_passed`와 다를 수 있다. CSV의 빈 점수 칸은 미측정이다.
+집계의 `passed`는 **최종 활성 코드의 점수**다. 새 정책의 정상 종료에서는 최고점보다
+낮은 후보를 복구하므로 `best_passed`와 같다. 과거 정책의 최종 점수는 최고점과 다를 수 있다.
+CSV의 빈 점수 칸은 미측정이다.
 서버가 제공하지 않은 토큰 통계도 0으로 추정하지 않고 `null`로 기록한다.
 개별 `run.json`의 `identity`, `result.json`, `summary.csv/json`에 `feedback_level`과 실제
 `seed`를 기록한다. 요청별 `usage.json`의 `settings`에도 `feedback_level`과 실제
@@ -495,11 +522,39 @@ sampling seed가 남으며, 도메인 모델 생성 요청과 실패한 API 요�
 | `running` | 생성·수정·검증 중 |
 | `passed` | 현재 채점 대상 명령 전체 통과. 다음 작업 진행 |
 | `repair_limit` | 수정 예산 소진, 미통과. 결과 저장 후 다음 작업 진행 |
+| `response_retry_limit` | 같은 초기/수정 단계의 빈 응답·형식 오류 재요청 한도 소진. 현재 결과를 저장하고 다음 작업 진행 |
 | `context_limit`, `api_error`, `modeling_error`, `validation_error`, `integrity_error` | 입력·API·모델링·평가기·무결성 문제. 배치 중단 |
 | `interrupted` | 종료 신호로 중단 |
 
 배치의 `completed`는 모든 작업을 처리했다는 뜻이며, 모든 프로젝트의 `passed`를 의미하지 않는다.
 skip, 테스트 수집 0건, import/수집 오류, timeout, 비정상 종료는 통과로 인정하지 않는다.
+
+새 `run.json`, `result.json`, `summary.csv/json`의 계측 필드는 다음과 같다.
+
+| 필드 | 의미 |
+|---|---|
+| `repairs_used` | 예산을 차감한 수정 단계 수. 최초 생성과 빈 응답·형식 오류 재요청 제외 |
+| `code_request_count` / `modeling_request_count` / `model_request_count` | 코드 요청 / 도메인 모델 요청 / 두 요청의 합계. HTTP 통신 재시도는 `http_attempts`로 별도 기록 |
+| `response_rejection_count` / `response_retry_count` | 적용하지 못한 응답 수 / 같은 단계의 추가 응답 요청 수 |
+| `code_change_count` | 후보 파일 내용이 실제 달라진 요청 수. 이후 복구한 후보도 포함; 복구 자체는 제외 |
+| `evaluation_count` / `rollback_count` | 실제 평가 실행 시도 수 / 최고점 복구 수. 같은 코드 결과 재사용은 평가로 세지 않음 |
+| `last_attempt` / `final_round` / `best_round` | 마지막 요청 번호 / 최종 활성 코드의 평가 요청 번호 / 최고점 요청 번호 |
+| `failure_counts` | 최종 활성 코드의 실패 원인별 채점 항목 수 |
+| `evaluation_failure_counts` | 실제 평가를 실행한 후보들의 실패 원인별 항목 수 누적. 복구·결과 재사용 중복 제외 |
+| `input_tokens`, `output_tokens`, `reasoning_tokens` | 모든 요청의 해당 사용량이 알려진 경우에만 정확한 합계. 하나라도 미상이면 `null` |
+| `*_tokens_known` / `*_tokens_missing_requests` | 확인된 부분 합계 / 해당 사용량 미상 요청 수. `null`을 0으로 합산하지 않음 |
+| `token_usage_complete` / `token_usage_missing_requests` / `usage_request_count` | 모든 입력·출력 사용량이 알려졌는지 / 입력·출력 중 하나라도 미상인 요청 수 / 사용량 집계 대상 요청 수 |
+
+`failure_counts`는 개별 pytest 실행 수가 아닌 **채점 항목 수** 기준이며, 실패 항목마다
+대표 원인 하나를 부여한다. 우선순위는 timeout → syntax_error → import_error →
+collection_error → runtime_error → assertion_failure → skipped → test_error → other_failure다.
+분류는 로그의 오류 문자열에 근거한 진단용이며 채점 결과를 바꾸지 않는다. 상세 원인은
+각 `validation.json`과 stdout/stderr에서 확인한다. 이 연구자용 집계가 level 1/2 프롬프트에
+추가되는 것은 아니다. 원인별 사전은 CSV에서 JSON 문자열로 제공한다.
+
+추론 토큰은 출력 토큰의 부분집합이므로 둘을 더하지 않는다. 토큰의 부분 합계는 실제 총량의
+하한이며, 도메인 모델 생성·거부된 코드 응답도 포함한다. 구버전 결과에 없는 새 필드는
+미상으로 유지하며, 구버전 원본 결과 파일을 새 정책으로 덮어쓰지 않는다.
 
 ## 8. 환경 변수와 문제 확인
 
@@ -525,7 +580,8 @@ skip, 테스트 수집 0건, import/수집 오류, timeout, 비정상 종료는 
 | SDK helper 오류 | `node` 설치, SDK 경로, LM Studio 서버와 인증 설정 |
 | runtime mismatch | 모델 키·양자화·로드 설정이 프로필과 일치하는지 확인 |
 | `format_error` 반복 | `response.txt`, `record.json`. 중복 파일, 남는 파일 태그, 미완성 블록 등 확인 |
-| `protocol_error`, `empty_response`, `unsupported_tool_call` 반복 | 회차 `usage.json`의 `response_feedback`·`api_error` 확인. 다음 수정 요청으로 이어지지만 수정 예산을 소모함 |
+| `protocol_error`, `unsupported_tool_call` 반복 | 회차 `usage.json`의 `response_feedback`·`api_error` 확인. 수정 예산을 소모함 |
+| `empty_response`, `format_error` 반복 | 수정 횟수는 차감하지 않지만 단계별 추가 요청 한도에 도달하면 `response_retry_limit`로 종료 |
 | 점수가 계속 같음 | 실패 지표와 실제 코드 변경을 확인. 동일 코드·형식 오류는 이전 검증을 유지할 수 있음 |
 | `context_limit` | `run.json`의 `error`와 회차 `record.json` 확인. `context.json`은 입력 구성에 성공한 회차에만 존재할 수 있음. 설정 변경은 실험 종료 후 새 실행으로 비교 |
 | `repair_limit` | 실행기 장애가 아니라 정해진 수정 예산 내 미통과 결과 |

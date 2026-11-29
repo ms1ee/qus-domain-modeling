@@ -49,7 +49,8 @@ def _history_view(history, mode, feedback_level):
         if not recent and mode == 'recent':
             continue
         keys = ('round', 'passed', 'total', 'changed_paths', 'response_status',
-                'repeat_of_round', 'validation_round')
+                'repeat_of_round', 'validation_round', 'budget_round', 'counts_as_repair',
+                'response_retry', 'rollback_to_round', 'active_passed', 'active_validation_round')
         row = {key: item.get(key) for key in keys}
         if feedback_level == 2:
             # History must not reveal error/skip/timeout details hidden by level 2.
@@ -68,6 +69,8 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
     validate_feedback_level(feedback_level)
     sections = [STATE_CODE_RULES,
                 f'Code request round {fixed.get("round", 0)}; repair limit {fixed.get("max_repairs", 10)}.',
+                f'Repair budget step {fixed.get("budget_round", fixed.get("round", 0))}; '
+                f'response retry {fixed.get("response_retry", 0)}. Step 0 is initial generation.',
                 '<PRD>\n' + fixed['prd'] + '\n</PRD>',
                 '<Interface>\n' + fixed['interface'] + '\n</Interface>']
     if fixed.get('domain_model'):

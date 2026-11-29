@@ -138,7 +138,8 @@ def test_rejected_cleanup_cannot_change_current_code_or_reuse_score_as_new(tiny_
     raw = block('def add(a,b): return a+b\n</invoke>\n') + block('bad\n', 'src/subway_data.json')
     model = FakeLLM([BAD, raw])
     directory, state = execute(model, tmp_path, budget=1)
-    assert state['status'] == 'repair_limit' and state['final_passed'] == 0
+    assert state['status'] == 'response_retry_limit' and state['final_passed'] == 0
+    assert state['repairs_used'] == 0
     assert (directory / 'src/calculator.py').read_text() == 'def add(a,b): return 0\n'
     record = json.loads((directory / 'rounds/001/record.json').read_text())
     assert record['response_status'] == 'format_error' and record['validation_round'] == 0

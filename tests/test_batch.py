@@ -378,6 +378,32 @@ def test_repair_limit_continues_all_jobs_with_independent_iterations(batch_repo,
     assert all(json.loads(p.read_text())['max_repairs'] == 0 for p in states)
 
 
+def test_response_retry_limit_continues_next_trials_and_exports_counters(batch_repo, endpoint):
+    repo, env = batch_repo
+    with endpoint([(200, completion(''))]) as (url, requests):
+        env['LMSTUDIO_API_BASE'] = url
+        result = execute(repo, env, '--models', 'gpt-oss-20b', '--projects', '37', '44',
+                         '--pipeline', 'direct', '--iters', '1', '--max-response-retries', '1')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(requests) == 4
+    batch = repo / 'output/batches/fixture'
+    manifest = json.loads((batch / 'manifest.json').read_text())
+    assert manifest['max_response_retries'] == 1
+    assert manifest['repair_policy'] == 'best-rollback-response-retries-v1'
+    rows = json.loads((batch / 'summary.json').read_text())
+    assert len(rows) == 2 and all(r['status'] == 'response_retry_limit' for r in rows)
+    assert all(r['repairs_used'] == 0 and r['code_request_count'] == 2 for r in rows)
+    assert all(r['response_retry_count'] == 1 and r['input_tokens_known'] == 200 for r in rows)
+
+
+@pytest.mark.parametrize('limit', [-1, 11])
+def test_response_retry_limit_validation_before_model_work(batch_repo, limit):
+    repo, env = batch_repo
+    result = execute(repo, env, '--max-response-retries', str(limit))
+    assert result.returncode != 0
+    assert not (repo / 'output').exists() and not Path(env['FIXTURE_EVENTS']).exists()
+
+
 def test_existing_result_folder_is_never_reused(batch_repo):
     repo, env = batch_repo
     existing = repo / 'output/Qwen3-Coder-30B/fixture'

@@ -92,19 +92,22 @@ def test_repair_cap_cannot_be_exceeded_through_python_entry_points(tiny_benchmar
 @pytest.mark.parametrize('invalid', ['', '<file path="src/calculator.py">partial',
     ('<file path="src/calculator.py">partial</file>', {'response_complete': False, 'stop_reason': 'max_tokens'}),
     '<file path="src/subway_data.json">overwrite</file>'])
-def test_invalid_response_consumes_round_without_publishing_partial_code(tiny_benchmark, tmp_path, invalid):
+def test_invalid_response_budget_and_no_partial_publication(tiny_benchmark, tmp_path, invalid):
     model = FakeLLM([BAD, invalid, GOOD])
     directory, state = execute(model, tmp_path, budget=2)
-    assert state['status'] == 'passed' and state['repairs_used'] == 2
+    # Only empty/format replies are exempt; incomplete output still spends a repair.
+    expected_repairs = 2 if isinstance(invalid, tuple) else 1
+    assert state['status'] == 'passed' and state['repairs_used'] == expected_repairs
     assert (directory / 'rounds/001/src/calculator.py').read_text().strip() == 'def add(a,b): return 0'
     assert 'partial' not in (directory / 'src/calculator.py').read_text()
-    assert json.loads((directory / 'rounds/001/record.json').read_text())['response_status'] in ('incomplete', 'format_error')
+    assert json.loads((directory / 'rounds/001/record.json').read_text())['response_status'] in ('empty_response', 'incomplete', 'format_error')
 
 
 def test_no_valid_response_has_unknown_scores(tiny_benchmark, tmp_path):
     model = FakeLLM([''])
     directory, state = execute(model, tmp_path, budget=2)
-    assert state['status'] == 'repair_limit' and len(model.prompts) == 3
+    assert state['status'] == 'response_retry_limit' and len(model.prompts) == 4
+    assert state['repairs_used'] == 0
     assert state['initial_passed'] is None and state['final_passed'] is None
     assert state['best_round'] is None and not (directory / 'result.json').exists()
     assert state['total'] == 1

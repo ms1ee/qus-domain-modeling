@@ -10,6 +10,7 @@ import hashlib
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
+from telemetry import COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
 
 
 class EvaluationInfrastructureError(RuntimeError):
@@ -218,6 +219,7 @@ def evaluate_snapshot(run_dir: Path, identity: dict, report_dir: Path) -> dict:
     result['passed'] = sum(v['status'] == 'pass' for v in result['items'].values())
     result['total'] = len(items)
     result['all_passed'] = result['passed'] == result['total']
+    result['failure_counts'] = failure_counts(result['items'])
     write_json(report_dir / 'validation.json', result)
     return result
 
@@ -235,6 +237,8 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'source_hash', 'llm_seconds', 'validation_seconds', 'elapsed_seconds',
                   'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens',
                   'http_attempts', 'retries', 'error']
+SUMMARY_FIELDS += list(COUNTER_FIELDS) + USAGE_FIELDS + [
+    'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
 
 
 def managed_result(run_dir):
@@ -266,7 +270,8 @@ def managed_result(run_dir):
                     or any(validation.get(key) != value for key, value in state['identity'].items())):
                 raise EvaluationIntegrityError('Saved validation does not describe this final trial')
             row.update(items=validation['items'], passed=validation['passed'],
-                       final_passed=validation['passed'], all_passed=validation['all_passed'])
+                       final_passed=validation['passed'], all_passed=validation['all_passed'],
+                       failure_counts=failure_counts(validation['items']))
         elif state.get('final_passed') is not None and state['status'] != 'running':
             raise EvaluationIntegrityError('The recorded final score has no validation artifact')
         if state['status'] == 'passed' and not row.get('all_passed'):
@@ -311,7 +316,9 @@ def summarize(outdir, results):
     with open(os.path.join(outdir, "summary.csv"), "w", newline="", encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS + metrics)
         w.writeheader()
-        w.writerows(rows)
+        w.writerows({key: json.dumps(value, ensure_ascii=False, sort_keys=True)
+                     if isinstance(value, (dict, list)) else value for key, value in row.items()}
+                    for row in rows)
 
     groups = defaultdict(list)
     for r in results:
@@ -352,7 +359,7 @@ def main():
         exit(1)
     print()
     summarize(outdir, results)
-    if any(r.get('status') not in ('passed', 'repair_limit', 'legacy_evaluation') for r in results):
+    if any(r.get('status') not in (*TERMINAL_RESULTS, 'legacy_evaluation') for r in results):
         raise SystemExit(1)
 
 

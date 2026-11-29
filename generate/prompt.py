@@ -59,6 +59,8 @@ The supplied tests, requirements, domain model and provided data are immutable. 
 The CurrentCode section is the complete CURRENT generated source, not a suggestion or an old conversation.
 RepairHistory records prior attempts in this trial. Use their changed files, scores and repeated revisions to avoid resubmitting unchanged failing code.
 repeat_of_round identifies an earlier identical applied source; validation_round identifies the evaluation behind the score. Rejected or unchanged responses may retain an earlier score without a new test run. Null scores mean unmeasured.
+History round numbers identify requests; budget_round identifies the initial generation (0) or charged repair. Empty/format responses retry the same budget step.
+History passed is the submitted candidate's score. If rollback_to_round is present, a lower-scoring candidate was discarded from current state; active_passed and active_validation_round describe the restored code. CurrentCode and LatestValidation always describe the active revision. Equal-scoring new revisions are retained.
 Use the observed validation failures to diagnose the cause and repair the implementation. Do not claim success without executable code.
 On the initial request, produce the complete program. On a repair request, return only changed/new files, with their COMPLETE contents.
 Use <file path="src/path/to/file.py">file content</file> for each file.

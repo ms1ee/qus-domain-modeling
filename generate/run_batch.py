@@ -23,6 +23,7 @@ from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, seed_schedule, validate_feedback_level
+from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 
 ROOT = Path(ROOT_DIR)
 LOCAL_MODELS = ['Qwen3-Coder-30B', 'gpt-oss-20b']
@@ -165,7 +166,8 @@ def validate_prd_inputs(plan):
 
 def execute(plan):
     plan = {**plan, 'feedback_level': validate_feedback_level(plan.get('feedback_level', DEFAULT_FEEDBACK_LEVEL)),
-            'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE)}
+            'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE),
+            'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
     batch = ROOT / 'output/batches' / plan['run_name']
@@ -182,6 +184,7 @@ def execute(plan):
         save_json(batch / 'manifest.json', {**plan, 'started_at': timestamp(),
                   'model_reload_policy': 'per_trial',
                   'tag_cleanup_policy': TAG_CLEANUP_POLICY,
+                  'repair_policy': POLICY,
                   'output_contract': {'policy': OUTPUT_CONTRACT_POLICY, 'system_prompt': SYSTEM_PROMPT},
                   'python': sys.executable, 'commit': commit.stdout.strip() if commit.returncode == 0 else None,
                   'working_tree_dirty': bool(dirty.stdout) if dirty.returncode == 0 else None,
@@ -230,6 +233,7 @@ def execute(plan):
                                                model, task, plan['prd'], str(plan['iters']), plan['run_name'],
                                                '--iteration-index', str(iteration),
                                                '--max-repairs', str(plan.get('max_repairs', 10)),
+                                               '--max-response-retries', str(plan['max_response_retries']),
                                                '--feedback-level', str(plan['feedback_level']),
                                                '--seed-base', str(plan['seed_base'])]
                                     if pipeline == 'modeling':
@@ -286,6 +290,8 @@ def main(argv=None):
     parser.add_argument('--iters', type=int, default=3, help='Iterations per project/pipeline (default: 3)')
     parser.add_argument('--max-repairs', type=int, default=10,
                         help='Repair requests after initial generation per trial (default: 10; 0 allowed)')
+    parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
+                        help='Additional empty/format retries per budget step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=(1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
                         help='1: score (default); 2: score and item outcomes; 3: detailed failures; all include level-filtered repair history')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
@@ -300,6 +306,10 @@ def main(argv=None):
     if not 0 <= args.max_repairs <= 30:
         parser.error('--max-repairs must be between 0 and 30')
     try:
+        validate_response_retries(args.max_response_retries)
+    except ValueError as error:
+        parser.error(str(error))
+    try:
         seeds = seed_schedule(args.seed_base, args.iters)
     except ValueError as error:
         parser.error(str(error))
@@ -310,6 +320,7 @@ def main(argv=None):
     plan = {'run_name': name, 'models': args.models, 'projects': args.projects,
             'pipelines': ['direct', 'modeling'] if args.pipeline == 'both' else [args.pipeline],
             'iters': args.iters, 'prd': args.prd, 'max_repairs': args.max_repairs,
+            'max_response_retries': args.max_response_retries,
             'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds}
     if args.dry_run:
         try:

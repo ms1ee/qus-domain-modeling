@@ -11,6 +11,7 @@ from session import create_state
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
 from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, iteration_seed, seed_schedule, validate_feedback_level
+from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
@@ -47,10 +48,11 @@ def extract_files(response):
 
 
 def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
-             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None):
+             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES):
     validate_feedback_level(feedback_level)
     if not 0 <= max_repairs <= 30:
         raise ValueError('max_repairs must be between 0 and 30')
+    validate_response_retries(max_response_retries)
     run_dir = Path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise FileExistsError(f'Trial directory is not empty; use a new run name: {run_dir}')
@@ -65,7 +67,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
                 'iter': nth, 'feedback_level': feedback_level, 'seed': seed,
                 'model': getattr(llm, 'model_name', getattr(llm, 'model_id', type(llm).__name__))}
     state = create_state(run_dir, identity, max_repairs=max_repairs, inputs={'benchmark': inputs},
-                         settings=getattr(llm, 'settings', {}))
+                         settings=getattr(llm, 'settings', {}), max_response_retries=max_response_retries)
     try:
         evaluation.ensure_test_runner()
         provided = benchmark / 'src'
@@ -116,7 +118,8 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         return state
-    return run_trial(llm, identity=identity, fixed=fixed, run_dir=run_dir, max_repairs=max_repairs, state=state)
+    return run_trial(llm, identity=identity, fixed=fixed, run_dir=run_dir, max_repairs=max_repairs, state=state,
+                     max_response_retries=max_response_retries)
 
 
 def log_gen_info(outdir, args, llm):
@@ -137,6 +140,8 @@ def log_gen_info(outdir, args, llm):
             f.write("Selected iteration index: %d\n" % args.iteration_index)
         f.write("Start Time: %d\n" % int(time.time()))
         f.write("Max repairs after initial generation: %d\n" % getattr(args, 'max_repairs', 10))
+        f.write("Repair policy: %s; additional response retries per step: %d\n" %
+                (POLICY, getattr(args, 'max_response_retries', DEFAULT_RESPONSE_RETRIES)))
         f.write("Feedback level: %d\n" % getattr(args, 'feedback_level', DEFAULT_FEEDBACK_LEVEL))
         if isinstance(llm, LMStudio):
             base = getattr(args, 'seed_base', None)
@@ -156,6 +161,8 @@ def main():
                         help='Run only this zero-based iteration from iters; preserve its index and seed')
     parser.add_argument("--modeling", action="store_true", help="PRD -> Modeling -> Code")
     parser.add_argument('--max-repairs', type=int, default=10, help='Repair requests after initial generation (default: 10)')
+    parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
+                        help='Additional empty/format response retries per repair step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=(1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
                         help='1: score (default); 2: score and item outcomes; 3: detailed failures; all include level-filtered repair history')
     parser.add_argument('--seed-base', type=int,
@@ -163,6 +170,10 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.max_repairs <= 30 or args.iters < 1:
         parser.error('--max-repairs must be between 0 and 30 and iters must be positive')
+    try:
+        validate_response_retries(args.max_response_retries)
+    except ValueError as error:
+        parser.error(str(error))
     if args.iteration_index is not None and not 0 <= args.iteration_index < args.iters:
         parser.error('--iteration-index must be between 0 and iters - 1')
     local = MODELS[args.model][0] == 'lmstudio'
@@ -195,8 +206,10 @@ def main():
         state_path = Path(run_dir) / 'run.json'
         if state_path.exists():
             previous = json.loads(state_path.read_text())
-            if (previous['status'] in ('passed', 'repair_limit')
+            if (previous['status'] in TERMINAL_RESULTS
                     and previous['max_repairs'] == args.max_repairs
+                    and previous.get('repair_policy') == POLICY
+                    and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
                     and previous['identity'].get('seed') == seeds[i]
                     and evaluation.managed_result(run_dir)['status'] == previous['status']):
@@ -217,8 +230,9 @@ def main():
     for i, run_dir in pending:
         print("[*] Generating %s" % run_dir)
         state = run_once(llm, args.task, prd, args.modeling, run_dir, max_repairs=args.max_repairs,
-                         prd_name=args.prd, nth=i, feedback_level=args.feedback_level, seed=seeds[i])
-        if state['status'] not in ('passed', 'repair_limit'):
+                         prd_name=args.prd, nth=i, feedback_level=args.feedback_level, seed=seeds[i],
+                         max_response_retries=args.max_response_retries)
+        if state['status'] not in TERMINAL_RESULTS:
             raise SystemExit(1)
 
     print("All generations done!")
