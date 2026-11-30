@@ -189,7 +189,7 @@ def test_failed_evaluation_of_new_code_does_not_claim_an_older_evaluation(
     assert record['validation'] is None and record['validation_round'] is None
 
 
-@pytest.mark.parametrize('level', [0, 4, True, '1'])
+@pytest.mark.parametrize('level', [-1, 4, True, '1'])
 def test_invalid_feedback_rejected_before_creating_trial(level, tiny_benchmark, tmp_path):
     from generate import run_once
     model = FakeLLM([GOOD])

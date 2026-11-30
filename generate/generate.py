@@ -10,7 +10,7 @@ from artifacts import snapshot_hashes, write_json, ArtifactIntegrityError, sourc
 from session import create_state
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
-from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, iteration_seed, seed_schedule, validate_feedback_level
+from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, iteration_seed, seed_schedule, effective_max_repairs
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -49,9 +49,7 @@ def extract_files(response):
 
 def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
              feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES):
-    validate_feedback_level(feedback_level)
-    if not 0 <= max_repairs <= 30:
-        raise ValueError('max_repairs must be between 0 and 30')
+    max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
     run_dir = Path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
@@ -160,11 +158,13 @@ def main():
     parser.add_argument('--iteration-index', type=int,
                         help='Run only this zero-based iteration from iters; preserve its index and seed')
     parser.add_argument("--modeling", action="store_true", help="PRD -> Modeling -> Code")
-    parser.add_argument('--max-repairs', type=int, default=10, help='Repair requests after initial generation (default: 10)')
+    parser.add_argument('--max-repairs', type=int, default=10,
+                        help='Repair requests after initial generation (default: 10; forced to 0 at feedback level 0)')
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format response retries per repair step (default: 3; 0..10)')
-    parser.add_argument('--feedback-level', type=int, choices=(1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
-                        help='1: score (default); 2: score and item outcomes; 3: detailed failures; all include level-filtered repair history')
+    parser.add_argument('--feedback-level', type=int, choices=(0, 1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
+                        help='0: initial evaluation only, keeping output retries; 1: score (default); '
+                             '2: score and item outcomes; 3: detailed failures; levels 1-3 include filtered repair history')
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
     args = parser.parse_args()
@@ -172,6 +172,7 @@ def main():
         parser.error('--max-repairs must be between 0 and 30 and iters must be positive')
     try:
         validate_response_retries(args.max_response_retries)
+        args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     if args.iteration_index is not None and not 0 <= args.iteration_index < args.iters:

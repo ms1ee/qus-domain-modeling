@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from artifacts import write_json
+from experiment import DEFAULT_FEEDBACK_LEVEL, effective_max_repairs
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from telemetry import POLICY, DEFAULT_RESPONSE_RETRIES, validate_response_retries, EXEMPT_RESPONSES
 
@@ -14,8 +15,7 @@ def now():
 
 def create_state(run_dir: Path, identity: dict, *, max_repairs: int, inputs: dict, settings: dict,
                  max_response_retries=DEFAULT_RESPONSE_RETRIES) -> dict:
-    if not 0 <= max_repairs <= 30:
-        raise ValueError('max_repairs must be between 0 and 30')
+    max_repairs = effective_max_repairs(max_repairs, identity.get('feedback_level', DEFAULT_FEEDBACK_LEVEL))
     run_dir = Path(run_dir)
     validate_response_retries(max_response_retries)
     if (run_dir / 'run.json').exists():

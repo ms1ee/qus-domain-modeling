@@ -22,7 +22,7 @@ from config import MODELS, ROOT_DIR
 from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
-from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, seed_schedule, validate_feedback_level
+from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, seed_schedule, validate_feedback_level, effective_max_repairs
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 
 ROOT = Path(ROOT_DIR)
@@ -168,6 +168,7 @@ def execute(plan):
     plan = {**plan, 'feedback_level': validate_feedback_level(plan.get('feedback_level', DEFAULT_FEEDBACK_LEVEL)),
             'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE),
             'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
+    plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
     batch = ROOT / 'output/batches' / plan['run_name']
@@ -289,11 +290,12 @@ def main(argv=None):
                         help='PRD variant for every selected project (default: vanilla)')
     parser.add_argument('--iters', type=int, default=3, help='Iterations per project/pipeline (default: 3)')
     parser.add_argument('--max-repairs', type=int, default=10,
-                        help='Repair requests after initial generation per trial (default: 10; 0 allowed)')
+                        help='Repair requests per trial (default: 10; forced to 0 at feedback level 0)')
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format retries per budget step (default: 3; 0..10)')
-    parser.add_argument('--feedback-level', type=int, choices=(1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
-                        help='1: score (default); 2: score and item outcomes; 3: detailed failures; all include level-filtered repair history')
+    parser.add_argument('--feedback-level', type=int, choices=(0, 1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
+                        help='0: initial evaluation only, keeping output retries; 1: score (default); '
+                             '2: score and item outcomes; 3: detailed failures; levels 1-3 include filtered repair history')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')
@@ -307,6 +309,7 @@ def main(argv=None):
         parser.error('--max-repairs must be between 0 and 30')
     try:
         validate_response_retries(args.max_response_retries)
+        args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     try:

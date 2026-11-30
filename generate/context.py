@@ -19,6 +19,8 @@ def _excerpt(text, limit):
 
 
 def _validation_view(validation, limit, level):
+    if level == 0:
+        return {'feedback_enabled': False}
     if validation is None:
         return {'evaluated': False, 'message': 'No valid test result yet.'}
     view = {key: validation.get(key) for key in ('passed', 'total')}
@@ -41,7 +43,7 @@ def _validation_view(validation, limit, level):
 
 
 def _history_view(history, mode, feedback_level):
-    if mode == 'none':
+    if feedback_level == 0 or mode == 'none':
         return []
     rows = []
     for index, item in enumerate(history):
@@ -91,7 +93,7 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
 def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[dict], *, preflight,
                format_error: str | None = None, feedback_level=DEFAULT_FEEDBACK_LEVEL) -> dict:
     validate_feedback_level(feedback_level)
-    policies = [('full', 6000), ('recent', 6000), ('none', 6000)]
+    policies = [('none', 6000)] if feedback_level == 0 else [('full', 6000), ('recent', 6000), ('none', 6000)]
     if feedback_level == 3 or format_error:
         policies.extend([('none', 1500), ('none', 400)])
     for mode, chars in policies:
@@ -102,9 +104,9 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
         budget = context - fixed.get('output_reserve_tokens', 8192) - fixed.get('template_margin_tokens', 1024)
         if measured['tokens'] <= budget:
             omissions = []
-            if mode != 'full':
+            if feedback_level != 0 and mode != 'full':
                 omissions.append('older_history')
-            if mode == 'none':
+            if feedback_level != 0 and mode == 'none':
                 omissions.append('recent_history')
             if chars < 6000:
                 label = 'failure_excerpts' if feedback_level == 3 else 'response_feedback'

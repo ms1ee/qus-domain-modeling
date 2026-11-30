@@ -7,9 +7,17 @@ MAX_SEED = 2**32 - 2
 
 
 def validate_feedback_level(level):
-    if type(level) is not int or level not in (1, 2, 3):
-        raise ValueError('feedback_level must be 1, 2, or 3')
+    if type(level) is not int or level not in (0, 1, 2, 3):
+        raise ValueError('feedback_level must be 0, 1, 2, or 3')
     return level
+
+
+def effective_max_repairs(max_repairs, feedback_level):
+    """Level 0 allows output retries, but never test-directed code repair."""
+    validate_feedback_level(feedback_level)
+    if not 0 <= max_repairs <= 30:
+        raise ValueError('max_repairs must be between 0 and 30')
+    return 0 if feedback_level == 0 else max_repairs
 
 
 def iteration_seed(base, index):

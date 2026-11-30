@@ -182,7 +182,7 @@ def test_default_batch_uses_both_pipelines_three_seeds_and_score_feedback(batch_
     assert not (repo / 'output').exists() and not Path(env['FIXTURE_EVENTS']).exists()
 
 
-@pytest.mark.parametrize('args', [('--feedback-level', '0'), ('--feedback-level', '4'),
+@pytest.mark.parametrize('args', [('--feedback-level', '-1'), ('--feedback-level', '4'),
     ('--seed-base', '-1'), ('--seed-base', '4294967295'),
     ('--seed-base', '4294967294', '--iters', '2')])
 def test_invalid_conditions_fail_before_loading_or_creating_output(batch_repo, args):
