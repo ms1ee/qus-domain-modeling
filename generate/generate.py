@@ -58,6 +58,7 @@ def extract_files(response):
 
 
 def write_src(src, files, rejected, cleanup, task, log_dir):
+    os.makedirs(src, exist_ok=True)  # also when the response has no file block
     for path, content in files.items():
         write_file(os.path.join(os.path.dirname(src), path), content)
     # provided files (benchmark/<task>/src/, e.g. data) overwrite any generated copy
