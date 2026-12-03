@@ -50,3 +50,19 @@ The following domain model was derived from the PRD. Use it as a reference for t
 %s
 </DomainModel>
 """
+
+## Repair step (feedback level 1, 2): user turn after each scored round. %s: FEEDBACK_L1 or FEEDBACK_L2
+REPAIR_PROMPT = """The program was run against hidden unit tests.
+%s
+You will not get more information about the tests than this. Do not ask questions.
+Decide on the most likely cause and fix the program in this response.
+Output only the files you change, each with its complete content, in the same <file path="src/..."> format. Files you do not output are kept as they are.
+"""
+
+## Level 1: how many items passed
+FEEDBACK_L1 = "%d of %d test items passed."
+
+## Level 2: level 1 + the titles of the failed items (no ids: they are not PRD section numbers)
+FEEDBACK_L2 = """%d of %d test items passed.
+Failed test items:
+%s"""

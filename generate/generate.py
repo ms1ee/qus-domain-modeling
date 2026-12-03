@@ -5,6 +5,9 @@ from config import *
 from prompt import *
 from llm import make_llm
 
+sys.path.insert(0, os.path.join(ROOT_DIR, "eval"))
+import evaluate
+
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 FILE_BLOCK = re.compile(r'<file path="([^"]+)">\n?(.*?)</file>', re.DOTALL)
@@ -27,19 +30,97 @@ def parse_json(text):
         return None
 
 
+def clean_tags(path, content):
+    """Tag cleanup rules of eval/README.md. Returns (content, removed line count, replaced)."""
+    # a file block reopened after an unclosed first attempt: keep only the content after the reopen
+    reopen = '<file path="%s">' % path
+    replaced = reopen in content
+    if replaced:
+        content = content[content.rindex(reopen) + len(reopen):].lstrip("\n")
+    lines = content.split("\n")
+    kept = [l for l in lines if l.strip() not in ("</parameter>", "</invoke>")]
+    return "\n".join(kept), len(lines) - len(kept), replaced
+
+
 def extract_files(response):
-    files, rejected = {}, []
+    files, rejected, cleanup = {}, [], []
     for path, content in FILE_BLOCK.findall(response):
         norm = os.path.normpath(path.strip())
         if os.path.isabs(norm) or norm.startswith("..") or not norm.startswith("src" + os.sep):
             rejected.append(path)
             continue
+        content, removed, replaced = clean_tags(path, content)
+        if removed or replaced:
+            cleanup.append("%s: removed %d line(s)%s" % (norm, removed, ", replaced" if replaced else ""))
         m = FENCE.match(content.strip())
         files[norm] = m.group(1) + "\n" if m else content
-    return files, rejected
+    return files, rejected, cleanup
 
 
-def run_once(llm, task, prd, use_modeling, run_dir):
+def write_src(src, files, rejected, cleanup, task, log_dir):
+    for path, content in files.items():
+        write_file(os.path.join(os.path.dirname(src), path), content)
+    # provided files (benchmark/<task>/src/, e.g. data) overwrite any generated copy
+    provided = os.path.join(BENCHMARK_DIR, task, "src")
+    if os.path.isdir(provided):
+        shutil.copytree(provided, src, dirs_exist_ok=True)
+    if cleanup:
+        write_file(os.path.join(log_dir, "tag_cleanup.txt"), "\n".join(cleanup) + "\n")
+    print("  [*] Wrote %d file(s) under src/%s%s"
+          % (len(files), ", rejected %s" % rejected if rejected else "",
+             ", tag cleanup in %d file(s)" % len(cleanup) if cleanup else ""))
+
+
+def feedback_text(score, level):
+    if level == 1:
+        return FEEDBACK_L1 % (score["passed"], score["total"])
+    failed = ["- " + item["title"] for item in score["items"].values() if item["status"] != "pass"]
+    return FEEDBACK_L2 % (score["passed"], score["total"], "\n".join(failed))
+
+
+def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usage):
+    """Generate, score, and send the score back as a new user turn, up to max_repairs times."""
+    messages = [{"role": "user", "content": codegen_prompt}]
+    usage["repairs"], scores, src = [], [], None
+    for n in range(max_repairs + 1):
+        round_dir = os.path.join(run_dir, "rounds", "%02d" % n)
+        if n > 0:
+            write_file(os.path.join(round_dir, "feedback.txt"), messages[-1]["content"])
+        print("  [*] %s (round %d)" % ("Code generation" if n == 0 else "Repair", n))
+        # the conversation prefix repeats in the next round, so always cache
+        response, u, assistant = llm.send(messages, cache=True)
+        messages.append(assistant)
+        write_file(os.path.join(round_dir, "response.txt"), response)
+        if n == 0:
+            write_file(os.path.join(run_dir, "codegen_response.txt"), response)
+
+        files, rejected, cleanup = extract_files(response)
+        prev, src = src, os.path.join(round_dir, "src")
+        if prev:  # files not in the response are kept
+            shutil.copytree(prev, src)
+        write_src(src, files, rejected, cleanup, meta["task"], round_dir)
+
+        score = evaluate.score_src(src, meta["task"])
+        with open(os.path.join(round_dir, evaluate.RESULT_NAME), "w") as f:
+            json.dump(score, f, indent=2)
+        scores.append(score)
+        u.update(files=sorted(files), rejected_paths=rejected, passed=score["passed"])
+        if n == 0:
+            usage["codegen"] = u
+        else:
+            usage["repairs"].append(u)
+        print("  [*] Round %d: passed %d/%d" % (n, score["passed"], score["total"]))
+        if score["passed"] == score["total"] or n == max_repairs:
+            break
+        messages.append({"role": "user",
+                         "content": REPAIR_PROMPT % feedback_text(score, meta["feedback"])})
+
+    shutil.copytree(src, os.path.join(run_dir, "src"))
+    evaluate.finalize_run(run_dir, meta, scores)
+
+
+def run_once(llm, meta, prd, use_modeling, run_dir, max_repairs):
+    task = meta["task"]
     usage = {}
     modeling_section = ""
     if use_modeling:
@@ -58,22 +139,17 @@ def run_once(llm, task, prd, use_modeling, run_dir):
             modeling_section = MODELING_SECTION % json.dumps(model, indent=2)
 
     codegen_prompt = CODEGEN_PROMPT % (prd, modeling_section, BENCHMARKS[task]["interface"])
-    print("  [*] Code generation")
-    # modeling: the domain model differs per iteration, so the prompt never repeats
-    response, usage["codegen"] = llm.chat(codegen_prompt, cache=not use_modeling)
-    write_file(os.path.join(run_dir, "codegen_response.txt"), response)
-
-    files, rejected = extract_files(response)
-    for path, content in files.items():
-        write_file(os.path.join(run_dir, path), content)
-    # provided files (benchmark/<task>/src/, e.g. data) overwrite any generated copy
-    provided = os.path.join(BENCHMARK_DIR, task, "src")
-    if os.path.isdir(provided):
-        shutil.copytree(provided, os.path.join(run_dir, "src"), dirs_exist_ok=True)
-    usage["files"] = sorted(files)
-    usage["rejected_paths"] = rejected
-    print("  [*] Wrote %d file(s) under src/%s"
-          % (len(files), ", rejected %s" % rejected if rejected else ""))
+    if meta["feedback"] > 0:
+        generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usage)
+    else:
+        print("  [*] Code generation")
+        # modeling: the domain model differs per iteration, so the prompt never repeats
+        response, usage["codegen"] = llm.chat(codegen_prompt, cache=not use_modeling)
+        write_file(os.path.join(run_dir, "codegen_response.txt"), response)
+        files, rejected, cleanup = extract_files(response)
+        write_src(os.path.join(run_dir, "src"), files, rejected, cleanup, task, run_dir)
+        usage["files"] = sorted(files)
+        usage["rejected_paths"] = rejected
     # usage.json marks a finished run
     write_file(os.path.join(run_dir, "usage.json"), json.dumps(usage, indent=2))
 
@@ -89,6 +165,8 @@ def log_gen_info(outdir, args):
         f.write("Effort: %s, Max tokens: %d\n" % (EFFORT, MAX_TOKENS))
         f.write("Task: %s, PRD: %s, Pipeline: %s, Iterations: %d\n"
                 % (args.task, args.prd, "modeling" if args.modeling else "direct", args.iters))
+        f.write("Feedback: %d, Max repairs: %d\n"
+                % (args.feedback, args.max_repairs if args.feedback else 0))
         f.write("Start Time: %d\n" % int(time.time()))
         f.write("Commit Hash: %s\n\n" % commit)
 
@@ -101,6 +179,9 @@ def main():
     parser.add_argument("iters", type=int)
     parser.add_argument("outdir", help="output/<model>/<outdir>")
     parser.add_argument("--modeling", action="store_true", help="PRD -> Modeling -> Code")
+    parser.add_argument("--feedback", type=int, choices=[0, 1, 2], default=0,
+                        help="test feedback: 0 none, 1 passed count, 2 + failed item titles")
+    parser.add_argument("--max-repairs", type=int, default=5, help="repair rounds (feedback 1, 2)")
     args = parser.parse_args()
 
     prd_path = os.path.join(BENCHMARK_DIR, args.task, "%s_PRD.md" % args.prd)
@@ -116,13 +197,20 @@ def main():
     log_gen_info(outdir, args)
 
     pipeline = "modeling" if args.modeling else "direct"
+    fb = "-fb%d" % args.feedback if args.feedback else ""
     for i in range(args.iters):
-        run_dir = os.path.join(outdir, "%s-%s-%s-iter-%d" % (args.task, args.prd, pipeline, i))
+        run_dir = os.path.join(outdir, "%s-%s-%s%s-iter-%d" % (args.task, args.prd, pipeline, fb, i))
         if os.path.isfile(os.path.join(run_dir, "usage.json")):
             print("[*] Skip %s (done)" % run_dir)
             continue
+        if os.path.isdir(run_dir):
+            # unfinished run: start over so that no file of it remains
+            print("[*] Remove unfinished %s" % run_dir)
+            shutil.rmtree(run_dir)
         print("[*] Generating %s" % run_dir)
-        run_once(llm, args.task, prd, args.modeling, run_dir)
+        meta = {"task": args.task, "prd": args.prd, "pipeline": pipeline,
+                "feedback": args.feedback, "iter": i}
+        run_once(llm, meta, prd, args.modeling, run_dir, args.max_repairs)
 
     print("All generations done!")
 

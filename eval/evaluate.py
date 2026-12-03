@@ -14,7 +14,8 @@ EXCLUDED = {
 }
 TIMEOUT = 60  # seconds per testcase (pytest call)
 
-RUN_DIR = re.compile(r"^(\d+)-(.+)-(direct|modeling)-iter-(\d+)$")
+# feedback level 0 runs have no -fb suffix
+RUN_DIR = re.compile(r"^(\d+)-(.+)-(direct|modeling)(?:-fb(\d))?-iter-(\d+)$")
 RESULT_NAME = "result.json"
 
 
@@ -23,10 +24,11 @@ def unit_test_items(task):
         plan = json.load(f)
     items = []
     for t in plan:
-        metric = t["metric"].split()[0]
+        # "2.1.4b List Validation - Format Error" -> id "2.1.4b", title "List Validation - Format Error"
+        metric, title = t["metric"].split(" ", 1)
         if t["type"] != "unit_test" or metric in EXCLUDED.get(task, {}):
             continue
-        items.append((metric, [c["test_command"] for c in t["testcases"]]))
+        items.append((metric, title.strip(), [c["test_command"] for c in t["testcases"]]))
     return items
 
 
@@ -85,17 +87,16 @@ def run_item(workspace, test_command):
     return status, duration, message
 
 
-def evaluate_run(run_dir, task, prd, pipeline, nth):
+def score_src(src, task):
+    """Run the scored unit tests on a src/ directory. Returns items, passed, total."""
     items = unit_test_items(task)
-    result = {"task": task, "prd": prd, "pipeline": pipeline, "iter": nth,
-              "items": {}, "excluded": EXCLUDED.get(task, {}), "not_evaluated": other_types(task)}
-    src = os.path.join(run_dir, "src")
+    result = {"items": {}}
     with tempfile.TemporaryDirectory(prefix="prdbench-eval-") as workspace:
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(workspace, "src"))
         shutil.copytree(os.path.join(BENCHMARK_DIR, task, "evaluation"),
                         os.path.join(workspace, "evaluation"))
-        for metric, commands in items:
+        for metric, title, commands in items:
             cases = []
             for test_command in commands:
                 status, duration, message = run_item(workspace, test_command)
@@ -105,34 +106,82 @@ def evaluate_run(run_dir, task, prd, pipeline, nth):
                 cases.append(case)
             # an item passes only if all of its testcases pass
             failed = [c["status"] for c in cases if c["status"] != "pass"]
-            result["items"][metric] = {"status": failed[0] if failed else "pass", "cases": cases}
+            result["items"][metric] = {"title": title, "status": failed[0] if failed else "pass",
+                                       "cases": cases}
     result["passed"] = sum(v["status"] == "pass" for v in result["items"].values())
     result["total"] = len(items)
+    return result
+
+
+def round_dirs(run_dir):
+    rounds = os.path.join(run_dir, "rounds")
+    if not os.path.isdir(rounds):
+        return []
+    return [os.path.join(rounds, d) for d in sorted(os.listdir(rounds))]
+
+
+def finalize_run(run_dir, meta, scores):
+    """result.json of a run: the final round's result, plus the score of every round."""
+    result = dict(meta, excluded=EXCLUDED.get(meta["task"], {}), not_evaluated=other_types(meta["task"]))
+    result.update(scores[-1])
+    if len(scores) > 1 or meta["feedback"] > 0:
+        passed = [s["passed"] for s in scores]
+        result["rounds"] = passed
+        result["initial_passed"], result["final_passed"] = passed[0], passed[-1]
+        result["gain"] = passed[-1] - passed[0]
+        result["best_passed"] = max(passed)
+        result["first_all_pass_round"] = next(
+            (i for i, s in enumerate(scores) if s["passed"] == s["total"]), None)
     with open(os.path.join(run_dir, RESULT_NAME), "w") as f:
         json.dump(result, f, indent=2)
     return result
 
 
+def evaluate_run(run_dir, meta):
+    rounds = round_dirs(run_dir)
+    if not rounds:
+        return finalize_run(run_dir, meta, [score_src(os.path.join(run_dir, "src"), meta["task"])])
+    # feedback run: re-score every round (the feedback that was sent stays as recorded)
+    scores = []
+    for d in rounds:
+        score = score_src(os.path.join(d, "src"), meta["task"])
+        with open(os.path.join(d, RESULT_NAME), "w") as f:
+            json.dump(score, f, indent=2)
+        scores.append(score)
+    return finalize_run(run_dir, meta, scores)
+
+
 def summarize(outdir, results):
+    for r in results:
+        r.setdefault("feedback", 0)  # results written before feedback levels existed
+    key = lambda r: (r["task"], r["prd"], r["pipeline"], r["feedback"])
     metrics = sorted({m for r in results for m in r["items"]})
     with open(os.path.join(outdir, "summary.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["task", "prd", "pipeline", "iter", "passed", "total"] + metrics)
-        for r in sorted(results, key=lambda r: (r["task"], r["prd"], r["pipeline"], r["iter"])):
-            w.writerow([r["task"], r["prd"], r["pipeline"], r["iter"], r["passed"], r["total"]] +
+        w.writerow(["task", "prd", "pipeline", "feedback", "iter", "initial_passed", "passed", "total",
+                    "rounds"] + metrics)
+        for r in sorted(results, key=lambda r: key(r) + (r["iter"],)):
+            rounds = r.get("rounds", [r["passed"]])
+            w.writerow([r["task"], r["prd"], r["pipeline"], r["feedback"], r["iter"], rounds[0],
+                        r["passed"], r["total"], " ".join(map(str, rounds))] +
                        [int(r["items"][m]["status"] == "pass") if m in r["items"] else "" for m in metrics])
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"])].append(r)
+        groups[key(r)].append(r)
     rate = {k: sum(r["passed"] / r["total"] for r in v) / len(v) for k, v in groups.items()}
-    for key in sorted(groups):
-        task, prd, pipeline = key
-        runs = groups[key]
-        line = "%s %s %s: %.1f%% (%d iters)" % (task, prd, pipeline, rate[key] * 100, len(runs))
-        base = (task, "vanilla", pipeline)
+    for k in sorted(groups):
+        task, prd, pipeline, feedback = k
+        runs = groups[k]
+        line = "%s %s %s fb%d: %.1f%% (%d iters)" % (task, prd, pipeline, feedback, rate[k] * 100, len(runs))
+        if feedback > 0:
+            initial = sum(r["rounds"][0] / r["total"] for r in runs) / len(runs)
+            repairs = sum(len(r["rounds"]) - 1 for r in runs) / len(runs)
+            line += "  initial %.1f%% -> final %+.1f%%p, %.1f repairs" % (
+                initial * 100, (rate[k] - initial) * 100, repairs)
+        base = (task, "vanilla", pipeline, feedback)
         if prd != "vanilla" and base in rate:
-            line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
+            line += "  delta vs vanilla: %+.1f%%p" % ((rate[k] - rate[base]) * 100)
         print(line)
         for m in sorted(runs[0]["items"]):
             ok = sum(r["items"][m]["status"] == "pass" for r in runs)
@@ -165,7 +214,9 @@ def main():
                 results.append(json.load(f))
             continue
         print("[*] Evaluating %s" % name)
-        r = evaluate_run(run_dir, m.group(1), m.group(2), m.group(3), int(m.group(4)))
+        meta = {"task": m.group(1), "prd": m.group(2), "pipeline": m.group(3),
+                "feedback": int(m.group(4) or 0), "iter": int(m.group(5))}
+        r = evaluate_run(run_dir, meta)
         print("  passed %d/%d" % (r["passed"], r["total"]))
         results.append(r)
 

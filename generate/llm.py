@@ -9,6 +9,10 @@ class LLM(ABC):
     def chat(self, user_prompt):
         """Single-turn request. Returns (text, usage dict)."""
 
+    @abstractmethod
+    def send(self, messages, cache=True):
+        """Multi-turn request. Returns (text, usage dict, assistant message)."""
+
 
 class Claude(LLM):
     # No refusal fallbacks: the model must not change during the experiment.
@@ -20,15 +24,31 @@ class Claude(LLM):
         self.model_id = model_id
 
     def chat(self, user_prompt, cache=True):
-        # cache: prompt repeats across iterations (1h TTL: an iteration can take over 5 min)
-        block = {"type": "text", "text": user_prompt}
-        if cache:
-            block["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+        text, usage, _ = self.send([{"role": "user", "content": user_prompt}], cache=cache)
+        return text, usage
+
+    def send(self, messages, cache=True):
+        """Multi-turn request. messages: user turns as str, assistant turns as the content blocks
+        returned here (passed back unchanged, thinking blocks included).
+        Returns (text, usage dict, assistant content blocks)."""
+        request = []
+        user_turns = [i for i, m in enumerate(messages) if m["role"] == "user"]
+        for i, m in enumerate(messages):
+            if m["role"] == "user":
+                block = {"type": "text", "text": m["content"]}
+                # breakpoints on the last two user turns: the newest one writes the cache,
+                # the previous one is where the last request wrote it
+                # (1h TTL: an iteration or a repair round can take over 5 min)
+                if cache and i in user_turns[-2:]:
+                    block["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+                request.append({"role": "user", "content": [block]})
+            else:
+                request.append(m)
         with self.client.messages.stream(
             model=self.model_id,
             max_tokens=MAX_TOKENS,
             output_config={"effort": EFFORT},
-            messages=[{"role": "user", "content": [block]}],
+            messages=request,
         ) as stream:
             message = stream.get_final_message()
             req_id = getattr(message, "_request_id", None) or \
@@ -49,7 +69,8 @@ class Claude(LLM):
                  usage["cache_read_tokens"], usage["output_tokens"]))
         if message.stop_reason in ("max_tokens", "refusal"):
             print("  [LLM Warning] stop_reason=%s (incomplete answer)" % message.stop_reason)
-        return text, usage
+        content = [b.to_dict() for b in message.content]
+        return text, usage, {"role": "assistant", "content": content}
 
 
 PROVIDERS = {"anthropic": Claude}
