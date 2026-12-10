@@ -25,6 +25,7 @@ from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
+from kg.schema import POLICY as KG_POLICY, SCHEMA_VERSION as KG_SCHEMA_VERSION, validate_top_k
 
 ROOT = Path(ROOT_DIR)
 LOCAL_MODELS = ['Qwen3-Coder-30B', 'gpt-oss-20b']
@@ -170,6 +171,7 @@ def execute(plan):
             'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE),
             'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
     plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
+    plan['kg_top_k'] = validate_top_k(plan.get('kg_top_k'), plan['feedback_level'])
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
     batch = ROOT / 'output/batches' / plan['run_name']
@@ -186,7 +188,9 @@ def execute(plan):
         save_json(batch / 'manifest.json', {**plan, 'started_at': timestamp(),
                   'model_reload_policy': 'per_trial',
                   'tag_cleanup_policy': TAG_CLEANUP_POLICY,
-                  'repair_policy': POLICY,
+                  'repair_policy': KG_POLICY if plan['feedback_level'] == 3 else POLICY,
+                  **({'feedback_policy': KG_POLICY, 'repair_target': 'prd', 'kg_schema_version': KG_SCHEMA_VERSION}
+                     if plan['feedback_level'] == 3 else {}),
                   'output_contract': {'policy': OUTPUT_CONTRACT_POLICY, 'system_prompt': SYSTEM_PROMPT},
                   'python': sys.executable, 'commit': commit.stdout.strip() if commit.returncode == 0 else None,
                   'working_tree_dirty': bool(dirty.stdout) if dirty.returncode == 0 else None,
@@ -240,6 +244,8 @@ def execute(plan):
                                                '--seed-base', str(plan['seed_base'])]
                                     if pipeline == 'modeling':
                                         command.append('--modeling')
+                                    if plan['feedback_level'] == 3:
+                                        command.extend(['--kg-top-k', str(plan['kg_top_k'])])
                                     run_command(command, env, batch / 'logs' / f'{label}.log', emit)
                                 finally:
                                     if loaded is not None:
@@ -296,9 +302,10 @@ def main(argv=None):
                         help='Additional empty/format retries per budget step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 4: detailed failures (previously 3); '
-                             'levels 1, 2, 4 include filtered repair history; '
-                             '3 is reserved for Level 2 + KG (not implemented)')
+                             '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
+                             '4: detailed failures (previously 3)')
+    parser.add_argument('--kg-top-k', type=int, default=None,
+                        help='Level 3 only: suspicious PRD candidates (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')
@@ -313,6 +320,7 @@ def main(argv=None):
     try:
         validate_response_retries(args.max_response_retries)
         args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
+        args.kg_top_k = validate_top_k(args.kg_top_k, args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     try:
@@ -327,7 +335,8 @@ def main(argv=None):
             'pipelines': ['direct', 'modeling'] if args.pipeline == 'both' else [args.pipeline],
             'iters': args.iters, 'prd': args.prd, 'max_repairs': args.max_repairs,
             'max_response_retries': args.max_response_retries,
-            'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds}
+            'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds,
+            'kg_top_k': args.kg_top_k}
     if args.dry_run:
         try:
             validate_prd_inputs(plan)

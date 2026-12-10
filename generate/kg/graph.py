@@ -4,7 +4,7 @@ from artifacts import write_json
 from .schema import EvidenceError, GraphSnapshot, SCHEMA_VERSION, digest
 
 
-def validate_links(links, document, structure):
+def validate_links(links, document, structure, domain_model=''):
     if not isinstance(links, list):
         raise EvidenceError('links must be a list')
     for link in links:
@@ -23,13 +23,16 @@ def validate_links(links, document, structure):
             if (not symbol or not link.get('code_quote') or link['code_quote'] not in symbol['text']
                     or not isinstance(link.get('concept'), str) or not link['concept'].strip()):
                 raise EvidenceError('Code/concept link anchor is missing')
+            if 'domain_quote' in link and (not isinstance(link['domain_quote'], str)
+                    or not link['domain_quote'] or link['domain_quote'] not in domain_model):
+                raise EvidenceError('Domain link anchor is missing')
         else:
             raise EvidenceError('Unknown relation kind')
     return links
 
 
 def build_graph(document, structure, domain_model, links):
-    validate_links(links, document, structure)
+    validate_links(links, document, structure, domain_model)
     graph = nx.MultiDiGraph()
     graph.add_node('source:prd', kind='source', sha256=document.sha256)
     for rid, item in document.items.items():
@@ -46,9 +49,8 @@ def build_graph(document, structure, domain_model, links):
         for tid in info['test_ids']:
             graph.add_node(tid, kind='test')
             edge(mid, tid, 'contains_test', 'ast', [tid])
-        # Union at the scored-item level; no duplicate weight for commands/tests.
-        for target in info['targets']:
-            edge(mid, target, 'invokes', 'ast', info['test_ids'])
+            for target in info.get('test_targets',{}).get(tid,info['targets'] if len(info['test_ids'])==1 else []):
+                edge(tid, target, 'invokes', 'ast', [tid,target])
     if domain_model:
         graph.add_node('domain', kind='domain', sha256=digest(domain_model), diagnostic_only=True)
     for link in links:
@@ -60,6 +62,11 @@ def build_graph(document, structure, domain_model, links):
             graph.add_node(concept, kind='concept', label=link['concept'])
             edge(rid, concept, 'mentions', 'llm_inferred', [link])
             edge(concept, link['symbol_id'], 'implemented_by', 'llm_inferred', [link])
+            if link.get('domain_quote'):
+                element='domain:' + digest(link['domain_quote'])[:16]
+                graph.add_node(element, kind='domain_element', quote=link['domain_quote'], diagnostic_only=True)
+                edge(rid, element, 'modeled_by', 'llm_inferred', [link])
+                edge(element, link['symbol_id'], 'implemented_by', 'llm_inferred', [link])
     return GraphSnapshot(graph, document.sha256, structure.source_hash, document.revision_id, structure.unresolved)
 
 

@@ -182,7 +182,7 @@ def test_default_batch_uses_both_pipelines_three_seeds_and_score_feedback(batch_
     assert not (repo / 'output').exists() and not Path(env['FIXTURE_EVENTS']).exists()
 
 
-@pytest.mark.parametrize('args', [('--feedback-level', '-1'), ('--feedback-level', '3'),
+@pytest.mark.parametrize('args', [('--feedback-level', '-1'), ('--feedback-level', '6'),
     ('--feedback-level', '5'),
     ('--seed-base', '-1'), ('--seed-base', '4294967295'),
     ('--seed-base', '4294967294', '--iters', '2')])
@@ -255,7 +255,7 @@ def test_failed_trial_request_records_feedback_and_seed(
 
 
 @pytest.mark.parametrize('model,args', [
-    ('gpt-oss-20b', ['--feedback-level', '3']),
+    ('gpt-oss-20b', ['--feedback-level', '5']),
     ('gpt-oss-20b', ['--seed-base', '-1']),
     ('gpt-oss-20b', ['--seed-base', '4294967295']),
     ('Claude-Haiku-5.5', ['--seed-base', '42']),

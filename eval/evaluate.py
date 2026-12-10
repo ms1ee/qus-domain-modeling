@@ -11,6 +11,8 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
 from telemetry import COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
+from kg.results import SUMMARY_FIELDS as KG_SUMMARY_FIELDS, feedback_policy_for_result, read_kg_result
+from kg.schema import POLICY as KG_POLICY
 
 
 class EvaluationInfrastructureError(RuntimeError):
@@ -239,12 +241,15 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'http_attempts', 'retries', 'error']
 SUMMARY_FIELDS += list(COUNTER_FIELDS) + USAGE_FIELDS + [
     'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
+SUMMARY_FIELDS += KG_SUMMARY_FIELDS
 
 
 def managed_result(run_dir):
     """Read saved evidence without changing the trial or running its tests again."""
     run_dir = Path(run_dir)
     state = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))
+    if state.get('feedback_policy') == KG_POLICY:
+        return read_kg_result(run_dir, benchmark_dir=Path(BENCHMARK_DIR)/state['identity']['task'])
     row = {**state['identity'], **{key: state.get(key) for key in SUMMARY_FIELDS if key not in state['identity']},
            'passed': None, 'final_passed': None, 'items': {}}
     try:
@@ -322,16 +327,16 @@ def summarize(outdir, results):
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'))].append(r)
+        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), feedback_policy_for_result(r))].append(r)
     measured = {k: [r for r in v if r.get('passed') is not None and r.get('total')] for k, v in groups.items()}
     rate = {k: sum(r['passed'] / r['total'] for r in v) / len(v) for k, v in measured.items() if v}
     for key in sorted(groups, key=lambda key: (*key[:3], str(key[3]))):
-        task, prd, pipeline, feedback_level = key
+        task, prd, pipeline, feedback_level, feedback_policy = key
         runs = groups[key]
         score = f'{rate[key] * 100:.1f}%' if key in rate else 'unmeasured'
         level = feedback_level if feedback_level is not None else 'unknown'
-        line = f'{task} {prd} {pipeline} feedback={level}: {score} ({len(measured[key])}/{len(runs)} measured iters)'
-        base = (task, "vanilla", pipeline, feedback_level)
+        line = f'{task} {prd} {pipeline} feedback={level} policy={feedback_policy}: {score} ({len(measured[key])}/{len(runs)} measured iters)'
+        base = (task, "vanilla", pipeline, feedback_level, feedback_policy)
         if prd != "vanilla" and base in rate and key in rate:
             line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
         print(line)

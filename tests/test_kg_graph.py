@@ -1,5 +1,7 @@
 import json
 from pathlib import Path
+import pytest
+from kg.schema import EvidenceError
 from kg.extract import extract_structure
 from kg.graph import build_graph, write_graph
 from kg.sources import index_prd
@@ -61,3 +63,29 @@ def test_graph_round_trip_preserves_edge_evidence(tmp_path):
     assert value['kg_schema_version'] == 1
     assert any(e['method'] == 'llm_inferred' for e in value['edges'])
     assert all('relation' in e and 'anchors' in e for e in value['edges'])
+    assert any(e['source'].startswith('test:') and e['relation']=='invokes' for e in value['edges'])
+
+
+def test_optional_domain_anchor_is_validated_and_connected(tmp_path):
+    s=fixture_structure(tmp_path)
+    d=index_prd('Calculate fare.',revision_id=0)
+    rid=next(iter(d.items))
+    link={'kind':'implements','requirement_id':rid,'symbol_id':'fare.Sum_money','concept':'fare',
+          'prd_quote':'Calculate fare.','code_quote':'return tier(x)','domain_quote':'FareCalculator'}
+    graph=build_graph(d,s,'{"classes":["FareCalculator"]}',[link])
+    assert any(e['relation']=='modeled_by' for a,b,e in graph.graph.edges(data=True))
+    with pytest.raises(EvidenceError):
+        build_graph(d,s,'{"classes":["Unrelated"]}',[link])
+
+
+def test_decorated_unrelated_test_not_used_as_setup(tmp_path):
+    s=fixture_structure(tmp_path)
+    tests=tmp_path/'evaluation'
+    (tests/'test_class.py').write_text('import pytest\nfrom fare import Sum_money, Meter\n'
+        'class TestCases:\n'
+        '    def test_one(self):\n        Sum_money(1)\n'
+        '    @pytest.mark.parametrize("x", [1])\n'
+        '    def test_other(self,x):\n        Meter().read()\n')
+    s=extract_structure(tmp_path/'src',tests,{'1':['pytest evaluation/test_class.py::TestCases::test_one']})
+    assert s.metrics['1']['targets']==['fare.Sum_money']
+    assert s.metrics['1']['resolved']

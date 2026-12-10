@@ -51,6 +51,7 @@ class RequestLedger:
         try:
             text, usage = request_completion(llm, prompt, cache=cache)
         except BaseException as error:
+            error.kg_request_stage = purpose
             usage = getattr(error, 'request_usage', None)
             self.event(request_id, status='api_error', usage=usage, error=str(error),
                        llm_seconds=time.monotonic() - started, finished_at=now())
@@ -102,6 +103,7 @@ LINK_RULES = '''Return only a JSON object with a "links" array. Infer traceabili
 Every implementation link must have kind="implements", requirement_id, symbol_id, concept,
 prd_quote (verbatim nonempty substring of that requirement), code_quote (verbatim substring of that symbol).
 Conflict links have kind="conflict", requirement_id, other_requirement_id, prd_quote, other_quote.
+Implementation links may also include domain_quote, a verbatim nonempty substring of the provided domain model.
 Do not invent IDs or quotes. Omit uncertain associations. An empty links array is permitted.
 Domain model and code are diagnostic artifacts, not normative authorities. Use only the provided material.
 '''
@@ -135,7 +137,7 @@ def infer_links(llm, *, document, structure, domain_model, registry, ledger, max
         def validate(value):
             if not isinstance(value, dict) or set(value) != {'links'}:
                 raise EvidenceError('Expected a JSON object with only links')
-            accepted = validate_links(value['links'], document, structure)
+            accepted = validate_links(value['links'], document, structure, domain_model)
             if any(l.get('kind') == 'implements' and l['symbol_id'] not in chunk for l in accepted):
                 raise EvidenceError('Symbol was not included in this request')
             return accepted

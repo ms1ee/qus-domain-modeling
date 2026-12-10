@@ -13,6 +13,7 @@ from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
                         iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
+from kg.schema import POLICY as KG_POLICY, validate_top_k
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
@@ -49,7 +50,32 @@ def extract_files(response):
 
 
 def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
-             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES):
+             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES,
+             kg_top_k=None):
+    max_repairs = effective_max_repairs(max_repairs, feedback_level)
+    validate_response_retries(max_response_retries)
+    top_k = validate_top_k(kg_top_k, feedback_level)
+    if feedback_level == 3:
+        from kg.controller import run_kg_trial
+        if isinstance(llm, LMStudio):
+            seed = iteration_seed(DEFAULT_SEED_BASE, nth) if seed is None else iteration_seed(seed, 0)
+            llm.set_trial_options(seed=seed, feedback_level=3)
+        elif seed is not None:
+            raise ValueError('Explicit seed control is supported only for LM Studio models')
+        return run_kg_trial(llm, task=task, prd=prd, use_modeling=use_modeling, run_dir=run_dir,
+                            prd_name=prd_name, nth=nth, seed=seed, max_repairs=max_repairs,
+                            max_response_retries=max_response_retries, top_k=top_k,
+                            code_generator=run_code_trial, benchmark_dir=Path(BENCHMARK_DIR)/task,
+                            interface=BENCHMARKS[task]['interface'], scored_items=dict(evaluation.unit_test_items(task)))
+    return run_code_trial(llm, task, prd, use_modeling, run_dir, max_repairs=max_repairs, prd_name=prd_name,
+                          nth=nth, feedback_level=feedback_level, seed=seed, max_response_retries=max_response_retries)
+
+
+def run_code_trial(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
+                   feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None,
+                   max_response_retries=DEFAULT_RESPONSE_RETRIES, request_ledger=None):
+    if feedback_level == 3 and max_repairs != 0:
+        raise ValueError('Level 3 inner generator cannot repair code')
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
     run_dir = Path(run_dir)
@@ -83,7 +109,10 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
             print('  [*] Modeling (once; frozen for all repairs)', flush=True)
             started = time.monotonic()
             try:
-                modeling, usage = request_completion(llm, modeling_prompt)
+                if request_ledger is None:
+                    modeling, usage = request_completion(llm, modeling_prompt)
+                else:
+                    modeling, usage = request_ledger.completion(llm, modeling_prompt, purpose='domain_generation')
             except BaseException as error:
                 if getattr(error, 'request_usage', None) is not None:
                     state['modeling_usage'] = error.request_usage
@@ -118,7 +147,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
             raise
         return state
     return run_trial(llm, identity=identity, fixed=fixed, run_dir=run_dir, max_repairs=max_repairs, state=state,
-                     max_response_retries=max_response_retries)
+                     max_response_retries=max_response_retries, request_ledger=request_ledger)
 
 
 def log_gen_info(outdir, args, llm):
@@ -140,7 +169,10 @@ def log_gen_info(outdir, args, llm):
         f.write("Start Time: %d\n" % int(time.time()))
         f.write("Max repairs after initial generation: %d\n" % getattr(args, 'max_repairs', 10))
         f.write("Repair policy: %s; additional response retries per step: %d\n" %
-                (POLICY, getattr(args, 'max_response_retries', DEFAULT_RESPONSE_RETRIES)))
+                (KG_POLICY if getattr(args, 'feedback_level', None) == 3 else POLICY,
+                 getattr(args, 'max_response_retries', DEFAULT_RESPONSE_RETRIES)))
+        if getattr(args, 'feedback_level', None) == 3:
+            f.write("KG top-k: %d; repair target: PRD\n" % getattr(args, 'kg_top_k', 3))
         f.write("Feedback level: %d\n" % getattr(args, 'feedback_level', DEFAULT_FEEDBACK_LEVEL))
         if isinstance(llm, LMStudio):
             base = getattr(args, 'seed_base', None)
@@ -165,9 +197,10 @@ def main():
                         help='Additional empty/format response retries per repair step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 4: detailed failures (previously 3); '
-                             'levels 1, 2, 4 include filtered repair history; '
-                             '3 is reserved for Level 2 + KG (not implemented)')
+                             '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
+                             '4: detailed failures (previously 3)')
+    parser.add_argument('--kg-top-k', type=int, default=None,
+                        help='Level 3 only: suspicious PRD candidates (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
     args = parser.parse_args()
@@ -176,6 +209,7 @@ def main():
     try:
         validate_response_retries(args.max_response_retries)
         args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
+        args.kg_top_k = validate_top_k(args.kg_top_k, args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     if args.iteration_index is not None and not 0 <= args.iteration_index < args.iters:
@@ -212,7 +246,9 @@ def main():
             previous = json.loads(state_path.read_text())
             if (previous['status'] in TERMINAL_RESULTS
                     and previous['max_repairs'] == args.max_repairs
-                    and previous.get('repair_policy') == POLICY
+                    and previous.get('repair_policy') == (KG_POLICY if args.feedback_level == 3 else POLICY)
+                    and (args.feedback_level != 3 or (previous.get('feedback_policy') == KG_POLICY
+                         and previous.get('kg_top_k') == args.kg_top_k))
                     and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
                     and previous['identity'].get('seed') == seeds[i]
@@ -235,7 +271,7 @@ def main():
         print("[*] Generating %s" % run_dir)
         state = run_once(llm, args.task, prd, args.modeling, run_dir, max_repairs=args.max_repairs,
                          prd_name=args.prd, nth=i, feedback_level=args.feedback_level, seed=seeds[i],
-                         max_response_retries=args.max_response_retries)
+                         max_response_retries=args.max_response_retries, kg_top_k=args.kg_top_k)
         if state['status'] not in TERMINAL_RESULTS:
             raise SystemExit(1)
 

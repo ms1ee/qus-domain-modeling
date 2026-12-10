@@ -14,7 +14,7 @@ def diagnose(snapshot, validation, *, top_k=3):
     calls = nx.DiGraph()
     calls.add_nodes_from(graph.nodes)
     for a, b, attrs in graph.edges(data=True):
-        if attrs['relation'] in ('calls', 'invokes'):
+        if attrs['relation'] in ('contains_test', 'calls', 'invokes'):
             calls.add_edge(a, b)
     observations, reachable = {}, {}
     excluded = {'syntax_error', 'import_error', 'collection_error', 'skipped', 'timeout'}

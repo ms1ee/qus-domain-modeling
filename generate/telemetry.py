@@ -11,7 +11,7 @@ USAGE_FIELDS = (['usage_request_count', 'token_usage_missing_requests', 'token_u
 POLICY = 'best-rollback-response-retries-v1'
 DEFAULT_RESPONSE_RETRIES = 3
 EXEMPT_RESPONSES = frozenset(('empty_response', 'format_error'))
-TERMINAL_RESULTS = ('passed', 'repair_limit', 'response_retry_limit')
+TERMINAL_RESULTS = ('passed', 'repair_limit', 'response_retry_limit', 'no_supported_prd_repair')
 
 
 def validate_response_retries(value):

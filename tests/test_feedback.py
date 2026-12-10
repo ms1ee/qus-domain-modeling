@@ -189,7 +189,7 @@ def test_failed_evaluation_of_new_code_does_not_claim_an_older_evaluation(
     assert record['validation'] is None and record['validation_round'] is None
 
 
-@pytest.mark.parametrize('level', [-1, 3, 5, True, '1'])
+@pytest.mark.parametrize('level', [-1, 5, True, '1'])
 def test_invalid_feedback_rejected_before_creating_trial(level, tiny_benchmark, tmp_path):
     from generate import run_once
     model = FakeLLM([GOOD])
@@ -198,7 +198,7 @@ def test_invalid_feedback_rejected_before_creating_trial(level, tiny_benchmark, 
     assert not model.prompts and not (tmp_path / 'invalid').exists()
 
 
-def test_reserved_kg_level_rejected_before_prompt_preflight():
-    with pytest.raises(ValueError, match='KG.*not implemented'):
-        fit_prompt(FIXED, {}, VALIDATION, HISTORY, feedback_level=3,
-                   preflight=lambda _: pytest.fail('reserved KG level must not reach model preflight'))
+def test_kg_level_uses_level_two_projection():
+    for name in ('LatestValidation', 'RepairHistory'):
+        assert section(build_prompt(FIXED, {}, VALIDATION, HISTORY, feedback_level=3), name) == section(
+            build_prompt(FIXED, {}, VALIDATION, HISTORY, feedback_level=2), name)

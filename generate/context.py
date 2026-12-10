@@ -19,6 +19,8 @@ def _excerpt(text, limit):
 
 
 def _validation_view(validation, limit, level):
+    if level == 3:
+        level = 2
     if level == 0:
         return {'feedback_enabled': False}
     if validation is None:
@@ -45,6 +47,8 @@ def _validation_view(validation, limit, level):
 
 
 def _history_view(history, mode, feedback_level):
+    if feedback_level == 3:
+        feedback_level = 2
     if feedback_level == 0 or mode == 'none':
         return []
     rows = []

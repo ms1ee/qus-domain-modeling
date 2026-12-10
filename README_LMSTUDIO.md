@@ -211,6 +211,9 @@ CPU expert 비율은 레이어 수 기준의 배치 설정이며, 전체 가중�
 
 ## 5. 실험 과정과 대화 관리
 
+아래 코드 수정 흐름은 Level 1·2·4에 해당한다. Level 0은 최초 평가로 끝나며,
+Level 3은 아래의 **KG 기반 PRD 수정** 절차를 사용한다.
+
 ```text
 direct:   PRD + 인터페이스 ──────────────────────→ 코드 생성
 modeling: PRD → 도메인 모델 1회 생성·고정
@@ -239,12 +242,95 @@ modeling: PRD → 도메인 모델 1회 생성·고정
 | `0` | 테스트 피드백과 수정 이력 없이 최초 유효 코드만 1회 평가하고 종료. 빈 응답·형식 오류의 재요청은 유지 |
 | `1` (기본) | 현재·과거 회차의 통과 수 / 전체 항목 수. 예: `8/9`. 실패 항목 식별자는 전달하지 않음 |
 | `2` | 1번 + 현재 모든 항목의 pass/fail, 과거 회차별 실패 항목. 오류·skip·timeout도 현재 결과와 이력에서 fail로 표시 |
-| `3` (예약·미구현) | 향후 Level 2 + KG 근거를 제공할 예정. 현재 지정하면 모델 로드·호출 전에 오류로 종료 |
+| `3` | Level 2의 테스트 정보 + KG 경로를 PRD 수정 모델에 전달. 근거가 있는 PRD 변경 후 코드 재생성 |
 | `4` | 기존 Level 3의 상세 피드백: 상세한 원래 상태, 실패 함수·명령·오류 로그와 그 안에 노출된 테스트 코드, 과거 회차별 실패 항목의 원래 상태 |
 
 2026-12-10부터 기존 Level 3의 동작을 Level 4로 옮겼다. Level 0·1·2와 기본값 1은 유지한다.
-이 변경 전 결과의 `feedback_level: 3`은 당시의 **상세 오류 조건**이며 향후 KG 조건을 뜻하지 않는다.
-과거 결과 파일과 설계 기록의 번호는 바꾸지 않으며, 향후 KG 결과와 합칠 때는 실행 버전과 조건을 구분해야 한다.
+이 변경 전 결과의 `feedback_level: 3`은 당시의 **상세 오류 조건**이며 KG 조건을 뜻하지 않는다.
+새 KG 결과는 `feedback_policy=kg-prd-repair-v1`, `repair_target=prd`로 구분한다.
+과거 파일의 번호는 바꾸지 않으며, 요약 평균과 완료 결과 재사용 검사에서도 두 조건을 구분한다.
+
+### Level 3: KG 기반 PRD 수정
+
+```text
+선택 PRD → [modeling: 도메인 모델 생성] → 대표 코드 1개 → 단위 테스트
+  ├─ 전체 통과 → 종료
+  └─ 실패 → PRD·코드·테스트 KG → 의심 항목 순위 → 근거 있는 PRD 수정
+             → 수정안 근거 검증 → 새 작업 폴더에서 도메인 모델·코드 재생성 → 테스트
+```
+
+| 항목 | Level 3 동작 |
+|---|---|
+| 사용 모델 | 현재 실험 모델이 의미 연결·PRD 수정·근거 검증까지 수행. 별도 모델/API 없음 |
+| 표본 | PRD 버전마다 최초 유효 코드 1개. 낮은 점수 때문에 같은 PRD로 다시 생성하지 않음 |
+| 수정 예산 | `--max-repairs 10`: 최초 생성 + 최대 10회 **PRD 수정 후 재생성**. 0이면 최초 평가까지만 |
+| 도메인 모델 | `modeling`에서는 PRD가 바뀔 때 새로 생성. 동일 PRD의 코드 형식 재요청 동안은 고정 |
+| 새 코드 생성 입력 | 현재 PRD·인터페이스·제공 데이터·해당 도메인 모델. 이전 코드·테스트 결과·수정 이력을 넘기지 않음 |
+| PRD 수정 입력 | Level 2의 통과 수·항목별 pass/fail + KG 경로·의심 항목 + 허용된 근거 + 같은 독립 실험의 PRD 수정 이력 |
+| 점수 하락 | 최고점 **PRD·도메인 모델·코드 묶음**으로 복구. 동점이면 새 묶음을 유지 |
+| 독립 실험 | 모델·프로젝트·방식·seed별로 상태 분리 및 모델 재로드. 한 독립 실험 안의 역할들은 같은 모델·seed 사용 |
+
+Python AST가 코드 호출과 테스트의 구현 참조를 추출하고, 현재 모델이 인용 구간을 가진
+PRD↔코드 의미 연결을 제안한다. NetworkX 3.6.1로 그래프를 저장하며 별도 그래프 서버는 필요 없다.
+현재 구현은 **정적 연결**을 사용한다. 실제 실행 커버리지나 PRD 결함의 확정 증거가 아니다.
+채점 항목 단위로 연결을 합친 뒤 Ochiai 형태의 의심 점수를 계산한다. 프로젝트 44의 15개
+테스트 명령을 15점으로 세지 않고 기존의 11개 채점 항목으로 집계한다.
+해석 불가능한 호출, 테스트 시작 전 오류 등은 순위 계산에서 제외하고 사유를 기록한다.
+PRD 버전·seed가 다른 관측을 합쳐 여러 생성 표본인 것처럼 계산하지 않는다.
+
+`--kg-top-k 3`은 우선 검토할 상위 항목 수다(1~10, Level 3 전용).
+동점과 잘린 후보를 기록하고, 연결된 충돌 문장은 별도 점수를 만들지 않고 문맥에 포함한다.
+원본 선택 PRD·고정 인터페이스·제공 데이터만 수정의 근거로 인정한다. 결함 입력의 vanilla
+정답 PRD, 결함 주입 로그, 테스트 인자·assert·기대값·오류 로그는 모델 입력에 넣지 않는다.
+생성 코드나 수정 PRD의 새 주장 자체를 원래 요구사항의 근거로 재사용할 수 없다.
+큰 제공 데이터는 선택 항목과 단어가 일치하는 구간을 출처별 최대 6,000자로 추출하고 범위와
+생략 여부를 기록한다. 공개된 근거가 부족하면 값을 추정해 채우지 않는다.
+
+수정안은 항목 교체/삽입 JSON으로 받는다. 대상·문서 해시·인용 구간을 검사하고,
+같은 모델의 **별도 근거 검증 요청**에서 모든 변경이 `supported`일 때만 적용한다.
+이 의미 검증도 틀릴 수 있으므로 원문·수정안·판정을 모두 보존한다.
+수정안 요청은 한 단계에 최초 1회 + `--max-response-retries`회로 제한하며, 거부된 근거도
+이 요청 한도를 소비한다. KG 연결·근거 검증의 JSON 형식 재요청도 각각 같은 한도를 사용한다.
+코드의 빈 응답·형식 오류 재요청은 기존 규칙을 유지한다. 따라서 총 LLM 요청 수는 11회보다 많을 수 있다.
+
+근거가 없거나, 추적 가능한 실패 항목이 없거나, 이미 생성한 PRD를 다시 제안하면
+수정을 강제하지 않는다. `no_supported_prd_repair`는 미통과 결과를 보관한 정상 종료이며
+다음 독립 실험으로 진행한다. API·컨텍스트·평가기·KG 내부·무결성 오류는 배치를 중단한다.
+Level 2와 비교하면 KG뿐 아니라 **수정 대상과 재생성 전략도 다르다**. KG만의 효과로 해석하지 않는다.
+
+실행 예:
+
+```bash
+./run_lmstudio.sh --feedback-level 3 --dry-run
+# 작은 실제 실행: Qwen / 44 / direct / seed 42 / PRD 수정 최대 1회
+./run_lmstudio.sh --models Qwen3-Coder-30B --projects 44 --pipeline direct \
+  --iters 1 --feedback-level 3 --max-repairs 1
+# 기본 36개 독립 실험. 결함 PRD는 --prd consistent_defect 등을 추가
+./run_lmstudio.sh --feedback-level 3
+```
+
+Level 3의 결과는 `output/<모델>/<실험명>/<프로젝트>-<PRD>-<방식>-iter-N/` 아래에서 본다.
+
+| 파일 | 확인할 내용 |
+|---|---|
+| `run.json`, `result.json` | PRD 수정 과정·최초/최고/최종 점수와 현재 유지된 코드의 평가 |
+| `active.json` | 현재 PRD·도메인 모델·코드 묶음의 버전·경로·해시 |
+| `revisions/NNN/PRD.md`, `requirements.json` | 해당 버전 요구사항과 항목별 출처 |
+| `revisions/NNN/generation/src/` | 해당 PRD에서 새로 생성한 코드. 현재 코드는 `active.json`이 가리키는 버전 |
+| `revisions/NNN/generation/rounds/` | 코드 응답·형식 재요청·테스트 로그 |
+| `revisions/NNN/kg/` | `graph.json`, `spectrum.json`, `ranking.json`, `feedback.json` 및 연결 요청 |
+| `repair_attempts/NNN/` | 수정안, 근거 검사, 의미 검증, `prd.diff`, 적용/거부 결정 |
+| `calls/`, `requests.jsonl` | 역할별 요청·응답·사용량과 요청 시작/종료 기록 |
+
+기존 점수·시간·부분 토큰 합계에 `prd_repairs_used`, `prd_revision_count`, `active_revision`,
+`latest_candidate_passed`, `kg_request_count`, `prd_edit_request_count`, `prd_verify_request_count`,
+각 단계의 시간과 `stage_usage`를 추가한다. `repairs_used`는 Level 3에서 PRD 수정 횟수다.
+코드·도메인 생성과 KG·편집·검증의 모든 요청을 고유 요청 ID로 한 번씩 집계하고,
+사용량 미상 요청은 총량 `null`/확인된 부분 합계로 구분한다. 수정안이 거부돼도 비용에 포함한다.
+`traceable_metric_count`는 정적 연결과 실행 결과를 사용할 수 있는 채점 항목 수이며 실행 커버리지가 아니다.
+처음부터 통과하거나 수정 예산이 0이면 KG 요청은 없고 진단 지표는 미측정이다.
+
+구현 설계와 검증 계획은 [KG PRD 수정 설계](docs/superpowers/specs/2026-12-11-kg-prd-repair-design.md)를 참고한다.
 
 테스트 파일 전체를 추가로 읽어 모델에 제공하지 않는다. 테스트 코드가 오류 로그에 없으면
 별도로 추출하지 않는다. **수정 이력도 같은 수준으로 제한한다.** 1번에는 과거 실패 항목을
@@ -364,9 +450,10 @@ modeling은 도메인 모델 요청 1회가 별도다. 실제로는 통과 또�
 | `--pipeline direct\|modeling\|both` | `both` | 도메인 모델 없이 / 경유 / 두 방식 모두 |
 | `--prd NAME` | `vanilla` | `vanilla`, `unambiguous_defect`, `complete_defect`, `consistent_defect` 중 하나 |
 | `--iters N` | `3` | 모델·프로젝트·방식별 독립 실험 횟수. 1 이상 |
-| `--max-repairs N` | `10` | 최초 생성 이후 수정 요청 횟수. 0~30. feedback-level 0에서는 실제 값 0으로 고정 |
+| `--max-repairs N` | `10` | 최초 생성 이후 수정 예산. 0~30. Level 0은 0으로 고정, Level 3은 PRD 수정·재생성 횟수 |
 | `--max-response-retries N` | `3` | 빈 응답·형식 오류일 때 같은 초기/수정 단계의 추가 요청 한도. 0~10 |
-| `--feedback-level N` | `1` | 0: 최초 코드만 평가, 형식 재요청 유지 / 1: 통과 수 / 2: 항목별 결과 추가 / 4: 상세 오류 추가. 3은 Level 2 + KG용으로 예약·미구현 |
+| `--feedback-level N` | `1` | 0: 최초 평가 / 1: 통과 수 / 2: 항목별 결과 / 3: KG 기반 PRD 수정·재생성 / 4: 상세 오류 |
+| `--kg-top-k N` | Level 3에서 `3` | 의심 PRD 항목 수, 1~10. 다른 수준과 함께 지정하면 모델 로드 전에 거절 |
 | `--seed-base N` | `42` | 독립 반복의 시작 seed. 반복마다 1 증가하며 모델·프로젝트·방식 간 같은 반복 번호에 같은 값 사용 |
 | `--run-name NAME` | 자동 생성 | 새 결과 폴더 이름. 같은 이름의 결과가 있으면 중단 |
 | `--dry-run` | 꺼짐 | 실행 계획만 출력. 모델 호출·로드·결과 파일 생성 없음 |
@@ -558,7 +645,8 @@ sampling seed가 남으며, 도메인 모델 생성 요청과 실패한 API 요�
 | `passed` | 현재 채점 대상 명령 전체 통과. 다음 작업 진행 |
 | `repair_limit` | 수정 예산 소진, 미통과. 결과 저장 후 다음 작업 진행 |
 | `response_retry_limit` | 같은 초기/수정 단계의 빈 응답·형식 오류 재요청 한도 소진. 현재 결과를 저장하고 다음 작업 진행 |
-| `context_limit`, `api_error`, `modeling_error`, `validation_error`, `integrity_error` | 입력·API·모델링·평가기·무결성 문제. 배치 중단 |
+| `no_supported_prd_repair` | Level 3에서 추적 가능한 후보나 근거 있는 새 PRD 수정이 없음. 현재 결과 저장 후 다음 작업 진행 |
+| `context_limit`, `api_error`, `modeling_error`, `validation_error`, `kg_error`, `integrity_error` | 입력·API·모델링·평가기·KG 내부·무결성 문제. 배치 중단 |
 | `interrupted` | 종료 신호로 중단 |
 
 배치의 `completed`는 모든 작업을 처리했다는 뜻이며, 모든 프로젝트의 `passed`를 의미하지 않는다.

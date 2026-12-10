@@ -35,6 +35,20 @@ def _aliases(tree, module=''):
     return result
 
 
+def _fixture(node, aliases):
+    for decorator in node.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        raw = _name(target)
+        parts = raw.split('.')
+        name = '.'.join([aliases.get(parts[0],parts[0]),*parts[1:]])
+        if name == 'pytest.fixture':
+            autouse = isinstance(decorator,ast.Call) and any(
+                k.arg=='autouse' and isinstance(k.value,ast.Constant) and k.value.value is True
+                for k in decorator.keywords)
+            return True,autouse
+    return False,False
+
+
 def _resolve(raw, aliases, env, module, owner, symbols):
     if not raw:
         return None
@@ -130,10 +144,11 @@ def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Str
 
     metrics = {}
     for metric, commands in dict(scored_items).items():
-        all_targets, test_ids, problems = set(), [], []
+        all_targets, test_ids, problems, test_targets = set(), [], [], {}
         for command in commands:
             test_id = 'test:' + digest(command)[:20]
             test_ids.append(test_id)
+            test_targets.setdefault(test_id,set())
             selected = [word for word in shlex.split(command) if '.py' in word and not word.startswith('-')]
             if not selected:
                 problems.append('no_explicit_test_path')
@@ -163,19 +178,22 @@ def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Str
                             if node.name.startswith('test_'):
                                 functions.append((node, []))
                     elif isinstance(node, ast.ClassDef) and (not parts or node.name == parts[0]):
-                        setup = [n for n in node.body if isinstance(n, ast.FunctionDef)
-                                 and (n.name in ('setup_method', 'setUp') or n.decorator_list)]
                         for fun in node.body:
                             if isinstance(fun, ast.FunctionDef) and fun.name.startswith('test_'):
                                 if len(parts) < 2 or fun.name == parts[1].split('[')[0]:
+                                    arguments={a.arg for a in fun.args.args}
+                                    setup=[n for n in node.body if isinstance(n,ast.FunctionDef) and
+                                        (n.name in ('setup_method','setUp') or
+                                         (_fixture(n,aliases)[0] and (n.name in arguments or _fixture(n,aliases)[1])))]
                                     functions.append((fun, setup))
                 if not functions:
                     problems.append('test_function_unresolved')
                 for fun, setup in functions:
                     dependencies = list(setup)
                     for arg in fun.args.args:
-                        if arg.arg in fixtures and fixtures[arg.arg] is not fun:
+                        if arg.arg in fixtures and _fixture(fixtures[arg.arg],aliases)[0]:
                             dependencies.append(fixtures[arg.arg])
+                    dependencies.extend(n for n in fixtures.values() if _fixture(n,aliases)[1])
                     # Include explicitly called local helpers, never unrelated tests.
                     seen = set()
                     pending = [fun, *dependencies]
@@ -190,6 +208,7 @@ def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Str
                             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in fixtures)
                     targets, unknown, _ = _scan(nodes, aliases, '', None, symbols)
                     all_targets.update(targets)
+                    test_targets[test_id].update(targets)
                     problems.extend(unknown)
         if not all_targets:
             problems.append('no_production_target')
@@ -203,6 +222,7 @@ def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Str
         if any(x['source'] in reachable for x in unresolved):
             problems.append('unresolved_reachable_call')
         metrics[str(metric)] = {'targets': sorted(all_targets), 'test_ids': sorted(set(test_ids)),
+                                'test_targets':{key:sorted(value) for key,value in test_targets.items()},
                                 'resolved': not problems, 'reasons': sorted(set(problems))}
         unresolved.extend({'source': 'metric:' + str(metric), 'reason': x} for x in sorted(set(problems)))
     return Structure(symbols, sorted(set(calls)), metrics, unresolved, source_digest(hashes))

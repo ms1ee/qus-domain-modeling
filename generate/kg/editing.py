@@ -142,10 +142,12 @@ def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_p
             proposal = request_json(llm,purpose='prd_edit',prompt=prompt,validate=lambda x:x,ledger=ledger,
                                      max_response_retries=0,output_dir=output_dir/f'edit-{attempt}')
         except ResponseLimitError:
+            ledger.event(ledger.last_id,retry=attempt)
             feedback='\nPrevious response invalid. Return the requested JSON object.'
             continue
         had_proposal = True
         edit_request = ledger.last_id
+        ledger.event(edit_request,retry=attempt)
         write_json(output_dir/f'proposal-{attempt}.json',proposal)
         try:
             decision = validate_edit(proposal,document=document,registry=registry,diagnostic=diagnostic,

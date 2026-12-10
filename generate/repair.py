@@ -86,7 +86,8 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
 
 
 def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: int = 10,
-              state: dict | None = None, max_response_retries=DEFAULT_RESPONSE_RETRIES) -> dict:
+              state: dict | None = None, max_response_retries=DEFAULT_RESPONSE_RETRIES,
+              request_ledger=None) -> dict:
     feedback_level = validate_feedback_level(identity.get('feedback_level', DEFAULT_FEEDBACK_LEVEL))
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
@@ -163,7 +164,11 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             print(f'  [Attempt {number}; repair {budget_round}/{max_repairs}; retry {response_retry}/{max_response_retries}] requesting code', flush=True)
             call_started = time.monotonic()
             try:
-                response, usage = request_completion(llm, prompt, cache=identity['pipeline'] == 'direct')
+                if request_ledger is None:
+                    response, usage = request_completion(llm, prompt, cache=identity['pipeline'] == 'direct')
+                else:
+                    response, usage = request_ledger.completion(llm, prompt, purpose='code_generation',
+                        retry=response_retry, cache=identity['pipeline'] == 'direct')
             finally:
                 record['llm_seconds'] = time.monotonic() - call_started
             record['usage'] = usage
@@ -251,6 +256,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             if validation is not None:
                 write_json(directory / 'validation.json', candidate_validation)
                 write_json(run_dir / 'result.json', validation)
+            if request_ledger is not None:
+                request_ledger.event(request_ledger.last_id, status=record['response_status'])
             record_round(run_dir, state, record)
             if validation and validation['all_passed']:
                 return finish_trial(run_dir, state, 'passed', validation)
