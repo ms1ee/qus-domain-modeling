@@ -2,13 +2,17 @@
 
 DEFAULT_SEED_BASE = 42
 DEFAULT_FEEDBACK_LEVEL = 1
+SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 4)
 # llama.cpp reserves UINT32_MAX for a fresh random seed, not a fixed seed.
 MAX_SEED = 2**32 - 2
 
 
 def validate_feedback_level(level):
-    if type(level) is not int or level not in (0, 1, 2, 3):
-        raise ValueError('feedback_level must be 0, 1, 2, or 3')
+    if type(level) is int and level == 3:
+        raise ValueError('feedback_level 3 is reserved for Level 2 + KG and is not implemented yet; '
+                         'use 4 for detailed failures')
+    if type(level) is not int or level not in SUPPORTED_FEEDBACK_LEVELS:
+        raise ValueError('feedback_level must be 0, 1, 2, or 4 (3 is reserved for Level 2 + KG)')
     return level
 
 

@@ -22,7 +22,8 @@ from config import MODELS, ROOT_DIR
 from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
-from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, seed_schedule, validate_feedback_level, effective_max_repairs
+from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
+                        seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 
 ROOT = Path(ROOT_DIR)
@@ -293,9 +294,11 @@ def main(argv=None):
                         help='Repair requests per trial (default: 10; forced to 0 at feedback level 0)')
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format retries per budget step (default: 3; 0..10)')
-    parser.add_argument('--feedback-level', type=int, choices=(0, 1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
+    parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 3: detailed failures; levels 1-3 include filtered repair history')
+                             '2: score and item outcomes; 4: detailed failures (previously 3); '
+                             'levels 1, 2, 4 include filtered repair history; '
+                             '3 is reserved for Level 2 + KG (not implemented)')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')

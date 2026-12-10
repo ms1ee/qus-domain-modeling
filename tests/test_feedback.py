@@ -27,7 +27,7 @@ def section(prompt, name):
     return json.loads(match.group(1)) if match else None
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_feedback_projection_never_leaks_details_through_history(level):
     prompt = build_prompt(FIXED, {'src/main.py': 'CURRENT_CODE'}, VALIDATION, HISTORY,
                           feedback_level=level, format_error='FORMAT_FEEDBACK')
@@ -50,7 +50,7 @@ def test_feedback_projection_never_leaks_details_through_history(level):
             'METRIC_ERROR': {'status': 'fail'}}}
         assert history[0]['failed_items'] == {'OLD_METRIC': 'fail'}
         assert '"error"' not in json.dumps(history)
-    if level < 3:
+    if level in (1, 2):
         for hidden in ('test_hidden', 'pytest hidden.py', 'hidden_value', 'HiddenException',
                        'source-secret'):
             assert hidden not in prompt
@@ -60,7 +60,7 @@ def test_feedback_projection_never_leaks_details_through_history(level):
             assert detail in prompt
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_unmeasured_validation_is_never_fabricated_as_zero(level):
     prompt = build_prompt(FIXED, {}, None, [], feedback_level=level)
     assert section(prompt, 'LatestValidation') == {'evaluated': False, 'message': 'No valid test result yet.'}
@@ -82,7 +82,7 @@ def test_low_feedback_fitting_preserves_policy_and_records_effective_limits(leve
         assert all('OLD_METRIC' not in p for p in requests)
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_history_shrinks_to_recent_rounds_without_dropping_current_code(level):
     history = [{**HISTORY[0], 'round': i, 'repeat_of_round': i - 1 if i else None,
                 'changed_paths': ['src/old_attempt.py'] if i == 0 else []}
@@ -102,7 +102,7 @@ def test_history_shrinks_to_recent_rounds_without_dropping_current_code(level):
     assert all('CURRENT_CODE' in p and 'FIXED_PRD' in p for p in calls)
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_actual_repair_keeps_full_evidence_but_only_sends_selected_feedback(level, tiny_benchmark, tmp_path):
     from generate import run_once
     model = FakeLLM([BAD, GOOD])
@@ -114,7 +114,7 @@ def test_actual_repair_keeps_full_evidence_but_only_sends_selected_feedback(leve
     assert feedback['passed'] == 0 and feedback['total'] == 1
     if level == 1:
         assert set(feedback) == {'passed', 'total'}
-    if level < 3:
+    if level in (1, 2):
         assert 'test_sum.py' not in model.prompts[1]
     else:
         assert 'assert 0 == 5' in model.prompts[1] and '<RepairHistory>' in model.prompts[1]
@@ -129,7 +129,7 @@ def test_actual_repair_keeps_full_evidence_but_only_sends_selected_feedback(leve
     assert context['feedback_level'] == level and context['history_mode'] == 'full'
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_repeated_and_rejected_attempts_remain_visible_with_their_original_evaluation(
         level, tiny_benchmark, tmp_path):
     from generate import run_once
@@ -150,11 +150,11 @@ def test_repeated_and_rejected_attempts_remain_visible_with_their_original_evalu
         assert '1.1' not in json.dumps(history)
     elif level == 2:
         assert all(r['failed_items'] == {'1.1': 'fail'} for r in history)
-    if level < 3:
+    if level in (1, 2):
         assert 'assert 0 == 5' not in model.prompts[3] and 'test_sum.py' not in model.prompts[3]
 
 
-@pytest.mark.parametrize('level', [1, 2, 3])
+@pytest.mark.parametrize('level', [1, 2, 4])
 def test_unmeasured_history_stays_unknown_until_a_valid_revision_is_evaluated(
         level, tiny_benchmark, tmp_path):
     from generate import run_once
@@ -189,10 +189,16 @@ def test_failed_evaluation_of_new_code_does_not_claim_an_older_evaluation(
     assert record['validation'] is None and record['validation_round'] is None
 
 
-@pytest.mark.parametrize('level', [-1, 4, True, '1'])
+@pytest.mark.parametrize('level', [-1, 3, 5, True, '1'])
 def test_invalid_feedback_rejected_before_creating_trial(level, tiny_benchmark, tmp_path):
     from generate import run_once
     model = FakeLLM([GOOD])
     with pytest.raises(ValueError, match='feedback'):
         run_once(model, '44', 'sum', False, tmp_path / 'invalid', feedback_level=level)
     assert not model.prompts and not (tmp_path / 'invalid').exists()
+
+
+def test_reserved_kg_level_rejected_before_prompt_preflight():
+    with pytest.raises(ValueError, match='KG.*not implemented'):
+        fit_prompt(FIXED, {}, VALIDATION, HISTORY, feedback_level=3,
+                   preflight=lambda _: pytest.fail('reserved KG level must not reach model preflight'))

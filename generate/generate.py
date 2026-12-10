@@ -10,7 +10,8 @@ from artifacts import snapshot_hashes, write_json, ArtifactIntegrityError, sourc
 from session import create_state
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
-from experiment import DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, iteration_seed, seed_schedule, effective_max_repairs
+from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
+                        iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -162,9 +163,11 @@ def main():
                         help='Repair requests after initial generation (default: 10; forced to 0 at feedback level 0)')
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format response retries per repair step (default: 3; 0..10)')
-    parser.add_argument('--feedback-level', type=int, choices=(0, 1, 2, 3), default=DEFAULT_FEEDBACK_LEVEL,
+    parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 3: detailed failures; levels 1-3 include filtered repair history')
+                             '2: score and item outcomes; 4: detailed failures (previously 3); '
+                             'levels 1, 2, 4 include filtered repair history; '
+                             '3 is reserved for Level 2 + KG (not implemented)')
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
     args = parser.parse_args()

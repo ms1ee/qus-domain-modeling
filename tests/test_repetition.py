@@ -182,7 +182,8 @@ def test_default_batch_uses_both_pipelines_three_seeds_and_score_feedback(batch_
     assert not (repo / 'output').exists() and not Path(env['FIXTURE_EVENTS']).exists()
 
 
-@pytest.mark.parametrize('args', [('--feedback-level', '-1'), ('--feedback-level', '4'),
+@pytest.mark.parametrize('args', [('--feedback-level', '-1'), ('--feedback-level', '3'),
+    ('--feedback-level', '5'),
     ('--seed-base', '-1'), ('--seed-base', '4294967295'),
     ('--seed-base', '4294967294', '--iters', '2')])
 def test_invalid_conditions_fail_before_loading_or_creating_output(batch_repo, args):
@@ -192,7 +193,7 @@ def test_invalid_conditions_fail_before_loading_or_creating_output(batch_repo, a
     assert not (repo / 'output').exists() and not Path(env['FIXTURE_EVENTS']).exists()
 
 
-@pytest.mark.parametrize('changed_args', [('--seed-base', '43'), ('--feedback-level', '3')])
+@pytest.mark.parametrize('changed_args', [('--seed-base', '43'), ('--feedback-level', '4')])
 def test_manual_generator_cannot_skip_trial_from_different_conditions(
         changed_args, tiny_benchmark, tmp_path, endpoint, runtime_fixture, monkeypatch):
     import generate
@@ -228,7 +229,7 @@ def test_later_conflicting_trial_is_rejected_before_earlier_missing_trial_runs(
                                   feedback_level=1, max_repairs=0)
         assert state['status'] == 'passed'
         monkeypatch.setattr(sys, 'argv', ['generate.py', 'gpt-oss-20b', '44', 'vanilla', '2', 'manual',
-                                        '--max-repairs', '0', '--feedback-level', '3'])
+                                        '--max-repairs', '0', '--feedback-level', '4'])
         with pytest.raises(RuntimeError, match='different|differs'):
             generate.main()
     assert len(requests) == 1, 'the earlier missing trial must not start before conflict checking'
@@ -254,11 +255,12 @@ def test_failed_trial_request_records_feedback_and_seed(
 
 
 @pytest.mark.parametrize('model,args', [
+    ('gpt-oss-20b', ['--feedback-level', '3']),
     ('gpt-oss-20b', ['--seed-base', '-1']),
     ('gpt-oss-20b', ['--seed-base', '4294967295']),
     ('Claude-Haiku-5.5', ['--seed-base', '42']),
 ])
-def test_manual_invalid_seed_conditions_fail_before_provider_construction(model, args, tmp_path, monkeypatch):
+def test_manual_invalid_conditions_fail_before_provider_construction(model, args, tmp_path, monkeypatch):
     import generate
     monkeypatch.setattr(generate, 'make_llm', lambda *_: pytest.fail('must validate before model setup'))
     monkeypatch.setattr(generate, 'OUTDIR_BASE', str(tmp_path))
@@ -284,13 +286,34 @@ def test_summary_never_pools_different_feedback_conditions(tmp_path, capsys):
     from repair import evaluation
     rows = [{'task': '44', 'prd': 'vanilla', 'pipeline': 'direct', 'iter': 0, 'seed': 42,
              'feedback_level': level, 'passed': score, 'total': 1, 'items': {}, 'status': 'repair_limit'}
-            for level, score in ((1, 0), (3, 1), (None, 0))]
+            for level, score in ((1, 0), (3, 1), (4, 0), (None, 0))]
     rows[-1].pop('feedback_level')
     rows[-1].pop('seed')
     evaluation.summarize(tmp_path, rows)
     output = capsys.readouterr().out
-    assert '33.3%' not in output and 'feedback=1' in output and 'feedback=3' in output
+    # Historical level 3 remains readable without being relabeled as level 4.
+    assert '25.0%' not in output and 'feedback=1' in output and 'feedback=3' in output
+    assert 'feedback=4' in output
     assert 'feedback=unknown' in output
     saved = json.loads((tmp_path / 'summary.json').read_text())
-    assert [r['feedback_level'] for r in saved] == [1, 3, None]
-    assert [r['seed'] for r in saved] == [42, 42, None]
+    assert [r['feedback_level'] for r in saved] == [1, 3, 4, None]
+    assert [r['seed'] for r in saved] == [42, 42, 42, None]
+
+
+def test_batch_level_four_delivers_detailed_failures_and_records_condition(batch_repo, endpoint):
+    repo, env = batch_repo
+    with endpoint([(200, completion(text)) for text in (BAD, GOOD, BAD, GOOD)]) as (url, requests):
+        env['LMSTUDIO_API_BASE'] = url
+        result = execute(repo, env, '--projects', '37', '--pipeline', 'direct', '--iters', '1',
+                         '--max-repairs', '1', '--feedback-level', '4')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(requests) == 4
+    for request in (requests[1], requests[3]):
+        prompt = request['messages'][-1]['content']
+        assert 'test_sum.py' in prompt and 'assert 0 == 5' in prompt
+        assert section(prompt, 'RepairHistory')[0]['failed_items'] == {'1.1.1': 'fail'}
+    batch = repo / 'output/batches/fixture'
+    assert json.loads((batch / 'manifest.json').read_text())['feedback_level'] == 4
+    rows = json.loads((batch / 'summary.json').read_text())
+    assert len(rows) == 2
+    assert all(row['feedback_level'] == 4 and row['passed'] == 1 for row in rows)

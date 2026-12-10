@@ -30,16 +30,18 @@ def _validation_view(validation, limit, level):
         view['items'] = {metric: {'status': 'pass' if item['status'] == 'pass' else 'fail'}
                          for metric, item in validation.get('items', {}).items()}
         return view
-    view['source_hash'] = validation.get('source_hash')
-    view['items'] = {}
-    for metric, item in validation.get('items', {}).items():
-        cases = []
-        for case in item['cases']:
-            if case['status'] != 'pass':
-                cases.append({'node': case.get('node'), 'command': case.get('command'),
-                              'status': case['status'], 'message': _excerpt(case.get('message', ''), limit)})
-        view['items'][metric] = {'status': item['status'], 'failures': cases}
-    return view
+    if level == 4:
+        view['source_hash'] = validation.get('source_hash')
+        view['items'] = {}
+        for metric, item in validation.get('items', {}).items():
+            cases = []
+            for case in item['cases']:
+                if case['status'] != 'pass':
+                    cases.append({'node': case.get('node'), 'command': case.get('command'),
+                                  'status': case['status'], 'message': _excerpt(case.get('message', ''), limit)})
+            view['items'][metric] = {'status': item['status'], 'failures': cases}
+        return view
+    raise ValueError(f'No validation view for feedback_level {level}')
 
 
 def _history_view(history, mode, feedback_level):
@@ -57,7 +59,7 @@ def _history_view(history, mode, feedback_level):
         if feedback_level == 2:
             # History must not reveal error/skip/timeout details hidden by level 2.
             row['failed_items'] = {metric: 'fail' for metric in (item.get('failed_items') or {})}
-        elif feedback_level == 3:
+        elif feedback_level == 4:
             row['failed_items'] = item.get('failed_items')
         if recent:
             row['source_hash'] = item.get('source_hash')
@@ -94,7 +96,7 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
                format_error: str | None = None, feedback_level=DEFAULT_FEEDBACK_LEVEL) -> dict:
     validate_feedback_level(feedback_level)
     policies = [('none', 6000)] if feedback_level == 0 else [('full', 6000), ('recent', 6000), ('none', 6000)]
-    if feedback_level == 3 or format_error:
+    if feedback_level == 4 or format_error:
         policies.extend([('none', 1500), ('none', 400)])
     for mode, chars in policies:
         prompt = build_prompt(fixed, files, validation, history, format_error=format_error,
@@ -109,7 +111,7 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
             if feedback_level != 0 and mode == 'none':
                 omissions.append('recent_history')
             if chars < 6000:
-                label = 'failure_excerpts' if feedback_level == 3 else 'response_feedback'
+                label = 'failure_excerpts' if feedback_level == 4 else 'response_feedback'
                 omissions.append(f'{label}_{chars}_characters')
             return {'prompt': prompt, 'rendered_tokens': measured['tokens'], 'input_budget': budget,
                     'feedback_level': feedback_level, 'history_mode': mode, 'error_chars': chars,
