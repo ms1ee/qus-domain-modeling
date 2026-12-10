@@ -1,0 +1,46 @@
+[Failing test] 6.1  test_fare.py::TestFare::test_fare_boundary_conditions
+[Executed code during this test]
+  fare_calculator.Sum_money(distance)
+  reads FARE_TIERS = [(6, 3), (12, 4), (22, 5), (32, 6)]
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.3 b15 "Progressive Tier: 6-12 kilometers (4 yuan), 12-22 kilometers (5 yuan), 22-32 kilometers (6 yuan)"
+      <- FARE_TIERS  0.48; 22, 12, 32, tier, fare
+  §2.3 b18 "Support for ceiling rounding support for fractional distances"
+      <- Sum_money  0.45; ceil, round, fare, distance
+  §2.4 b23 "Computed fare result (formatted as "Fare: X yuan")"
+      <- Sum_money  0.29; yuan, fare
+  §2.3 b14 "Implements a fare calculation algorithm based on Beijing Subway fare structure, recognizing the following fare tiers:"
+      <- Sum_money  0.28; tier, fare
+  §2.3 b16 "Provides accurate fare conversion based on the calculated distance:"
+      <- Sum_money  0.27; fare, distance
+  §2.3 b17 "Distance-to-fare mapping conversion"
+      <- Sum_money  0.25; fare, distance
+  §2.5 b41 "`--max_transfers`: Set maximum transfer limit"
+      <- Sum_money  0.21; limit
+  §2.5 b49 "Fare calculation exception handling"
+      <- Sum_money  0.20; error, fare
+
+[Failing test] 6.2  test_fare.py::TestFare::test_extended_fare_rules
+[Executed code during this test]
+  fare_calculator.Sum_money(distance)
+  reads FARE_TIERS = [(6, 3), (12, 4), (22, 5), (32, 6)]
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.3 b15 "Progressive Tier: 6-12 kilometers (4 yuan), 12-22 kilometers (5 yuan), 22-32 kilometers (6 yuan)"
+      <- FARE_TIERS  0.48; 22, 12, 32, tier, fare
+  §2.3 b18 "Support for ceiling rounding support for fractional distances"
+      <- Sum_money  0.45; ceil, round, fare, distance
+  §2.4 b23 "Computed fare result (formatted as "Fare: X yuan")"
+      <- Sum_money  0.29; yuan, fare
+  §2.3 b14 "Implements a fare calculation algorithm based on Beijing Subway fare structure, recognizing the following fare tiers:"
+      <- Sum_money  0.28; tier, fare
+  §2.3 b16 "Provides accurate fare conversion based on the calculated distance:"
+      <- Sum_money  0.27; fare, distance
+  §2.3 b17 "Distance-to-fare mapping conversion"
+      <- Sum_money  0.25; fare, distance
+  §2.5 b41 "`--max_transfers`: Set maximum transfer limit"
+      <- Sum_money  0.21; limit
+  §2.5 b49 "Fare calculation exception handling"
+      <- Sum_money  0.20; error, fare
+
+[Across 5 runs of this PRD] suspiciousness of PRD items (Ochiai):
+  §2.3 b15 0.56, §2.3 b18 0.51, §2.4 b23 0.44, §2.3 b16 0.42, §2.3 b17 0.41, §2.3 b14 0.38, §2.5 b49 0.37, §2.5 b45 0.33

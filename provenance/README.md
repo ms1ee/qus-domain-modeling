@@ -1,4 +1,8 @@
-# Provenance graph + 요구사항 단위 결함 위치 추정 (v0, 탐색 단계)
+# provenance/ 기술 메모
+
+> 개념, 데이터 흐름, 그림, 실행 방법은 repo 최상위의 [`README_PG.md`](../README_PG.md)를 먼저 본다. 이 파일은 버전별 구현 메모다.
+
+## v0: Provenance graph + 요구사항 단위 결함 위치 추정 (탐색 단계)
 
 `output/`에 이미 있는 생성 결과(Claude 3모델, L0)를 읽어서, 실패한 테스트로부터
 결함을 넣은 PRD 문장을 찾아내는지 평가한다. LLM 호출과 API 비용은 없다.

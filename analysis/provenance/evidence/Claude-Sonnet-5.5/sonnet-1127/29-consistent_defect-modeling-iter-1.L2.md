@@ -1,0 +1,145 @@
+[Failing test] 3.2a  test_rider_initialization.py::test_rider_initial_position
+[Executed code during this test]
+  rider.Rider.__init__(rider_id)
+  rider.Rider._record(event, order_id)
+  system.init_system()
+  globalvar._init()
+  globalvar.get_value(key, default)
+  globalvar.set_value(key, value)
+  reads _state = {}
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.4 b37 "Special case handling:"
+      <- Rider.__init__  0.62; case, special, path
+  §2.3 b30 "Keep completed orders in the rider's order list as delivery history."
+      <- Rider  0.45; history, delivery, order, rider
+  §2.3 b32 "Record order completion time and delivery efficiency data."
+      <- Rider._record  0.40; record, time, order
+  §2.2 b16 "Idle (0) → Picking Up (1): When a new order is assigned."
+      <- Rider.__init__  0.38; idle, state, order, rider
+  §2.5 b41 "Status monitoring features:"
+      <- Rider  0.34; statu
+  §2.2 b14 "Status Management: `state` (1=idle, 2=picking up, 3=delivering), `orders` (list of assigned orders), `special_case` (flag for special states)."
+      <- Rider.__init__  0.32; special, case, idle, state, order, rider
+  §2.1 b2 "System Funds: 1000 (to support rider recruitment and operational costs)"
+      <- init_system  0.32; 1000, fund, initialize, rider
+  §2.2 b15 "Rider state transition logic:"
+      <- init_system  0.32; state, rider
+[Possible conflict] b16 ['0', '1'] vs b14 ['1', '2', '3'] (shared: assign, idle, order, pick, state)
+
+[Failing test] 3.2b  test_rider_initialization.py::test_rider_initial_speed
+[Executed code during this test]
+  rider.Rider.__init__(rider_id)
+  rider.Rider._record(event, order_id)
+  system.init_system()
+  globalvar._init()
+  globalvar.get_value(key, default)
+  globalvar.set_value(key, value)
+  reads _state = {}
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.4 b37 "Special case handling:"
+      <- Rider.__init__  0.62; case, special, path
+  §2.3 b30 "Keep completed orders in the rider's order list as delivery history."
+      <- Rider  0.45; history, delivery, order, rider
+  §2.3 b32 "Record order completion time and delivery efficiency data."
+      <- Rider._record  0.40; record, time, order
+  §2.2 b16 "Idle (0) → Picking Up (1): When a new order is assigned."
+      <- Rider.__init__  0.38; idle, state, order, rider
+  §2.5 b41 "Status monitoring features:"
+      <- Rider  0.34; statu
+  §2.2 b14 "Status Management: `state` (1=idle, 2=picking up, 3=delivering), `orders` (list of assigned orders), `special_case` (flag for special states)."
+      <- Rider.__init__  0.32; special, case, idle, state, order, rider
+  §2.1 b2 "System Funds: 1000 (to support rider recruitment and operational costs)"
+      <- init_system  0.32; 1000, fund, initialize, rider
+  §2.2 b15 "Rider state transition logic:"
+      <- init_system  0.32; state, rider
+[Possible conflict] b16 ['0', '1'] vs b14 ['1', '2', '3'] (shared: assign, idle, order, pick, state)
+
+[Failing test] 4.2  test_rider_state_transition.py::test_rider_state_transition
+[Executed code during this test]
+  rider.Rider.move()
+  rider.Rider.__init__(rider_id)
+  grid_map.GridMap.to_grid(v)
+  globalvar._init()
+  globalvar.get_value(key, default)
+  order_model.Order.__init__(res_pos, cus_pos)
+  reads _state = {}
+  reads _counter = itertools.count(1)
+  reads _grid = GridMap()
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.3 b32 "Record order completion time and delivery efficiency data."
+      <- Order  0.71; record, completion, delivery, time, order
+  §2.3 b29 "Order completion handling:"
+      <- Rider.move  0.68; completion, order
+  §2.2 b18 "Delivering (2) → Picking Up (1): Upon completing the order delivery."
+      <- Rider.move  0.64; complet, deliver, pick, state, order
+  §2.4 b37 "Special case handling:"
+      <- Rider.__init__  0.62; case, special, path
+  §2.4 b34 "Based on a 10x10 grid system with 100x100 unit cells."
+      <- GridMap  0.61; 100, cell, unit, path, grid
+  §2.3 b24 "Automatic Coordinate Transformation: Converts input coordinates to the top-left corner of the corresponding grid cell."
+      <- GridMap.to_grid  0.58; corner, top, convert, left, cell, coordinate
+  §2.6 b52 "`orders`: Displays details for all orders, including start time, restaurant location, customer location, distance, time taken, and the assigned rider."
+      <- Order  0.56; taken, start, distance, time, customer, restaurant
+  §2.2 b17 "Picking Up (1) → Delivering (2): Upon arriving at the restaurant's coordinates."
+      <- Rider.move  0.56; arriv, deliver, pick, state
+
+[Failing test] 5.2  test_rider_movement.py::test_rider_movement
+[Executed code during this test]
+  rider.Rider.move()
+  rider.Rider.__init__(rider_id)
+  grid_map.GridMap.to_grid(v)
+  globalvar._init()
+  globalvar.get_value(key, default)
+  order_model.Order.__init__(res_pos, cus_pos)
+  reads _state = {}
+  reads _counter = itertools.count(1)
+  reads _grid = GridMap()
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.3 b32 "Record order completion time and delivery efficiency data."
+      <- Order  0.71; record, completion, delivery, time, order
+  §2.3 b29 "Order completion handling:"
+      <- Rider.move  0.68; completion, order
+  §2.2 b18 "Delivering (2) → Picking Up (1): Upon completing the order delivery."
+      <- Rider.move  0.64; complet, deliver, pick, state, order
+  §2.4 b37 "Special case handling:"
+      <- Rider.__init__  0.62; case, special, path
+  §2.4 b34 "Based on a 10x10 grid system with 100x100 unit cells."
+      <- GridMap  0.61; 100, cell, unit, path, grid
+  §2.3 b24 "Automatic Coordinate Transformation: Converts input coordinates to the top-left corner of the corresponding grid cell."
+      <- GridMap.to_grid  0.58; corner, top, convert, left, cell, coordinate
+  §2.6 b52 "`orders`: Displays details for all orders, including start time, restaurant location, customer location, distance, time taken, and the assigned rider."
+      <- Order  0.56; taken, start, distance, time, customer, restaurant
+  §2.2 b17 "Picking Up (1) → Delivering (2): Upon arriving at the restaurant's coordinates."
+      <- Rider.move  0.56; arriv, deliver, pick, state
+
+[Failing test] 8.1  test_order_completion.py::test_order_completion
+[Executed code during this test]
+  rider.Rider.move()
+  rider.Rider.__init__(rider_id)
+  grid_map.GridMap.to_grid(v)
+  globalvar._init()
+  globalvar.get_value(key, default)
+  globalvar.set_value(key, value)
+  reads _state = {}
+  reads _counter = itertools.count(1)
+  reads _grid = GridMap()
+[PRD items linked to the executed code]  (strength; shared terms)
+  §2.3 b32 "Record order completion time and delivery efficiency data."
+      <- Order  0.71; record, completion, delivery, time, order
+  §2.3 b29 "Order completion handling:"
+      <- Rider.move  0.68; completion, order
+  §2.2 b18 "Delivering (2) → Picking Up (1): Upon completing the order delivery."
+      <- Rider.move  0.64; complet, deliver, pick, state, order
+  §2.4 b37 "Special case handling:"
+      <- Rider.__init__  0.62; case, special, path
+  §2.4 b34 "Based on a 10x10 grid system with 100x100 unit cells."
+      <- GridMap  0.61; 100, cell, unit, path, grid
+  §2.3 b24 "Automatic Coordinate Transformation: Converts input coordinates to the top-left corner of the corresponding grid cell."
+      <- GridMap.to_grid  0.58; corner, top, convert, left, cell, coordinate
+  §2.6 b52 "`orders`: Displays details for all orders, including start time, restaurant location, customer location, distance, time taken, and the assigned rider."
+      <- Order  0.56; taken, start, distance, time, customer, restaurant
+  §2.2 b17 "Picking Up (1) → Delivering (2): Upon arriving at the restaurant's coordinates."
+      <- Rider.move  0.56; arriv, deliver, pick, state
+
+[Across 5 runs of this PRD] suspiciousness of PRD items (Ochiai):
+  §2.2 b16 0.55, §2.4 b37 0.55, §2.2 b18 0.55, §2.3 b32 0.54, §2.3 b29 0.50, §2.2 b14 0.49, §2.3 b30 0.46, §2.6 b51 0.46
