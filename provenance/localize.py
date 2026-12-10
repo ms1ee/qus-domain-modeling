@@ -103,6 +103,8 @@ def score_condition(task, runs, items, I, tests, mtexts, params):
             cf = cov_path(params["coverage_dir"], rd)
             if os.path.exists(cf):
                 g.use_coverage(cf)
+                if params.get("granularity") == "line":
+                    g.use_lines(cf)
             elif os.path.isdir(os.path.join(rd, "src")):
                 raise FileNotFoundError(f"coverage missing for {rd}; run python -m provenance.coverage_run")
             # a run without src/ (generation failed) reaches nothing either way
@@ -136,6 +138,38 @@ def score_condition(task, runs, items, I, tests, mtexts, params):
         scores["graph_only"][it.idx] = e_f / F if F else 0.0
     return scores, {"runs": len(runs), "fail_pairs": F, "pass_pairs": P, "fail_metrics": dict(fail_metrics),
                     "ef": dict(ef), "ep": dict(ep)}
+
+
+def _avg_ranks(score, items):
+    vals = sorted(((score.get(it.idx, 0.0), it.idx) for it in items), key=lambda x: -x[0])
+    ranks, i = {}, 0
+    while i < len(vals):
+        j = i
+        while j + 1 < len(vals) and abs(vals[j + 1][0] - vals[i][0]) < 1e-12:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[vals[k][1]] = (i + j) / 2 + 1
+        i = j + 1
+    return ranks
+
+
+def fuse(scores, items, names, how="rrf", k0=60):
+    """Combine rankings. rrf: reciprocal rank fusion (Cormack et al., SIGIR 2009, k0=60);
+    lin: mean of min-max normalised scores."""
+    out = {}
+    if how == "rrf":
+        rks = [_avg_ranks(scores[n], items) for n in names]
+        for it in items:
+            out[it.idx] = sum(1.0 / (k0 + r[it.idx]) for r in rks)
+    else:
+        norm = []
+        for n in names:
+            v = [scores[n].get(it.idx, 0.0) for it in items]
+            lo, hi = min(v), max(v)
+            norm.append({it.idx: ((scores[n].get(it.idx, 0.0) - lo) / (hi - lo) if hi > lo else 0.0) for it in items})
+        for it in items:
+            out[it.idx] = sum(nm[it.idx] for nm in norm) / len(norm)
+    return out
 
 
 def rank_pessimistic(score, items, gold):
@@ -183,9 +217,11 @@ def main(argv=None):
     ap.add_argument("--reach", choices=["static", "coverage"], default="static",
                     help="static: call-graph guess; coverage: functions executed by each test")
     ap.add_argument("--coverage-dir", default="analysis/provenance/coverage")
+    ap.add_argument("--granularity", choices=["function", "line"], default="function",
+                    help="with --reach coverage: link PRD items to executed functions or executed statements")
     a = ap.parse_args(argv)
     params = {k: getattr(a, k) for k in DEFAULTS}
-    params["reach"], params["coverage_dir"] = a.reach, a.coverage_dir
+    params["reach"], params["coverage_dir"], params["granularity"] = a.reach, a.coverage_dir, a.granularity
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
 
@@ -205,6 +241,8 @@ def main(argv=None):
         I = idf(items)
         golds = gold_items(items, f"benchmark/{task}/{prd}_log.json")
         scores, spec = score_condition(task, rlist, items, I, tests, mtexts, params)
+        scores["hybrid_rrf"] = fuse(scores, items, ["ochiai", "lexical"], "rrf")
+        scores["hybrid_lin"] = fuse(scores, items, ["ochiai", "lexical"], "lin")
 
         failing = set(spec["fail_metrics"])
         gold_all = {g["item_idx"] for g in golds if g["item_idx"]}

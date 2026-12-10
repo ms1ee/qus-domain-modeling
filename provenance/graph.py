@@ -57,6 +57,7 @@ def _domain_vocab(run_dir):
 class RunGraph:
     def __init__(self, run_dir, items, item_idf, test_nodes, params=None):
         self.p = dict(DEFAULTS, **(params or {}))
+        self._run_dir = run_dir
         self.items, self.idf = items, item_idf
         self.symbols, self.by_name = index_src(os.path.join(run_dir, "src"))
         self.test_nodes = test_nodes
@@ -127,6 +128,48 @@ class RunGraph:
         return dist
 
     # --- PRD side ----------------------------------------------------------
+    def use_lines(self, cov_file):
+        """Statement-level linking: units are executed statements and constant elements."""
+        from .line_units import index_units
+        rec = json.load(open(cov_file, encoding="utf-8"))
+        self._line_cov = rec["nodes"]
+        self._units = index_units(os.path.join(self._run_dir, "src"))
+        self._unit_vocab = {}
+        for fu in self._units.values():
+            self._unit_vocab.update(fu.units)
+
+    def reached_units(self, node):
+        v = self._line_cov.get(node)
+        if not v or v.get("status_here") in (None, "missing") or "lines" not in v:
+            return None                      # caller falls back to function level
+        uids = set()
+        for f, lines in v["lines"].items():
+            fu = self._units.get(f)
+            if fu is None:
+                continue
+            for ln in lines:
+                u = fu.line_unit.get(ln)
+                if u:
+                    uids.add(u)
+        for csid in v.get("consts", []):
+            f, name = csid.split("::", 1)
+            fu = self._units.get(f)
+            if fu:
+                uids.update(fu.const_units.get(name, []))
+        return uids
+
+    def _vsim(self, item, key, voc):
+        if (item.idx, key) not in self._sim_cache:
+            own = set(item.terms)
+            ctx = set(item.ctx_terms) - own
+            cw = self.p["ctx_weight"]
+            den = sum(self.idf.get(w, 0.0) for w in own) + cw * sum(self.idf.get(w, 0.0) for w in ctx)
+            num = (sum(self.idf.get(w, 0.0) for w in own if w in voc)
+                   + cw * sum(self.idf.get(w, 0.0) for w in ctx if w in voc))
+            s = num / den if den > 0 else 0.0
+            self._sim_cache[(item.idx, key)] = s if s >= self.p["min_sim"] else 0.0
+        return self._sim_cache[(item.idx, key)]
+
     def sim(self, item, sid):
         key = (item.idx, sid)
         if key not in self._sim_cache:
@@ -145,6 +188,16 @@ class RunGraph:
         """{item_idx: r} for a metric made of one or more pytest nodes."""
         r = {}
         for node in nodes:
+            if getattr(self, "_line_cov", None) is not None:
+                uids = self.reached_units(node)
+                if uids is not None:
+                    for u in uids:
+                        voc = self._unit_vocab[u]
+                        for it in self.items:
+                            v = self._vsim(it, "u:" + u, voc)
+                            if v > r.get(it.idx, 0.0):
+                                r[it.idx] = v
+                    continue
             for sid, d in self.reached(node).items():
                 w = self.p["decay"] ** d
                 for it in self.items:

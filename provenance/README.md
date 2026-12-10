@@ -60,3 +60,30 @@ python -m provenance.localize --reach coverage --out analysis/provenance_cov
 - `coverage_run.py`: 실행마다 고정 테스트를 pytest + pytest-cov(`--cov-context=test`)로 한 프로세스에서 다시 돌려, 테스트별로 실제 실행된 함수와 그 함수가 읽은 모듈 상수를 `analysis/provenance/coverage/<model>/<batch>/<run>.json`에 저장한다. 공식 채점(`result.json`)의 통과/실패를 그대로 쓰고, 여기서 본 상태는 비교용으로만 남긴다.
 - 480회 중 478회 기록(2회는 생성 실패로 `src/` 없음). 테스트 노드 5,904개 중 97.2%가 공식 채점과 같은 상태였다. 나머지는 한 프로세스에서 같이 돌린 테스트가 중단돼 기록이 빠진 경우로, 이 노드들은 정적 추정으로 대신한다.
 - 결과: 정적 추정과 거의 같다 (detectable 기준 hit@1 0.38, hit@3 0.60, hit@5 0.64). 결함 문장이 실패 테스트에서 아예 닿지 않은 경우는 139건 중 1건뿐이라, 병목은 도달 여부가 아니라 너무 많은 문장이 함께 닿는 것(구분력)이다.
+
+## 문장 단위 연결과 그래프+텍스트 결합 (v0.2)
+
+```bash
+python -m provenance.coverage_run --jobs 2 --force --only-defects   # 실행된 줄까지 기록
+python -m provenance.localize --reach coverage --out analysis/provenance_cov                        # 함수 단위
+python -m provenance.localize --reach coverage --granularity line --out analysis/provenance_line    # 문장 단위
+```
+
+- `line_units.py`: 코드를 문장(statement) 단위로 나눈다. 단순 문장, 복합문의 조건부(if/for/while 머리), 모듈 상수 컬렉션의 원소 하나(예: `FARE_TABLE`의 한 행). 테스트가 실제로 실행한 줄이 속한 문장과, 실행된 함수가 읽은 상수의 원소들이 도달 단위가 된다. import 때 실행되는 모듈 최상위 줄은 세지 않는다.
+- `hybrid_rrf`: Ochiai 순위와 텍스트 매칭 순위의 reciprocal rank fusion (Cormack et al., SIGIR 2009, k0=60, 조정 없음). `hybrid_lin`: 두 점수를 min-max 정규화해 평균.
+
+결과 (결함 PRD 42개 조건, detectable 기준):
+
+| 방법 | hit@1 | hit@3 | hit@5 | hit@10 | MRR |
+|---|---|---|---|---|---|
+| 함수 단위 Ochiai | 0.38 | 0.60 | 0.64 | 0.69 | 0.50 |
+| 문장 단위 Ochiai | 0.21 | 0.31 | 0.40 | 0.57 | 0.31 |
+| 텍스트 매칭 | 0.31 | 0.50 | 0.93 | 0.95 | 0.50 |
+| 함수 Ochiai + 텍스트 (RRF) | 0.36 | 0.64 | 0.69 | 0.88 | 0.53 |
+| 문장 Ochiai + 텍스트 (RRF) | 0.26 | 0.52 | 0.64 | 0.76 | 0.44 |
+| 함수 + 문장 + 텍스트 (RRF) | 0.38 | 0.60 | 0.69 | 0.71 | 0.51 |
+| 무작위 | 0.07 | 0.20 | 0.31 | 0.55 | – |
+
+- 문장 단위로 좁히면 실패 테스트가 닿는 문장 비율은 62% → 40%로 줄지만, 결함 문장이 아예 안 닿는 경우가 139건 중 1건 → 32건으로 늘어 전체 성능이 떨어진다. 문장 하나의 어휘가 PRD 문장 어휘와 겹치지 않는 경우가 많기 때문이다.
+- 결합은 함수 단위 + 텍스트가 가장 낫지만 개선 폭이 작다 (MRR 0.50 → 0.53, hit@10 0.69 → 0.88). 텍스트 단독의 hit@5 0.93은 넘지 못한다.
+- 관찰 신호(그래프, 커버리지, 텍스트)만으로는 hit@1이 0.31–0.38에서 멈춘다. 후보를 상위 5–10개로 좁히는 데는 쓸 수 있고, 그 안에서 1순위를 가리려면 능동적 확인(LLM 판단 또는 재생성 개입)이 필요해 보인다.

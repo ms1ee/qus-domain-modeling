@@ -28,7 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from .code_index import index_src
 from .localize import find_runs
 
-TIMEOUT = 300
+TIMEOUT = 600
 
 
 def _nodes(run_dir):
@@ -136,6 +136,7 @@ def cover_run(run_dir, bench_dir, out_path):
         classes = {c for c in classes if c in symbols and symbols[c].kind == "class"}
         st = statuses.get(_node_key(node), "missing")
         per_node[node] = {"functions": sorted(executed), "classes": sorted(classes), "consts": sorted(read_consts),
+                          "lines": {f: sorted(ls) for f, ls in files.items()},
                           "status_here": st, "status_official": official[node]}
     rec = {"run": run_dir, "seconds": round(time.time() - t0, 1), "timed_out": timed_out, "nodes": per_node}
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -157,6 +158,7 @@ def main(argv=None):
     ap.add_argument("--only-defects", action="store_true")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--force", action="store_true", help="re-run runs that already have a coverage file")
     a = ap.parse_args(argv)
     todo = []
     for (task, prd, model, pipe), rlist in sorted(find_runs(a.output_root).items()):
@@ -164,7 +166,7 @@ def main(argv=None):
             continue
         for rd in rlist:
             op = cov_path(a.out, rd)
-            if not os.path.exists(op):
+            if a.force or not os.path.exists(op):
                 todo.append((rd, op))
     if a.limit:
         todo = todo[: a.limit]
