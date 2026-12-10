@@ -34,8 +34,14 @@ class RequestLedger:
     def entries(self):
         records = {}
         if self.path.exists():
-            for line in self.path.read_text(encoding='utf-8').splitlines():
-                event = json.loads(line)
+            lines=self.path.read_text(encoding='utf-8').splitlines(keepends=True)
+            for i,line in enumerate(lines):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    if i==len(lines)-1 and not line.endswith('\n'):
+                        break  # A torn finish leaves the durable start as usage-unknown.
+                    raise
                 records.setdefault(event['request_id'], {}).update(event)
         return list(records.values())
 

@@ -14,7 +14,8 @@ def responses(prd, first=BAD, second=GOOD):
     edit={'status':'edit','expected_prd_hash':doc.sha256,'edits':[
           {'op':'replace_item','target_id':rid,'new_text':'Add the two integers and return their sum.',
            'citations':doc.items[rid]['citations']}]}
-    verify={'checks':[{'index':0,'verdict':'supported','reason':'Equivalent clarification.'}]}
+    verify={'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
+                       'reason':'Clarifies that adding and returning are the same operation.'}]}
     return [first,json.dumps(link),json.dumps(edit),json.dumps(verify),second]
 
 
@@ -152,15 +153,17 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
                 self.edits+=1
                 value=json.dumps({'status':'edit','expected_prd_hash':data['expected_prd_hash'],'edits':[
                     {'op':'replace_item','target_id':req['id'],
-                     'new_text':'Return the'+' '*(self.edits+1)+'sum of the two integers.',
+                     'new_text':prd+f' Explicitly apply example {self.edits}: add({self.edits}, 0) returns {self.edits}.',
                      'citations':req['citations']}]})
             elif prompt.startswith(VERIFY_RULES):
-                value='{"checks":[{"index":0,"verdict":"supported"}]}'
+                value=json.dumps({'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
+                    'reason':'Emphasizes one explicitly supplied boundary example.'}]})
             else:
                 value=BAD
             return value,{'response_complete':True,'input_tokens':10,'output_tokens':5,'reasoning_tokens':0}
     llm=BudgetLLM()
     prd=(tiny_benchmark/'44/vanilla_PRD.md').read_text()
+    prd+=' Examples: '+ '; '.join(f'add({i}, 0) returns {i}' for i in range(1,11))+'.'
     state=generate.run_once(llm,'44',prd,False,tmp_path/'budget',feedback_level=3,max_repairs=10)
     assert state['status']=='repair_limit'
     assert state['prd_repairs_used']==10 and state['prd_revision_count']==11

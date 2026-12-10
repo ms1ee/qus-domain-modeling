@@ -23,9 +23,12 @@ def test_source_offsets_and_lineage():
     text = '# Rules\n\n- First.\n- Second.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n'
     before = index_prd(text, revision_id=0)
     second = next(x for x in before.items.values() if x['text'] == '- Second.')
-    after = index_prd(text.replace('- Second.', '- Replaced.\n- Added.'), revision_id=1,
+    first = next(x for x in before.items.values() if x['text'] == '- First.')
+    after = index_prd(text.replace('- First.', '- First.\n\n- Added.').replace('- Second.', '- Replaced.'), revision_id=1,
                       previous=before, edits=[{'op': 'replace_item', 'target_id': second['id'],
-                                               'new_text': '- Replaced.', 'citations': []}])
+                                               'new_text': '- Replaced.', 'citations': []},
+                                              {'op':'insert_item','target_id':first['id'],
+                                               'new_text':'- Added.','citations':[]}])
     assert after.items[second['id']]['text'] == '- Replaced.'
     added = next(x for x in after.items.values() if x['text'] == '- Added.')
     assert added['id'] not in before.items

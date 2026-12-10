@@ -6,13 +6,13 @@ import time
 
 from artifacts import ArtifactIntegrityError, snapshot_hashes, write_json
 from context import ContextBudgetError
-from .schema import POLICY, SCHEMA_VERSION, NORMAL_STOPS, ResponseLimitError, validate_top_k
+from .schema import POLICY, SCHEMA_VERSION, NORMAL_STOPS, ResponseLimitError, validate_top_k, digest
 from .sources import build_registry, index_prd
 from .extract import extract_structure
 from .graph import build_graph, write_graph
 from .ranking import diagnose
 from .requests import RequestLedger, infer_links, now
-from .editing import build_edit_context, propose_prd_revision
+from .editing import build_edit_context, propose_prd_revision, canonical_prd
 from .results import check_bundle, file_hash, summarize_kg_trial
 
 
@@ -47,7 +47,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
            'kg_top_k':top_k,'max_repairs':max_repairs,'max_response_retries':max_response_retries,
            'repairs_used':0,'prd_repairs_used':0,'active_revision':None,'best_revision':None,'rollback_count':0,
            'initial_passed':None,'best_passed':None,'final_passed':None,'latest_candidate_passed':None,
-           'first_pass_round':None,'total':None,'revisions':[],'history':[],
+           'first_pass_round':None,'total':len(scored_items),'revisions':[],'history':[],
            'traceable_metric_count':None,'unresolved_link_count':None,'diagnosis_status':'not_needed',
            'settings':deepcopy(getattr(llm,'settings',{})),
            'input_hashes':{'benchmark':snapshot_hashes(benchmark),'registry':file_hash(root/'inputs.json')}}
@@ -56,6 +56,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
     docs={0:index_prd(prd,revision_id=0)}
     cache={}
     seen={docs[0].sha256}
+    seen_canonical={digest(canonical_prd(prd))}
 
     def save():
         state.update(summarize_kg_trial(state,ledger))
@@ -73,8 +74,14 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
 
     def publish_result():
         if active is not None:
-            result={**validation,**identity,'active_revision':active['revision_id'],
-                    'status':state['status'],'repairs_used':state['repairs_used']}
+            state.update(summarize_kg_trial(state,ledger))
+            state['elapsed_seconds']=time.monotonic()-started
+            state.update(failure_counts=validation.get('failure_counts',{}),all_passed=validation['all_passed'])
+            # Child metrics describe one code sample; outer counters include every KG/PRD/code request.
+            grading={k:validation[k] for k in ('passed','total','items','all_passed','failure_counts',
+                                               'source_hash','input_hashes') if k in validation}
+            excluded={'identity','revisions','history','settings','input_hashes','result_hash','pending_promotion'}
+            result={**grading,**{k:v for k,v in state.items() if k not in excluded},**identity}
             write_json(root/'result.json',result)
             state['result_hash']=file_hash(root/'result.json')
 
@@ -103,6 +110,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                'status':'running'}
         state['revisions'].append(entry)
         state['phase']='generating_code'
+        state['latest_candidate_passed']=None
         save()
         print(f'  [KG] Generate PRD revision {revision}; representative sample 1/1',flush=True)
         child=code_generator(llm,task,document.text,use_modeling,directory/'generation',
@@ -123,9 +131,13 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
         bundle={'revision_id':revision,'parent_revision':parent_revision,'path':f'revisions/{revision:03d}',
                 'prd_hash':document.sha256,'requirements_hash':file_hash(directory/'requirements.json'),
                 'source_hash':candidate['source_hash'],'evaluation_hash':file_hash(result_path),
+                'generation_inputs_hash':file_hash(directory/'generation/inputs.json'),
+                'generation_state_hash':file_hash(directory/'generation/run.json'),
                 'domain_hashes':{name:file_hash(directory/'generation'/name) for name in ('modeling.txt','modeling.json')
                                  if (directory/'generation'/name).exists()}}
         write_json(directory/'bundle.json',bundle)
+        bundle['bundle_hash']=file_hash(directory/'bundle.json')
+        entry['bundle_hash']=bundle['bundle_hash']
         state.update(latest_candidate_passed=candidate['passed'],total=candidate['total'])
         if revision==0:
             state['initial_passed']=candidate['passed']
@@ -194,15 +206,18 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
             state['phase']='editing_prd';save()
             decision=propose_prd_revision(llm,context=context,document=document,registry=registry,
                 diagnostic=diagnostic,seen_prd_hashes=seen,ledger=ledger,max_response_retries=max_response_retries,
-                output_dir=attempt_dir)
+                output_dir=attempt_dir,seen_canonical_hashes=seen_canonical)
             guard()
             if not decision.accepted:
+                if decision.status=='response_retry_limit':
+                    state['failed_stage']='prd_edit'
                 return finish(decision.status,decision.reason)
             parent=active['revision_id']
             document=decision.document
             document.revision_id=len(state['revisions'])
             docs[document.revision_id]=document
             seen.add(document.sha256)
+            seen_canonical.add(digest(canonical_prd(document.text)))
             state['prd_repairs_used']+=1
             state['repairs_used']=state['prd_repairs_used']
             state['history'].append({'revision':document.revision_id,'parent_revision':parent,

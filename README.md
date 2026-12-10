@@ -5,7 +5,7 @@ LM Studio로 처음 실험하는 팀원은 **[LM Studio 실험 안내](README_LM
 ## Setup
 
 ```bash
-conda create -n prdbench python=3.10 -y
+conda create -n prdbench python=3.12 -y
 conda activate prdbench
 pip install -r requirements.txt
 echo "ANTHROPIC_API_KEY=..." > .env
@@ -49,8 +49,9 @@ python eval/evaluate.py Claude-Haiku-5.5 vanilla10-1124
 `--feedback-level 1|2|4`로 점수만 / 점수와 항목별 상태 / 상세 오류를 선택한다.
 세 수준 모두 회차별 점수·변경 파일·동일 코드 반복 이력을 전달하며, 이력에도 선택한 피드백 수준을 적용한다.
 `--feedback-level 0`은 수정 없이 최초 유효 코드만 평가하며 빈 응답·형식 오류 재요청은 유지한다.
-기존 Level 3의 상세 오류 피드백을 4로 옮겼다. 3은 향후 **Level 2 + KG**용으로 예약되어 있으며
-아직 실행할 수 없다. 과거 결과의 `feedback_level: 3`은 당시 상세 오류 조건으로 해석한다.
+기존 Level 3의 상세 오류 피드백을 4로 옮겼다. 현재 `--feedback-level 3`은 **Level 2의 테스트 정보 + KG**로
+근거가 있는 PRD를 수정한 뒤 코드를 새로 생성한다. `--max-repairs`는 이 수준에서 PRD 수정 예산이다.
+과거 결과의 정책 필드 없는 `feedback_level: 3`은 당시 상세 오류 조건으로 해석한다.
 기본값은 1이다. 기본 3회 반복은 seed 42·43·44, `--iters 5`는 42·43·44·45·46으로 반복하며,
 `--seed-base`로 시작값을 바꿀 수 있다. 두 모델의 컨텍스트는 32,768,
 gpt-oss의 추론 강도는 medium이다.

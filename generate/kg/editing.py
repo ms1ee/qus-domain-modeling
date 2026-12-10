@@ -7,7 +7,7 @@ import re
 
 from artifacts import write_json
 from context import ContextBudgetError, _validation_view
-from .schema import EditDecision, EvidenceError, ResponseLimitError
+from .schema import EditDecision, EvidenceError, ResponseLimitError, digest
 from .sources import index_prd, validate_citation
 from .requests import request_json, preflight
 
@@ -51,9 +51,65 @@ def build_edit_context(*, document, registry, diagnostic, validation, history, a
             'diagnostic_artifacts':artifacts, 'history':safe_history}
 
 
-def validate_edit(proposal, *, document, registry, diagnostic, seen_prd_hashes):
+def canonical_prd(text):
+    """Normalize prose layout only; preserve indentation, literals, code and hard breaks."""
+    lines, fence, blank = [], None, False
+    for line in text.splitlines():
+        marker=re.match(r'^ {0,3}(`{3,}|~{3,})',line)
+        if marker:
+            value=marker.group(1)
+            closes=fence and value[0]==fence[0] and len(value)>=len(fence) and not line[marker.end():].strip()
+            fence=None if closes else (fence or value)
+            lines.append(line);blank=False
+            continue
+        if fence or line.startswith(('    ','\t')):
+            lines.append(line);blank=False
+            continue
+        if not line.strip():
+            if not blank:
+                lines.append('')
+            blank=True
+            continue
+        blank=False
+        leading=re.match(r'^ *',line).group()
+        trailing='  ' if line.endswith('  ') else ''
+        body=line[len(leading):].rstrip(' ')
+        # Whitespace inside code spans or quoted strings can be part of a required literal.
+        parts=re.split(r'(`+[^`]*`+|"[^"\n]*"|\x27[^\x27\n]*\x27)',body)
+        body=''.join(part if i%2 else re.sub(r'[ \t]+',' ',part) for i,part in enumerate(parts))
+        lines.append(leading+body+trailing)
+    return '\n'.join(lines).strip('\n')
+
+
+def validate_edit_envelope(proposal):
     if not isinstance(proposal,dict):
         raise EvidenceError('Proposal must be a JSON object')
+    if proposal.get('status') == 'no_supported_edit':
+        if set(proposal)-{'status','reason'}:
+            raise EvidenceError('no_supported_edit must not contain operations')
+        return proposal
+    if (proposal.get('status')!='edit' or set(proposal)!={'status','expected_prd_hash','edits'}
+            or not isinstance(proposal.get('expected_prd_hash'),str)
+            or not isinstance(proposal.get('edits'),list) or not proposal['edits']):
+        raise EvidenceError('Expected edit status, expected_prd_hash and a nonempty edits array')
+    for edit in proposal['edits']:
+        if (not isinstance(edit,dict) or set(edit)!={'op','target_id','new_text','citations'}
+                or edit.get('op') not in ('replace_item','insert_item')
+                or not isinstance(edit.get('target_id'),str) or not isinstance(edit.get('new_text'),str)
+                or not isinstance(edit.get('citations'),list) or not edit['citations']):
+            raise EvidenceError('Invalid edit operation schema')
+        for citation in edit['citations']:
+            if (not isinstance(citation,dict) or
+                    any(not isinstance(citation.get(k),str) or not citation[k].strip()
+                        for k in ('source_id','sha256','quote','claim')) or
+                    any(type(citation.get(k)) is not int for k in ('start','end'))):
+                raise EvidenceError('Citations require source/hash/span/quote and a nonempty supported claim')
+    return proposal
+
+
+def validate_edit(proposal, *, document, registry, diagnostic, seen_prd_hashes,
+                  seen_canonical_hashes=()):
+    validate_edit_envelope(proposal)
     if proposal.get('status') == 'no_supported_edit':
         return EditDecision(False,'model_declared_insufficient_evidence')
     if (proposal.get('status') != 'edit' or proposal.get('expected_prd_hash') != document.sha256
@@ -96,6 +152,9 @@ def validate_edit(proposal, *, document, registry, diagnostic, seen_prd_hashes):
     revised = index_prd(text,revision_id=document.revision_id+1,previous=document,edits=validated)
     if revised.sha256 in seen_prd_hashes or revised.sha256 == document.sha256:
         raise EvidenceError('Unchanged or repeated PRD would resample the same input')
+    normalized=digest(canonical_prd(revised.text))
+    if normalized==digest(canonical_prd(document.text)) or normalized in seen_canonical_hashes:
+        raise EvidenceError('Layout-equivalent or repeated PRD would resample the same input')
     return EditDecision(True,'deterministic_checks_passed',revised,validated,'accepted')
 
 
@@ -107,21 +166,51 @@ If conflicting clauses cannot be resolved from allowed evidence, report no_suppo
 Output {"status":"no_supported_edit"} when no supported change exists, otherwise:
 {"status":"edit","expected_prd_hash":"...","edits":[{"op":"replace_item|insert_item",
 "target_id":"selected ID","new_text":"one complete PRD block","citations":[{
-"source_id":"...","sha256":"...","start":0,"end":1,"quote":"exact source span"}]}]}.
+"source_id":"...","sha256":"...","start":0,"end":1,"quote":"exact source span",
+"claim":"the changed claim this citation supports"}]}]}.
 insert_item inserts immediately after target_id. Preserve all unrelated requirements.
+Make a substantive clarification, correction or explicit supported addition; layout-only edits are rejected.
 Copy provided root citation coordinates when applicable; never cite derived PRD/code as authority.
 '''
 
-VERIFY_RULES = '''Return only {"checks":[{"index":0,"verdict":"supported|unsupported|uncertain","reason":"brief evidence explanation"}]}.
+VERIFY_RULES = '''Return only {"checks":[{"index":0,"verdict":"supported|unsupported|uncertain",
+"change_kind":"clarification|correction|addition|format_only|no_change","reason":"brief evidence explanation"}]}.
 Include exactly one check for EVERY edit index. Check ALL changed claims in the complete old/new text,
 not just a proposed justification. A real quotation with unrelated meaning does not support a change.
 Do not use your own knowledge to fill gaps. A contradiction between equally supported clauses without
 evidence preferring one is uncertain. Only allowed root evidence can establish missing business values.
+Check the independent root_authorities, including surrounding context and conflicting original clauses.
+The current/proposed PRD and claims in citations are derived proposals, not independent authority.
+If excerpted data provides insufficient context to interpret a quote, mark uncertain.
+Explain the substantive clarification/correction/addition. Whitespace/reformatting is format_only;
+semantic restatement with no clarification is no_change. Neither permits another code sample.
 '''
 
 
+def _verification_authorities(registry, edits):
+    """Verifier-selected root context; never rely on the model's cropped quotation alone."""
+    result=[]
+    for source in registry.sources.values():
+        text=source['text']
+        if source['kind']!='provided_data' or len(text)<=6000:
+            spans=[(0,len(text))]
+        else:
+            citations=[c for e in edits for c in e['citations'] if c['source_id']==source['id']]
+            spans=[]
+            for c in sorted(citations,key=lambda x:x['start']):
+                start,end=max(0,c['start']-500),min(len(text),c['end']+500)
+                if spans and start<=spans[-1][1]:
+                    spans[-1]=(spans[-1][0],max(spans[-1][1],end))
+                else:
+                    spans.append((start,end))
+        result.append({'source_id':source['id'],'sha256':source['sha256'],'kind':source['kind'],
+            'excerpted':spans!=[(0,len(text))], 'length':len(text),
+            'excerpts':[{'start':a,'end':b,'quote':text[a:b]} for a,b in spans]})
+    return result
+
+
 def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_prd_hashes,
-                         ledger, max_response_retries, output_dir):
+                         ledger, max_response_retries, output_dir, seen_canonical_hashes=()):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True,exist_ok=True)
     context = deepcopy(context)
@@ -137,9 +226,10 @@ def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_p
             else:
                 raise ContextBudgetError('PRD editing mandatory evidence exceeds context budget')
         write_json(output_dir/f'context-{attempt}.json', {**measured,'history_entries':len(context.get('history',[])),
-                                                        'data_excerpted':True})
+            'data_excerpted':any(s.get('kind')=='provided_data' and s.get('excerpted')
+                                 for s in context.get('root_authorities',[]))})
         try:
-            proposal = request_json(llm,purpose='prd_edit',prompt=prompt,validate=lambda x:x,ledger=ledger,
+            proposal = request_json(llm,purpose='prd_edit',prompt=prompt,validate=validate_edit_envelope,ledger=ledger,
                                      max_response_retries=0,output_dir=output_dir/f'edit-{attempt}')
         except ResponseLimitError:
             ledger.event(ledger.last_id,retry=attempt)
@@ -151,7 +241,7 @@ def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_p
         write_json(output_dir/f'proposal-{attempt}.json',proposal)
         try:
             decision = validate_edit(proposal,document=document,registry=registry,diagnostic=diagnostic,
-                                     seen_prd_hashes=seen_prd_hashes)
+                                     seen_prd_hashes=seen_prd_hashes,seen_canonical_hashes=seen_canonical_hashes)
         except (EvidenceError,TypeError,KeyError) as error:
             ledger.event(edit_request,status='evidence_rejected',error=str(error))
             write_json(output_dir/f'deterministic-audit-{attempt}.json',{'accepted':False,'reason':str(error)})
@@ -161,17 +251,15 @@ def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_p
         if not decision.accepted:
             write_json(output_dir/'decision.json',{'accepted':False,'reason':decision.reason})
             return decision
-        cited = sorted({c['source_id'] for e in decision.edits for c in e['citations']})
         verification = {'current_prd':document.text, 'proposed_prd':decision.document.text,
-                        'edits':decision.edits,'root_evidence':[
-                            {'source_id':sid,'sha256':registry.sources[sid]['sha256'],
-                             'citations':[c for e in decision.edits for c in e['citations'] if c['source_id']==sid]}
-                            for sid in cited]}
+                        'edits':decision.edits,'root_authorities':_verification_authorities(registry,decision.edits)}
         def validate_verdict(value):
             checks = value.get('checks') if isinstance(value,dict) else None
             if (not isinstance(checks,list) or len(checks)!=len(decision.edits)
                     or any(not isinstance(c,dict) or type(c.get('index')) is not int or
-                           c.get('verdict') not in ('supported','unsupported','uncertain') for c in checks)
+                           c.get('verdict') not in ('supported','unsupported','uncertain') or
+                           c.get('change_kind') not in ('clarification','correction','addition','format_only','no_change') or
+                           not isinstance(c.get('reason'),str) or not c['reason'].strip() for c in checks)
                     or {c['index'] for c in checks} != set(range(len(decision.edits)))):
                 raise EvidenceError('One supported/unsupported/uncertain check per edit index is required')
             return checks
@@ -179,7 +267,7 @@ def propose_prd_revision(llm, *, context, document, registry, diagnostic, seen_p
                     validate=validate_verdict,ledger=ledger,max_response_retries=max_response_retries,
                     output_dir=output_dir/f'verify-{attempt}')
         write_json(output_dir/f'semantic-audit-{attempt}.json',checks)
-        if all(c['verdict']=='supported' for c in checks):
+        if all(c['verdict']=='supported' and c['change_kind'] in ('clarification','correction','addition') for c in checks):
             (output_dir/'prd.diff').write_text(''.join(difflib.unified_diff(
                 document.text.splitlines(True),decision.document.text.splitlines(True),fromfile='before/PRD.md',
                 tofile='after/PRD.md')),encoding='utf-8')

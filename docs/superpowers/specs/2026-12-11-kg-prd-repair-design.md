@@ -1,6 +1,6 @@
 # Feedback Level 3: KG-guided PRD repair design
 
-Date: 2026-12-11. Status: **planning only; not implemented**.
+Date: 2026-12-11. Status: **implemented; offline regression verified**.
 
 Repository baseline: `feat/lmstudio-kg`, `b1cb52e5bf2f0d7196cb79ddb5236e76e25fb936`.
 
@@ -15,7 +15,7 @@ The user's choices are:
 - Repair missing or defective requirements only when allowed evidence supports the change.
 - Keep independent trials separate: model × project × method × seed.
 
-The implementation defaults below carry forward the existing repair policy where possible. They are design choices for Level 3, not claims about functionality already present.
+The implementation defaults below carry forward the existing repair policy where possible. No live model effectiveness claim follows from the offline implementation tests.
 
 | Setting | Level 3 design |
 | --- | --- |
@@ -71,14 +71,14 @@ Every proposed edit must cite allowed source ID, content hash, exact quote/span 
 
 Use Python `ast` for deterministic extraction and NetworkX `MultiDiGraph` for directed, typed relations. Serialize nodes/edges as JSON. No graph database, embeddings, external GraphRAG service or graph server is required in this scope.
 
-Node types: source artifact, requirement item/section, concept, optional domain element, code module/function/method, test case and scored item. A scored item is distinct from a test function or pytest command: project 44 has 11 scored items backed by 15 commands.
+Implemented node types: PRD source marker, requirement item/section, concept, optional domain element, code class/function/method, opaque test-command identifier and scored item. A scored item is distinct from a test function or pytest command: project 44 has 11 scored items backed by 15 commands. Module information is stored on code symbols; separate code-module nodes and connected root-source nodes are deferred.
 
-Relations include requirement mentions concept, requirement modeled by domain element, concept/domain element implemented by code symbol, function calls function, test invokes production symbol, and scored item contains test. Conflict links are separate diagnostic relations. Every node carries version/source anchors; every edge records extraction method (`ast`, `declared_interface`, `llm_inferred`) and supporting anchors.
+Relations include requirement mentions concept, requirement modeled by domain element, concept/domain element implemented by code symbol, function calls function, test invokes production symbol, and scored item contains test. Conflict links are separate diagnostic relations. Requirement/code nodes carry source anchors and graph-level version hashes; test IDs hash their command. Test-file hashes remain in the trial's benchmark snapshot. Edges record extraction method (`ast` or `llm_inferred`) and supporting symbol IDs or quoted semantic anchors.
 
 Construction order:
 
 1. Index PRD paragraphs, list items and table rows with stable lineage IDs and exact source offsets. Preserve headings as parent/insert anchors. Edits retain the original item's ID; inserted items receive new IDs and provenance.
-2. Parse generated code and allowed structural test information without importing or executing them. Resolve simple imported aliases, class/method targets and transitive static calls. Record unresolved dynamic calls, parse failures and ambiguous targets explicitly.
+2. Parse generated code and allowed structural test information without importing or executing them. Resolve simple imported aliases, class/method targets and transitive static calls in statement order and lexical scope. Do not descend into uncalled nested function bodies. Record unresolved dynamic calls, parse failures and ambiguous targets explicitly; a partially mapped multi-test scored item is excluded in full.
 3. Ask the current model for anchored semantic PRD/concept/domain/code links. These requests do not contain test bodies or pass/fail outcomes. Verify that every cited node/span exists before accepting a link. Model suggestions remain inferred links, not proven provenance.
 4. Join the structural test mapping and test outcomes in the runner. Trace only allowed relation types/directions. Generic concept co-occurrence, mere imports, and conflict links do not automatically establish test reachability.
 
@@ -109,8 +109,10 @@ Editor output is structured JSON with `replace_item` or `insert_item` operations
 
 Validation has two gates:
 
-1. Deterministic: valid JSON/schema, current document hash, allowed targets/operations, real citations, non-overlapping edits, preservation of unrelated text, changed PRD hash and no repeated previously generated PRD hash.
-2. Semantic: a separate stateless same-model request checks each changed claim against cited allowed source text. Only `supported` is accepted; `unsupported` and `uncertain` are rejected. This check is fallible and must remain inspectable; it does not guarantee semantic correctness.
+1. Deterministic: valid JSON/schema, current document hash, allowed targets/operations, real citations with supported claims, non-overlapping edits, preservation of unrelated text, changed PRD hash and no repeated previously generated PRD hash. Compare conservative prose-layout normalization too; preserve whitespace in literals, code and Markdown indentation. Stable IDs/citations follow explicit edit offsets, never a lookup by duplicate text.
+2. Semantic: a separate stateless same-model request checks every changed claim using the complete initial PRD/interface and independently selected surrounding data context. Current/proposed PRDs are labeled as derived. Only `supported` with a nonempty reason and substantive clarification/correction/addition is accepted; unsupported, uncertain, format-only or no-change findings are rejected. This check is fallible and must remain inspectable; it does not guarantee semantic correctness or detect every semantic equivalence.
+
+Editor retrieval of large provided data is capped at 6,000 characters per source using lexical matches. Verification includes the cited span and up to 500 characters of context on either side (full sources when small); excerpts retain exact offsets and an explicit omission flag. Missing context must lead to uncertainty. Mandatory verification context is never silently truncated to fit the model budget.
 
 A PRD proposal cycle allows at most `1 + max_response_retries` edit requests, including requests after invalid citations or unsupported changes. Return only the validation reason and permitted evidence; never supply hidden correct answers. Semantic verification and semantic-link JSON requests each have their own same bounded empty/format retry allowance. All requests are measured.
 

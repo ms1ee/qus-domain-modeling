@@ -1,5 +1,4 @@
 """Allow-listed authorities and lossless PRD block anchors."""
-from collections import defaultdict, deque
 from pathlib import Path
 import re
 
@@ -53,37 +52,53 @@ def _blocks(text):
 
 
 def index_prd(text: str, *, revision_id: int, previous=None, edits=None) -> PRDDocument:
-    available, next_id, replacements = defaultdict(deque), 1, {}
+    next_id, anchors = 1, {}
     if previous:
-        for item in previous.items.values():
-            available[(item['kind'], item['text'])].append(item)
-            next_id = max(next_id, int(item['id'][1:]) + 1)
+        operations = []
+        replacements = {}
         for edit in edits or []:
-            if edit['op'] == 'replace_item':
-                replacements[edit['new_text']] = edit
-    used, items, parent = set(), {}, None
-    for start, end, kind in _blocks(text):
-        value, old, edit = text[start:end], None, replacements.get(text[start:end])
-        if edit and edit['target_id'] not in used:
             old = previous.items[edit['target_id']]
-        else:
-            while available[(kind, value)] and available[(kind, value)][0]['id'] in used:
-                available[(kind, value)].popleft()
-            if available[(kind, value)]:
-                old = available[(kind, value)].popleft()
+            if edit['op'] == 'replace_item':
+                operations.append((old['start'], old['end'], edit['new_text'], edit))
+                replacements[old['id']] = edit
+            elif edit['op'] == 'insert_item':
+                operations.append((old['end'], old['end'], '\n\n' + edit['new_text'], edit))
+            else:
+                raise EvidenceError('Unsupported lineage operation')
+        expected = previous.text
+        for start, end, value, _ in sorted(operations, key=lambda x: x[:2], reverse=True):
+            expected = expected[:start] + value + expected[end:]
+        if text != expected:
+            raise EvidenceError('PRD contains changes outside the declared lineage operations')
+        def shift(position):
+            return sum(len(value) - (end-start) for start,end,value,_ in operations
+                       if end <= position and start < position)
+        for item in previous.items.values():
+            next_id = max(next_id, int(item['id'][1:]) + 1)
+            edit = replacements.get(item['id'])
+            value = edit['new_text'] if edit else item['text']
+            start = item['start'] + shift(item['start'])
+            anchors[(start, start+len(value))] = (item, edit)
+        for start,end,value,edit in sorted(operations, key=lambda x: x[:2]):
+            if edit['op'] == 'insert_item':
+                offset = start + sum(len(v)-(b-a) for a,b,v,_ in operations
+                                     if b <= start and a < start) + 2
+                anchors[(offset, offset+len(edit['new_text']))] = (None,edit)
+    items, parent = {}, None
+    for start, end, kind in _blocks(text):
+        value = text[start:end]
+        if previous and (start,end) not in anchors:
+            raise EvidenceError('PRD block boundaries changed outside supported operations')
+        old,edit = anchors.get((start,end),(None,None))
         if old:
             identifier = old['id']
         else:
             identifier = f'R{next_id:04d}'
             next_id += 1
-        used.add(identifier)
         citations = edit.get('citations', []) if edit else (old or {}).get('citations', [])
         if not previous:
             citations = [{'source_id': 'prd:initial', 'sha256': digest(text),
-                          'start': start, 'end': end, 'quote': value}]
-        if not old and previous:
-            insert = next((e for e in edits or [] if e['op'] == 'insert_item' and e['new_text'] == value), {})
-            citations = insert.get('citations', citations)
+                          'start': start, 'end': end, 'quote': value, 'claim':value}]
         items[identifier] = {'id': identifier, 'kind': kind, 'text': value, 'start': start,
                              'end': end, 'parent_id': parent, 'citations': citations}
         if kind == 'section':
@@ -101,4 +116,5 @@ def validate_citation(registry: SourceRegistry, citation: dict) -> dict:
     if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(source['text'])
             or not isinstance(quote, str) or source['text'][start:end] != quote):
         raise EvidenceError('Citation span/quote does not match its authority')
-    return {key: citation[key] for key in ('source_id', 'sha256', 'start', 'end', 'quote')}
+    return {key: citation[key] for key in ('source_id', 'sha256', 'start', 'end', 'quote','claim')
+            if key in citation}

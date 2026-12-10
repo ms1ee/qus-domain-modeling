@@ -67,7 +67,8 @@ def test_repeated_prd_never_regenerates(tmp_path):
 @pytest.mark.parametrize('verdict',['unsupported','uncertain'])
 def test_real_quote_with_wrong_meaning_rejected(tmp_path,verdict):
     d,r,g,p=edit_fixture(tmp_path)
-    llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':verdict,'reason':'Not established.'}]})])
+    llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':verdict,'reason':'Not established.',
+                                                  'change_kind':'clarification'}]})])
     result=propose_prd_revision(llm,context={'current_prd':d.text},document=d,registry=r,diagnostic=g,
               seen_prd_hashes={d.sha256},ledger=RequestLedger(tmp_path),max_response_retries=0,
               output_dir=tmp_path/'attempt')
@@ -77,7 +78,8 @@ def test_real_quote_with_wrong_meaning_rejected(tmp_path,verdict):
 
 def test_unresolved_conflict_cannot_be_decided_from_scores(tmp_path):
     d,r,g,p=edit_fixture(tmp_path)
-    llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':'uncertain','reason':'Conflict unresolved.'}]})])
+    llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':'uncertain','reason':'Conflict unresolved.',
+                                                  'change_kind':'correction'}]})])
     result=propose_prd_revision(llm,context={'validation':{'passed':0,'total':1}},document=d,registry=r,
         diagnostic=g,seen_prd_hashes={d.sha256},ledger=RequestLedger(tmp_path),max_response_retries=0,
         output_dir=tmp_path/'attempt')

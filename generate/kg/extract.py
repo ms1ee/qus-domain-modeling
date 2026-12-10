@@ -19,7 +19,7 @@ def _name(node):
 
 def _aliases(tree, module=''):
     result = {}
-    for node in ast.walk(tree):
+    for node in tree.body:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 result[alias.asname or alias.name.split('.')[0]] = alias.name if alias.asname else alias.name.split('.')[0]
@@ -52,54 +52,169 @@ def _fixture(node, aliases):
 def _resolve(raw, aliases, env, module, owner, symbols):
     if not raw:
         return None
-    if raw.startswith('self.') and owner:
-        candidate = owner + raw[4:]
-        if candidate in symbols:
-            return candidate
     parts = raw.split('.')
     for size in range(len(parts), 0, -1):
         prefix = '.'.join(parts[:size])
-        base = env.get(prefix) or aliases.get(prefix)
+        if prefix in env:
+            base = env[prefix]
+            return '.'.join([base] + parts[size:]) if base else None
+        base = aliases.get(prefix)
         if base:
             candidate = '.'.join([base] + parts[size:])
+            return candidate
+    if raw.startswith('self.') and owner:
+        candidate = owner + raw[4:]
+        if candidate in symbols:
             return candidate
     candidate = module + '.' + raw if module else raw
     return candidate if candidate in symbols else raw
 
 
 def _scan(nodes, aliases, module, owner, symbols, extra_env=None):
-    env = dict(extra_env or {})
-    # Repeat to resolve assignment aliases without guessing object types.
-    for _ in range(3):
-        for root in nodes:
-            for node in ast.walk(root):
-                if isinstance(node, (ast.Assign, ast.AnnAssign)):
-                    value = node.value
-                    raw = _name(value.func) if isinstance(value, ast.Call) else _name(value)
-                    target = _resolve(raw, aliases, env, module, owner, symbols)
-                    if target in symbols and symbols[target]['kind'] == 'class':
-                        for name in (node.targets if isinstance(node, ast.Assign) else [node.target]):
-                            if _name(name):
-                                env[_name(name)] = target
     targets, unknown = set(), []
     local_modules = {x['module'].split('.')[0] for x in symbols.values()}
-    for root in nodes:
-        for node in ast.walk(root):
-            if not isinstance(node, ast.Call):
-                continue
-            raw = _name(node.func)
-            target = _resolve(raw, aliases, env, module, owner, symbols)
+    shared = dict(extra_env or {})
+
+    class Scan(ast.NodeVisitor):
+        """One lexical scope; bindings take effect at their statement, never retroactively."""
+        def __init__(self, root):
+            self.env = dict(shared)
+            self.aliases = dict(aliases)
+            self.returns = []
+            for arg in [*root.args.posonlyargs,*root.args.args,*root.args.kwonlyargs]:
+                if arg.arg != 'self' or not owner:
+                    self.env.setdefault(arg.arg,None)
+
+        def resolve(self, node):
+            raw = _name(node)
+            if isinstance(node, ast.Call):
+                value = self.resolve(node.func)
+                return value if value in symbols and symbols[value]['kind']=='class' else None
+            if isinstance(node, ast.Attribute) and not raw:
+                base = self.resolve(node.value)
+                return base+'.'+node.attr if base else None
+            return _resolve(raw,self.aliases,self.env,module,owner,symbols)
+
+        def visit_Call(self,node):
+            raw, target = _name(node.func),self.resolve(node.func)
             if target in symbols:
                 targets.add(target)
-            elif not raw:
-                unknown.append('dynamic_call')
-            elif raw == 'getattr' and node.args:
-                base = _resolve(_name(node.args[0]), aliases, env, module, owner, symbols)
-                if base and (base.split('.')[0] in local_modules or base in symbols):
+            elif not raw or target is None:
+                unknown.append('dynamic_or_unbound_call')
+            elif raw=='getattr' and node.args:
+                base=self.resolve(node.args[0])
+                if base and base.split('.')[0] in local_modules:
                     unknown.append('dynamic_production_attribute')
-            elif target and target.split('.')[0] in local_modules:
-                unknown.append('unresolved_production_symbol:' + target)
-    return targets, sorted(set(unknown)), env
+            elif target.split('.')[0] in local_modules:
+                unknown.append('unresolved_production_symbol:'+target)
+            elif isinstance(node.func,ast.Attribute):
+                base=raw.split('.')[0]
+                if base not in self.aliases and base not in vars(builtins):
+                    unknown.append('unresolved_receiver')
+            self.generic_visit(node)
+
+        def bind(self, target, value):
+            if _name(target):
+                self.env[_name(target)]=value
+                self.aliases.pop(_name(target),None)
+            elif isinstance(target,(ast.Tuple,ast.List)):
+                for item in target.elts:
+                    self.bind(item,None)
+
+        def visit_Assign(self,node):
+            self.visit(node.value)
+            value=self.resolve(node.value)
+            if value not in symbols:
+                value=None
+            for target in node.targets:
+                self.bind(target,value)
+
+        def visit_AnnAssign(self,node):
+            if node.value:
+                self.visit(node.value)
+            value=self.resolve(node.value) if node.value else None
+            self.bind(node.target,value if value in symbols else None)
+
+        def visit_AugAssign(self,node):
+            self.visit(node.value);self.bind(node.target,None)
+
+        def visit_Import(self,node):
+            new=_aliases(ast.Module(body=[node],type_ignores=[]),module)
+            self.aliases.update(new)
+            for name in new:
+                self.env.pop(name,None)
+        visit_ImportFrom=visit_Import
+
+        def visit_FunctionDef(self,node):
+            self.bind(ast.Name(id=node.name),None)
+        visit_AsyncFunctionDef=visit_FunctionDef
+        visit_ClassDef=visit_FunctionDef
+
+        def visit_Lambda(self,node):
+            pass  # Creating a function does not execute its body.
+
+        def fork(self, branches):
+            before_env,before_aliases=dict(self.env),dict(self.aliases)
+            states=[]
+            for body in branches:
+                self.env,self.aliases=dict(before_env),dict(before_aliases)
+                for statement in body:
+                    self.visit(statement)
+                states.append((self.env,self.aliases))
+            keys=set().union(*(set(e)|set(a) for e,a in states))
+            self.env={key:values[0] if all(x==values[0] for x in values) else None
+                      for key in keys
+                      for values in [[e.get(key,a.get(key)) for e,a in states]]}
+            self.aliases={key:value for key,value in before_aliases.items()
+                          if self.env.get(key)==value}
+
+        def visit_If(self,node):
+            self.visit(node.test);self.fork([node.body,node.orelse])
+
+        def visit_For(self,node):
+            self.visit(node.iter);self.bind(node.target,None)
+            self.fork([[],node.body])
+            for item in node.orelse:
+                self.visit(item)
+        visit_AsyncFor=visit_For
+
+        def visit_While(self,node):
+            self.visit(node.test);self.fork([[],node.body])
+            for item in node.orelse:
+                self.visit(item)
+
+        def visit_Try(self,node):
+            self.fork([node.body+node.orelse,*[h.body for h in node.handlers],[]])
+            for item in node.finalbody:
+                self.visit(item)
+
+        def visit_Return(self,node):
+            if node.value:
+                self.visit(node.value)
+                self.returns.append(self.resolve(node.value))
+        visit_Yield=visit_Return
+
+    for root in nodes:
+        scanner=Scan(root)
+        for node in root.body:
+            scanner.visit(node)
+        if root.name in ('setup_method','setUp') or _fixture(root,aliases)[0]:
+            shared.update({k:v for k,v in scanner.env.items() if k.startswith('self.')})
+        if _fixture(root,aliases)[0] and scanner.returns and len(set(scanner.returns))==1:
+            shared[root.name]=scanner.returns[0]
+    return targets, sorted(set(unknown)), shared
+
+
+def _scoped_calls(root):
+    """Calls in this function's scope, excluding bodies of uncalled nested definitions."""
+    pending=list(root.body)
+    while pending:
+        node=pending.pop()
+        if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.Lambda)):
+            continue
+        if isinstance(node,ast.Call):
+            yield node
+        pending.extend(ast.iter_child_nodes(node))
 
 
 def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Structure:
@@ -204,12 +319,17 @@ def extract_structure(code_dir: Path, test_dir: Path, scored_items: dict) -> Str
                             continue
                         seen.add(id(node))
                         nodes.append(node)
-                        pending.extend(fixtures[n.func.id] for n in ast.walk(node)
+                        pending.extend(fixtures[n.func.id] for n in _scoped_calls(node)
                             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in fixtures)
+                    nodes.sort(key=lambda n: n is fun)
                     targets, unknown, _ = _scan(nodes, aliases, '', None, symbols)
                     all_targets.update(targets)
                     test_targets[test_id].update(targets)
                     problems.extend(unknown)
+                    if not targets:
+                        problems.append('test_has_no_production_target')
+            if not test_targets[test_id]:
+                problems.append('command_has_no_production_target')
         if not all_targets:
             problems.append('no_production_target')
         # An unknown production call reachable from a target also makes the observation incomplete.

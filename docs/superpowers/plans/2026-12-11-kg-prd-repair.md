@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-11-kg-prd-repair-design.md](../specs/2026-12-11-kg-prd-repair-design.md)
 
-Status: **plan only, 2026-12-11**. No implementation, dependency install, live model call, commit or push has been performed for this plan. Baseline `feat/lmstudio-kg` at `b1cb52e5bf2f0d7196cb79ddb5236e76e25fb936`; recheck it before implementation.
+Status: **implemented; offline regression verified, 2026-12-11**. Implemented in an isolated worktree from baseline `feat/lmstudio-kg` at `b1cb52e5bf2f0d7196cb79ddb5236e76e25fb936`. Tasks 6–8 share an integration commit because bundle promotion and reading require a common contract. No live model experiment or remote push is part of this implementation request. The checklist below records the original planned steps; final verification and review resolution are recorded in `../reviews/2026-12-11-kg-prd-repair.md`.
 
 ## Global Constraints
 
@@ -189,7 +189,7 @@ Core records in `schema.py`:
 - [ ] Verify dry-run commands below produce the expected plan and no model requests. Inspect `git diff --check`, `git diff --stat`, and profile/benchmark diffs (must be unchanged).
 - [ ] Commit: `feat: expose KG PRD repair through LM Studio batch runner`. Push or start real experiments only within the implementation request's actual scope; this planning request authorizes neither.
 
-## Planned command examples (not executable until implementation)
+## Implemented command examples
 
 ```bash
 # Verify setup/plan without loading a model.
