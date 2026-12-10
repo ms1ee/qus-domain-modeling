@@ -98,6 +98,14 @@ def score_condition(task, runs, items, I, tests, mtexts, params):
     fail_metrics = defaultdict(int)
     for rd in runs:
         g = RunGraph(rd, items, I, tests, params)
+        if params.get("reach") == "coverage":
+            from .coverage_run import cov_path
+            cf = cov_path(params["coverage_dir"], rd)
+            if os.path.exists(cf):
+                g.use_coverage(cf)
+            elif os.path.isdir(os.path.join(rd, "src")):
+                raise FileNotFoundError(f"coverage missing for {rd}; run python -m provenance.coverage_run")
+            # a run without src/ (generation failed) reaches nothing either way
         for mid, passed, nodes in outcomes(rd):
             r = g.reach(nodes)
             if passed:
@@ -172,8 +180,12 @@ def main(argv=None):
     ap.add_argument("--limit-runs", type=int, default=0, help="use at most N runs per condition (0 = all)")
     for k, v in DEFAULTS.items():
         ap.add_argument(f"--{k.replace('_', '-')}", type=type(v), default=v)
+    ap.add_argument("--reach", choices=["static", "coverage"], default="static",
+                    help="static: call-graph guess; coverage: functions executed by each test")
+    ap.add_argument("--coverage-dir", default="analysis/provenance/coverage")
     a = ap.parse_args(argv)
     params = {k: getattr(a, k) for k in DEFAULTS}
+    params["reach"], params["coverage_dir"] = a.reach, a.coverage_dir
     os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
 

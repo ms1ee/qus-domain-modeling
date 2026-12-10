@@ -49,3 +49,14 @@ python -m provenance.localize --depth 1 --min-sim 0.3 --ctx-weight 0.0 --out /tm
 - 숫자 단위 변환(km ↔ m)처럼 PRD와 코드의 표현이 다르면 용어 겹침이 약하다 (예: 44 일관성 2.3-b17 "0-5 kilometers" ↔ 코드 `FARE_TABLE`의 6000)
 - 하나의 함수가 여러 항목을 구현하면 같은 테스트가 형제 bullet 모두에 닿아, 스펙트럼만으로는 형제 사이를 가르지 못한다
 - 설정(depth, min_sim, ctx_weight)은 탐색 단계 값이다. 같은 데이터로 정답을 보며 고르지 않도록 민감도 표로만 보고한다
+
+## 실제 실행 커버리지 (v0.1)
+
+```bash
+python -m provenance.coverage_run --jobs 2          # 실행별 테스트를 coverage로 재실행 (약 15분, 모델 호출 없음)
+python -m provenance.localize --reach coverage --out analysis/provenance_cov
+```
+
+- `coverage_run.py`: 실행마다 고정 테스트를 pytest + pytest-cov(`--cov-context=test`)로 한 프로세스에서 다시 돌려, 테스트별로 실제 실행된 함수와 그 함수가 읽은 모듈 상수를 `analysis/provenance/coverage/<model>/<batch>/<run>.json`에 저장한다. 공식 채점(`result.json`)의 통과/실패를 그대로 쓰고, 여기서 본 상태는 비교용으로만 남긴다.
+- 480회 중 478회 기록(2회는 생성 실패로 `src/` 없음). 테스트 노드 5,904개 중 97.2%가 공식 채점과 같은 상태였다. 나머지는 한 프로세스에서 같이 돌린 테스트가 중단돼 기록이 빠진 경우로, 이 노드들은 정적 추정으로 대신한다.
+- 결과: 정적 추정과 거의 같다 (detectable 기준 hit@1 0.38, hit@3 0.60, hit@5 0.64). 결함 문장이 실패 테스트에서 아예 닿지 않은 경우는 139건 중 1건뿐이라, 병목은 도달 여부가 아니라 너무 많은 문장이 함께 닿는 것(구분력)이다.

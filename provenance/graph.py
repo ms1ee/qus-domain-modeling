@@ -82,10 +82,26 @@ class RunGraph:
                 out.extend(s for s in self.symbols if s.startswith(prefix))
         return out
 
+    def use_coverage(self, cov_file):
+        """Replace the static call guess by executed symbols recorded by coverage_run."""
+        rec = json.load(open(cov_file, encoding="utf-8"))
+        self._coverage = {n: v for n, v in rec["nodes"].items()}
+
     def reached(self, node):
         """{sid: distance} reached from a test node within the depth limit."""
         if node in self._reach_cache:
             return self._reach_cache[node]
+        cov = getattr(self, "_coverage", None)
+        if cov is not None:
+            v = cov.get(node, {})
+            # nodes the shared coverage process did not report (crash, timeout) fall back to the static guess
+            if v.get("status_here") not in (None, "missing") and v.get("functions"):
+                dist = {sid: 0 for sid in v.get("functions", []) + v.get("classes", []) + v.get("consts", [])
+                        if sid in self.symbols}
+                self._reach_cache[node] = dist
+                self.coverage_used = getattr(self, "coverage_used", 0) + 1
+                return dist
+            self.static_fallback = getattr(self, "static_fallback", 0) + 1
         dist = {}
         q = deque()
         for name in self.test_nodes.get(node, ()):

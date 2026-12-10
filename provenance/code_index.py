@@ -23,6 +23,9 @@ class Symbol:
     name: str
     vocab: Counter = field(default_factory=Counter)
     calls: set = field(default_factory=set)
+    file: str = ""
+    lines: tuple = ()          # (first body line, last line) for functions; () otherwise
+    loads: set = field(default_factory=set)   # simple names read in the body
 
 
 def _comments(source):
@@ -38,10 +41,12 @@ def _comments(source):
 
 class _Visitor(ast.NodeVisitor):
     def __init__(self):
-        self.vocab, self.calls = Counter(), set()
+        self.vocab, self.calls, self.loads = Counter(), set(), set()
 
     def visit_Name(self, n):
         self.vocab.update(terms(n.id))
+        if isinstance(n.ctx, ast.Load):
+            self.loads.add(n.id)
 
     def visit_Attribute(self, n):
         self.vocab.update(terms(n.attr))
@@ -101,7 +106,31 @@ def index_src(src_dir):
             for c in _comments(source):
                 mod.vocab.update(terms(c))
             mod.calls |= v.calls
+            mod.file = rel
             add(mod)
+
+            # module-level constants: a symbol per assignment, with the comments right above it
+            src_lines = source.splitlines()
+            for stmt in tree.body:
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    names = [t.id for t in targets if isinstance(t, ast.Name)]
+                    if not names:
+                        continue
+                    c = Symbol(f"{rel}::{names[0]}", "const", names[0], file=rel)
+                    for nm in names:
+                        c.vocab.update(terms(nm))
+                    cv = _Visitor()
+                    cv.visit(stmt.value) if stmt.value is not None else None
+                    c.vocab.update(cv.vocab)
+                    k = stmt.lineno - 2
+                    while k >= 0 and src_lines[k].strip().startswith("#"):
+                        c.vocab.update(terms(src_lines[k]))
+                        k -= 1
+                    seg = "\n".join(src_lines[stmt.lineno - 1: stmt.end_lineno])
+                    for cm in _comments(seg):
+                        c.vocab.update(terms(cm))
+                    add(c)
 
             def walk(node, prefix):
                 for child in ast.iter_child_nodes(node):
@@ -116,6 +145,10 @@ def index_src(src_dir):
                         sv = _scan(child)
                         s.vocab.update(sv.vocab)
                         s.calls |= sv.calls
+                        s.loads |= sv.loads
+                        s.file = rel
+                        if kind == "function" and child.body:
+                            s.lines = (child.body[0].lineno, child.end_lineno)
                         seg = ast.get_source_segment(source, child) or ""
                         for c in _comments(seg):
                             s.vocab.update(terms(c))
