@@ -139,7 +139,10 @@ def run_once(llm, meta, prd, use_modeling, run_dir, max_repairs):
             write_file(os.path.join(run_dir, "modeling.json"), json.dumps(model, indent=2))
             modeling_section = MODELING_SECTION % json.dumps(model, indent=2)
 
-    codegen_prompt = CODEGEN_PROMPT % (prd, modeling_section, BENCHMARKS[task]["interface"])
+    packages = BENCHMARKS[task].get("packages")
+    codegen_prompt = CODEGEN_PROMPT % {
+        "packages": STDLIB_PLUS % ", ".join(packages) if packages else STDLIB_ONLY,
+        "prd": prd, "modeling": modeling_section, "interface": BENCHMARKS[task]["interface"]}
     if meta["feedback"] > 0:
         generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usage)
     else:

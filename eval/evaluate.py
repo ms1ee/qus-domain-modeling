@@ -11,6 +11,16 @@ OUTDIR_BASE = os.path.join(ROOT_DIR, "output")
 EXCLUDED = {
     "37": {"2.3.2": "interactive control (stdin), shell stage",
            "2.3.3": "interactive control (stdin), shell stage"},
+    "7": {"2.5.4": "\"Opening\" heatmap is not defined in the PRD (first move vs all moves); original test was assert True"},
+    "4": {"0.3.1": "runs the whole evaluation/tests/ directory; duplicates the other items",
+          "2.2.1": "placeholder test (body is `pass`)",
+          "2.2.2": "placeholder test (body is `pass`)"},
+    "25": {"3.1a": "test module imports psutil (not in the env); also calls many methods the PRD does not define",
+           "3.1b": "needs psutil (process memory measurement), not in the env",
+           "3.2a": "checks for a fixed list of source files not named in the PRD",
+           "3.2b": "static code inspection (comment coverage ratio), not PRD behavior",
+           "3.3a": "counts the test files in evaluation/tests (always passes; not about the generated code)"},
+    "43": {"2.4.3": "depends on the wall clock (time.time() deadlines); WSL2 clock jumps make even the reference implementation fail 1-2 of 10 runs"},
 }
 TIMEOUT = 60  # seconds per testcase (pytest call)
 

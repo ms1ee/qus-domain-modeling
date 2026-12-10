@@ -19,11 +19,13 @@ Answer with a single JSON object in the following format, and nothing else:
 </PRD>
 """
 
-## Code generation step: PRD (+ domain model) + interface. 2nd %s: "" (direct) or MODELING_SECTION (modeling)
+## Code generation step: PRD (+ domain model) + interface.
+## %(packages)s: STDLIB_ONLY, or STDLIB_PLUS %% the task's allowed third-party packages (config BENCHMARKS "packages")
+## %(modeling)s: "" (direct) or MODELING_SECTION (modeling)
 CODEGEN_PROMPT = """Write the source code files of the Python program described in the Product Requirements Document (PRD) below.
 
 Requirements:
-- Python 3.10, standard library only.
+- Python 3.10, %(packages)s.
 - Put every file under src/.
 - Implement every functional requirement in the PRD.
 - Do not write test files.
@@ -36,13 +38,16 @@ file content
 </file>
 
 <PRD>
-%s
+%(prd)s
 </PRD>
-%s
+%(modeling)s
 <Interface>
-%s
+%(interface)s
 </Interface>
 """
+
+STDLIB_ONLY = "standard library only"
+STDLIB_PLUS = "standard library plus only these third-party packages: %s"
 
 MODELING_SECTION = """
 The following domain model was derived from the PRD. Use it as a reference for the structure of the project.
