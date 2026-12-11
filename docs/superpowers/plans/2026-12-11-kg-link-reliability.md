@@ -64,8 +64,8 @@ with `kg_link_*` and `kg_conflict_*` detail fields and `stage_usage` entries.
 **Files:** Record verification in `docs/superpowers/reviews/2026-12-11-kg-link-reliability.md`;
 store live artifacts under ignored `output/kg_checks/`.
 
-- [ ] Fresh-context review against spec; fix substantive findings with red/green tests.
-- [ ] Integrate verified change into `feat/lmstudio-kg` without changing benchmark inputs.
-- [ ] Run fixed archived-source Qwen44 diagnostic and non-conflicting PRD-only control.
-- [ ] Check hashes, exact anchors, 6.1 paths, conflict pairs, ranking/ties, usage, cleanup.
-- [ ] Record actual results and remaining limitations; do not launch the full batch.
+- [x] Fresh-context review against spec; fix substantive findings with red/green tests.
+- [x] Integrate verified change into `feat/lmstudio-kg` without changing benchmark inputs.
+- [x] Run fixed archived-source Qwen44 diagnostic and non-conflicting PRD-only control.
+- [x] Check hashes, exact anchors, 6.1 paths, conflict pairs, ranking/ties, usage, cleanup.
+- [x] Record actual results and remaining limitations; do not launch the full batch.
