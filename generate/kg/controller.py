@@ -176,7 +176,12 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
             directory=root/active['path']
             state['phase']='diagnosing';save()
             if active['revision_id'] not in cache:
+                state['diagnosis_status']='incomplete';save()
                 structure=extract_structure(directory/'generation/src',benchmark/'evaluation',scored_items)
+                write_json(directory/'kg/structure.json', {'source_hash':structure.source_hash,
+                    'metrics':structure.metrics, 'unresolved':structure.unresolved,
+                    'statically_resolved_metric_count':sum(m['resolved'] for m in structure.metrics.values()),
+                    'scored_metric_count':len(structure.metrics)})
                 model_path=directory/'generation/modeling.json'
                 if not model_path.exists():
                     model_path=directory/'generation/modeling.txt'

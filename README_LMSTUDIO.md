@@ -247,7 +247,8 @@ modeling: PRD → 도메인 모델 1회 생성·고정
 
 2026-12-10부터 기존 Level 3의 동작을 Level 4로 옮겼다. Level 0·1·2와 기본값 1은 유지한다.
 이 변경 전 결과의 `feedback_level: 3`은 당시의 **상세 오류 조건**이며 KG 조건을 뜻하지 않는다.
-새 KG 결과는 `feedback_policy=kg-prd-repair-v1`, `repair_target=prd`로 구분한다.
+새 KG 결과는 `feedback_policy=kg-prd-repair-v2`, `repair_target=prd`로 구분한다.
+v2는 ID 기반 근거 연결·별도 충돌 점검을 사용하며, 이전 v1 결과와 구분한다.
 과거 파일의 번호는 바꾸지 않으며, 요약 평균과 완료 결과 재사용 검사에서도 두 조건을 구분한다.
 
 ### Level 3: KG 기반 PRD 수정
@@ -270,8 +271,23 @@ modeling: PRD → 도메인 모델 1회 생성·고정
 | 점수 하락 | 최고점 **PRD·도메인 모델·코드 묶음**으로 복구. 동점이면 새 묶음을 유지 |
 | 독립 실험 | 모델·프로젝트·방식·seed별로 상태 분리 및 모델 재로드. 한 독립 실험 안의 역할들은 같은 모델·seed 사용 |
 
-Python AST가 코드 호출과 테스트의 구현 참조를 추출하고, 현재 모델이 인용 구간을 가진
-PRD↔코드 의미 연결을 제안한다. NetworkX 3.6.1로 그래프를 저장하며 별도 그래프 서버는 필요 없다.
+Python AST가 코드 호출과 테스트의 구현 참조를 추출한다. 현재 모델은 제공된 요구사항 ID와
+코드 함수 ID(선택적으로 도메인 모델 구절 ID)를 골라 의미 연결을 제안한다. 모델에게 원문을
+다시 쓰게 하지 않고 실행기가 해당 ID의 정확한 원문·위치·해시를 붙인다. 공백이나 Markdown을
+임의로 정규화하지 않는다. 정확한 출처가 의미 연결의 정확성을 보장하지 않으므로 관계는
+`llm_inferred`로 표시한다. NetworkX 3.6.1로 저장하며 별도 그래프 서버는 필요 없다.
+
+구현 연결 요청(`kg_link`) 뒤에 별도 충돌 점검(`kg_conflict`)을 수행한다. 충돌 점검에는 현재
+PRD와 항목 ID만 제공하며 코드·도메인 모델·테스트·결함 종류·알려진 정답 문장 쌍은 제공하지 않는다.
+서로 다른 절의 같은 대상·조건에 관한 양립 불가능한 규칙을 찾아 `conflict` / `not_conflict` /
+`uncertain`과 짧은 근거를 기록한다. `conflict`만 그래프에 연결한다. 빈 배열은 충돌을 찾지
+못했다는 응답이며, 문서에 충돌이 없음을 증명하지 않는다. 충돌 발견만으로 올바른 규칙을
+선택하지 않으며, PRD 수정의 원본 근거 검증은 그대로 유지한다.
+
+연결은 항목별로 검사한다. 오류가 있으면 정상 항목은 임시 보관하고 오류 번호·필드·이전 항목을
+보여주며 해당 번호만 다시 요청한다. 정상 항목을 바꾸거나 잘못된 항목을 누락시켜 없앨 수 없다.
+최대 재요청 후에도 미해결 항목이 있으면 불완전 진단으로 기록하고 그래프·순위를 만들지 않는다.
+부분 연결을 완성된 KG처럼 사용하지 않는다. 모델이 연결을 누락한 경우까지 자동 검증할 수는 없다.
 현재 구현은 **정적 연결**을 사용한다. 실제 실행 커버리지나 PRD 결함의 확정 증거가 아니다.
 채점 항목 단위로 연결을 합친 뒤 Ochiai 형태의 의심 점수를 계산한다. 프로젝트 44의 15개
 테스트 명령을 15점으로 세지 않고 기존의 11개 채점 항목으로 집계한다.
@@ -298,7 +314,8 @@ PRD 버전·seed가 다른 관측을 합쳐 여러 생성 표본인 것처럼 �
 변경도 거부한다. 코드 블록·인용 문자열 등의 의미 있는 공백은 보존한다.
 이 의미 검증도 틀릴 수 있으므로 원문·수정안·판정을 모두 보존한다.
 수정안 요청은 한 단계에 최초 1회 + `--max-response-retries`회로 제한하며, 거부된 근거도
-이 요청 한도를 소비한다. KG 연결·근거 검증의 JSON 형식 재요청도 각각 같은 한도를 사용한다.
+이 요청 한도를 소비한다. 구현 연결은 코드 청크별, 충돌 점검은 PRD 버전별로 각각 최초 1회 +
+같은 재요청 한도를 사용한다. 근거 검증의 JSON 형식 재요청도 같은 한도를 사용한다.
 코드의 빈 응답·형식 오류 재요청은 기존 규칙을 유지한다. 따라서 총 LLM 요청 수는 11회보다 많을 수 있다.
 
 근거가 없거나, 추적 가능한 실패 항목이 없거나, 이미 생성한 PRD를 다시 제안하면
@@ -326,13 +343,17 @@ Level 3의 결과는 `output/<모델>/<실험명>/<프로젝트>-<PRD>-<방식>-
 | `revisions/NNN/PRD.md`, `requirements.json` | 해당 버전 요구사항과 항목별 출처 |
 | `revisions/NNN/generation/src/` | 해당 PRD에서 새로 생성한 코드. 현재 코드는 `active.json`이 가리키는 버전 |
 | `revisions/NNN/generation/rounds/` | 코드 응답·형식 재요청·테스트 로그 |
-| `revisions/NNN/kg/` | `graph.json`, `spectrum.json`, `ranking.json`, `feedback.json` 및 연결 요청 |
+| `revisions/NNN/kg/` | `structure.json`, `graph.json`, `spectrum.json`, `ranking.json`, `feedback.json` 및 연결 요청 |
+| `revisions/NNN/kg/link-requests/` | `status.json`의 완료/불완전 상태, 청크별 `selection.json`의 정상·미해결 연결, `conflicts/`의 충돌 판정과 재요청 기록 |
 | `repair_attempts/NNN/` | 수정안, 근거 검사, 의미 검증, `prd.diff`, 적용/거부 결정 |
 | `calls/`, `requests.jsonl` | 역할별 요청·응답·사용량과 요청 시작/종료 기록 |
 
 기존 점수·시간·부분 토큰 합계에 `prd_repairs_used`, `prd_revision_count`, `active_revision`,
 `latest_candidate_passed`, `kg_request_count`, `prd_edit_request_count`, `prd_verify_request_count`,
 각 단계의 시간과 `stage_usage`를 추가한다. `repairs_used`는 Level 3에서 PRD 수정 횟수다.
+`kg_request_count`와 `kg_seconds`는 구현 연결과 충돌 점검을 합친 값이다.
+`kg_link_request_count` / `kg_conflict_request_count`, `kg_link_seconds` /
+`kg_conflict_seconds`로 나눠 볼 수 있고, `stage_usage`도 두 요청의 토큰 사용량을 별도로 보존한다.
 `first_pass_round`는 최초 전체 통과한 **PRD 버전 번호**(0부터 시작)다.
 최신 후보가 코드를 만들지 못해 미측정이면 `latest_candidate_passed=null`이며,
 이전에 유지된 코드의 `final_passed`와 구분한다. 루트 `result.json`의 비용·정책은 독립 실험 전체 기준이고,

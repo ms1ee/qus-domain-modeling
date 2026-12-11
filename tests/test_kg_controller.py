@@ -10,13 +10,13 @@ def responses(prd, first=BAD, second=GOOD):
     doc=index_prd(prd,revision_id=0)
     rid=next(iter(doc.items))
     link={'links':[{'kind':'implements','requirement_id':rid,'symbol_id':'calculator.add',
-                    'concept':'sum','prd_quote':prd,'code_quote':'def add'}]}
+                    'concept':'sum'}]}
     edit={'status':'edit','expected_prd_hash':doc.sha256,'edits':[
           {'op':'replace_item','target_id':rid,'new_text':'Add the two integers and return their sum.',
            'citations':doc.items[rid]['citations']}]}
     verify={'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
                        'reason':'Clarifies that adding and returning are the same operation.'}]}
-    return [first,json.dumps(link),json.dumps(edit),json.dumps(verify),second]
+    return [first,json.dumps(link),'{"conflicts":[]}',json.dumps(edit),json.dumps(verify),second]
 
 
 def trial(tmp_path,tiny_benchmark,replies,**kwargs):
@@ -46,7 +46,8 @@ def test_l3_repairs_prd_not_previous_code(tmp_path,tiny_benchmark):
     assert 'Add the two integers' in llm.prompts[-1]
     assert 'return 0' not in llm.prompts[-1]
     assert 'repair limit 0' in llm.prompts[-1]
-    assert state['model_request_count']==5
+    assert state['model_request_count']==6
+    assert state['kg_request_count']==2 and state['kg_conflict_request_count']==1
     assert state['code_request_count']==2
     assert json.loads((run/'active.json').read_text())['revision_id']==1
 
@@ -91,10 +92,10 @@ def test_all_pass_and_zero_budget_skip_diagnosis(tmp_path,tiny_benchmark,first,b
 
 
 def test_insufficient_evidence_stops_normally(tmp_path,tiny_benchmark):
-    llm,run,state=trial(tmp_path,tiny_benchmark,[BAD,'{"links":[]}'])
+    llm,run,state=trial(tmp_path,tiny_benchmark,[BAD,'{"links":[]}', '{"conflicts":[]}'])
     assert state['status']=='no_supported_prd_repair'
     assert state['final_passed']==0
-    assert len(llm.prompts)==2
+    assert len(llm.prompts)==3
 
 
 def test_candidate_format_exhaustion_preserves_active_result(tmp_path,tiny_benchmark):
@@ -135,7 +136,7 @@ def test_internal_kg_error_is_not_labeled_api_failure(tmp_path,tiny_benchmark,mo
 
 def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
     from kg.editing import EDIT_RULES, VERIFY_RULES
-    from kg.requests import LINK_RULES
+    from kg.requests import LINK_RULES, CONFLICT_RULES
     class BudgetLLM(FakeLLM):
         def __init__(self):
             super().__init__([])
@@ -146,7 +147,9 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
                 data=json.JSONDecoder().raw_decode(prompt[len(LINK_RULES):])[0]
                 req=data['requirements'][0]
                 value=json.dumps({'links':[{'kind':'implements','requirement_id':req['id'],
-                    'symbol_id':'calculator.add','concept':'addition','prd_quote':req['text'],'code_quote':'def add'}]})
+                    'symbol_id':'calculator.add','concept':'addition'}]})
+            elif prompt.startswith(CONFLICT_RULES):
+                value='{"conflicts":[]}'
             elif prompt.startswith(EDIT_RULES):
                 data=json.JSONDecoder().raw_decode(prompt[len(EDIT_RULES):])[0]
                 req=next(iter(data['selected_items'].values()))
@@ -168,5 +171,15 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
     assert state['status']=='repair_limit'
     assert state['prd_repairs_used']==10 and state['prd_revision_count']==11
     assert state['code_request_count']==state['evaluation_count']==11
-    assert state['model_request_count']==41
+    assert state['model_request_count']==51
     assert len({r['prd_hash'] for r in state['revisions']})==11
+
+
+def test_unresolved_conflict_stage_never_publishes_a_rank_or_edits_prd(tmp_path,tiny_benchmark):
+    _,run,state=trial(tmp_path,tiny_benchmark,
+        [BAD,'{"links":[]}', '{"conflicts":[{"requirement_id":"R9999"}]}'], max_response_retries=0)
+    assert state['status']=='response_retry_limit' and state['failed_stage']=='kg_conflict'
+    assert state['diagnosis_status']=='incomplete'
+    assert state['prd_repairs_used']==0 and state['active_revision']==0
+    assert not (run/'revisions/000/kg/graph.json').exists()
+    assert not (run/'revisions/000/kg/ranking.json').exists()

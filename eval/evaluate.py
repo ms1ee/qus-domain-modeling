@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
 from telemetry import COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
 from kg.results import SUMMARY_FIELDS as KG_SUMMARY_FIELDS, feedback_policy_for_result, read_kg_result
-from kg.schema import POLICY as KG_POLICY
+from kg.schema import READABLE_POLICIES as KG_READABLE_POLICIES
 
 
 class EvaluationInfrastructureError(RuntimeError):
@@ -248,7 +248,7 @@ def managed_result(run_dir):
     """Read saved evidence without changing the trial or running its tests again."""
     run_dir = Path(run_dir)
     state = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))
-    if state.get('feedback_policy') == KG_POLICY:
+    if state.get('feedback_policy') in KG_READABLE_POLICIES:
         return read_kg_result(run_dir, benchmark_dir=Path(BENCHMARK_DIR)/state['identity']['task'])
     row = {**state['identity'], **{key: state.get(key) for key in SUMMARY_FIELDS if key not in state['identity']},
            'passed': None, 'final_passed': None, 'items': {}}

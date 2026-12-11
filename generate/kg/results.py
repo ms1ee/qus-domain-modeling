@@ -10,7 +10,8 @@ from .schema import POLICY
 
 SUMMARY_FIELDS = ['feedback_policy','repair_target','kg_schema_version','kg_top_k','active_revision',
     'latest_candidate_passed','prd_revision_count','prd_repairs_used','grounding_rejection_count',
-    'kg_request_count','prd_edit_request_count','prd_verify_request_count','kg_seconds','prd_edit_seconds',
+    'kg_request_count','kg_link_request_count','kg_conflict_request_count',
+    'prd_edit_request_count','prd_verify_request_count','kg_seconds','kg_link_seconds','kg_conflict_seconds','prd_edit_seconds',
     'prd_verify_seconds','traceable_metric_count','unresolved_link_count','stop_reason','failed_stage','stage_usage']
 
 
@@ -36,12 +37,15 @@ def summarize_kg_trial(state, ledger):
         grounding_rejection_count=sum(r.get('status')=='evidence_rejected' for r in entries),
         llm_seconds=sum(r.get('llm_seconds') or 0 for r in entries))
     stage_usage = {}
-    for purpose,prefix in [('code_generation','code'),('domain_generation','modeling'),('kg_link','kg'),
+    for purpose,prefix in [('code_generation','code'),('domain_generation','modeling'),
+                            ('kg_link','kg_link'),('kg_conflict','kg_conflict'),
                             ('prd_edit','prd_edit'),('prd_verify','prd_verify')]:
         rows = [r for r in entries if r['purpose']==purpose]
         result[prefix+'_request_count'] = len(rows)
         result[prefix+'_seconds'] = sum(r.get('llm_seconds') or 0 for r in rows)
         stage_usage[purpose] = usage_totals([r.get('usage') or {} for r in rows])
+    result['kg_request_count'] = result['kg_link_request_count'] + result['kg_conflict_request_count']
+    result['kg_seconds'] = result['kg_link_seconds'] + result['kg_conflict_seconds']
     result['stage_usage'] = stage_usage
     revisions = state.get('revisions',[])
     for field in ('evaluation_count','code_change_count','validation_seconds'):

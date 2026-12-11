@@ -60,7 +60,7 @@ def test_links_are_anchored_and_outcome_blind(tmp_path):
     reg=build_registry(p,'API',None)
     s=Structure({'fare.pay': {'id':'fare.pay','kind':'function','module':'fare','text':'return 3'}},
                 [], {'SECRET_TEST':{'status':'fail'}}, [], 'code')
-    llm=JsonLLM(['{"links":[]}'])
+    llm=JsonLLM(['{"links":[]}', '{"conflicts":[]}'])
     assert infer_links(llm,document=doc,structure=s,domain_model='',registry=reg,
                        ledger=RequestLedger(tmp_path),max_response_retries=0,output_dir=tmp_path/'links') == []
     assert 'SECRET_TEST' not in llm.prompts[0]

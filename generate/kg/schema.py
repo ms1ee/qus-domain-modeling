@@ -2,7 +2,8 @@
 from dataclasses import asdict, dataclass, field
 import hashlib
 
-POLICY = 'kg-prd-repair-v1'
+POLICY = 'kg-prd-repair-v2'
+READABLE_POLICIES = frozenset({'kg-prd-repair-v1', POLICY})
 SCHEMA_VERSION = 1
 NORMAL_STOPS = ('passed', 'repair_limit', 'response_retry_limit', 'no_supported_prd_repair')
 

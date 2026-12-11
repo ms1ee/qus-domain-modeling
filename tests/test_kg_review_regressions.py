@@ -211,5 +211,5 @@ def test_root_result_metrics_remain_outer_after_rollback(tmp_path,tiny_benchmark
     _,run,state=trial(tmp_path,tiny_benchmark,responses(prd,GOOD,BAD))
     result=json.loads((run/'result.json').read_text())
     assert result['active_revision']==0 and result['latest_candidate_passed']==0
-    assert result['model_request_count']==5 and result['initial_passed']==1
+    assert result['model_request_count']==6 and result['initial_passed']==1
     assert result['rollback_count']==1 and result['prd_repairs_used']==1
