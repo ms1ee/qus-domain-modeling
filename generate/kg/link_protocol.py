@@ -4,7 +4,7 @@ from copy import deepcopy
 from artifacts import write_json
 from .schema import EvidenceError, digest
 
-LINK_PROTOCOL = 'id-anchors-v1'
+LINK_PROTOCOL = 'id-anchors-v2'
 
 
 class SelectionError(EvidenceError):
@@ -82,9 +82,9 @@ def resolve_selection(entry, *, kind, document, symbols, spans, source_hash):
 
 
 class LinkSelection:
-    """Valid entries are provisional until every originally submitted slot is valid.
+    """Every slot must be validated or explicitly withdrawn by the model.
 
-    Corrections cannot append, remove or rewrite accepted slots. An exhausted stage
+    Corrections cannot append, silently remove or rewrite accepted slots. An exhausted stage
     has a diagnostic selection.json but never a return value usable by the graph.
     """
     def __init__(self, *, kind, document, symbols, spans, source_hash, output_dir):
@@ -93,12 +93,15 @@ class LinkSelection:
         self.path = output_dir / 'selection.json'
         self.initialized = False
         self.accepted, self.pending, self.errors = {}, {}, {}
+        self.accepted_input, self.withdrawn = {}, {}
+        self.slot_count = 0
         self.complete = False
 
     def _save(self):
         write_json(self.path, {'protocol': LINK_PROTOCOL,
             'status': 'complete' if self.complete else 'incomplete',
             'accepted': self.accepted, 'pending': self.pending, 'errors': self.errors,
+            'withdrawn': self.withdrawn,
             'semantic_truth_verified': False})
 
     def _accept(self, index, entry):
@@ -115,6 +118,7 @@ class LinkSelection:
             self.errors[index] = {'field': error.field, 'reason': str(error)}
         else:
             self.accepted[index] = resolved
+            self.accepted_input[index] = deepcopy(entry)
             self.pending.pop(index)
             self.errors.pop(index, None)
 
@@ -123,22 +127,39 @@ class LinkSelection:
             if not isinstance(value, dict) or set(value) != {self.kind} or not isinstance(value[self.kind], list):
                 raise SelectionError('response', f'Return only an object with a {self.kind} array')
             self.initialized = True
+            self.slot_count = len(value[self.kind])
             for index, entry in enumerate(value[self.kind]):
                 self._accept(index, entry)
         else:
+            if isinstance(value, dict) and set(value) == {self.kind} and isinstance(value[self.kind], list):
+                entries = value[self.kind]
+                if (len(entries) != self.slot_count or any(entries[i] != raw for i, raw in self.accepted_input.items())
+                        or any(entries[i] is not None for i in self.withdrawn)):
+                    raise SelectionError('response', 'A full resubmission must preserve slot count and accepted entries exactly')
+                value = {'repairs': [{'index': i, 'entry': entries[i]} for i in sorted(self.pending)]}
             if not isinstance(value, dict) or set(value) != {'repairs'} or not isinstance(value['repairs'], list):
                 raise SelectionError('response', 'Return a repairs array for the pending indices')
             corrections = value['repairs']
             indices = set()
             # Validate the envelope atomically before accepting any correction.
             for correction in corrections:
-                if (not isinstance(correction, dict) or set(correction) != {'index', 'entry'} or
+                if (not isinstance(correction, dict) or set(correction) not in ({'index', 'entry'}, {'index', 'entry', 'reason'}) or
                         type(correction['index']) is not int or correction['index'] not in self.pending or
                         correction['index'] in indices):
                     raise SelectionError('repairs', 'Each correction must target one distinct pending integer index')
+                if correction['entry'] is None:
+                    if self.kind != 'links' or not isinstance(correction.get('reason'), str) or not correction['reason'].strip():
+                        raise SelectionError('repairs', 'Withdrawing an unsupported link requires entry=null and a nonempty reason')
+                elif set(correction) != {'index', 'entry'}:
+                    raise SelectionError('repairs', 'A replacement uses only index and entry')
                 indices.add(correction['index'])
             for correction in corrections:
-                self._accept(correction['index'], correction['entry'])
+                index = correction['index']
+                if correction['entry'] is None:
+                    self.withdrawn[index] = {'entry': self.pending.pop(index), 'reason': correction['reason'],
+                                             'previous_error': self.errors.pop(index)}
+                else:
+                    self._accept(index, correction['entry'])
         self.complete = not self.pending
         self._save()
         if self.pending:
@@ -157,9 +178,13 @@ class LinkSelection:
             issues.append({'index': index, 'entry': preview, **self.errors[index]})
         return {'reason': str(error), 'field': getattr(error, 'field', 'response'),
                 'accepted_indices': sorted(self.accepted), 'issues': issues,
+                'accepted_entries': self.accepted_input, 'withdrawn_indices': sorted(self.withdrawn),
                 'required_response': ('{"repairs":[{"index":<pending index>,"entry":<corrected entry>}]}'
                     if self.initialized else '{"' + self.kind + '":[<entries>]}'),
                 'instructions': ('Correct only pending entries using the supplied IDs and source text. '
                     'Accepted entries are retained. Missing corrections do not delete unresolved entries. '
-                    'Do not invent a correction if none is supported; leave that entry unresolved. '
-                    'Do not return quotes, a patch, or the full original response.')}
+                    'If an unsupported link cannot be grounded, explicitly withdraw that pending slot with '
+                    '{"index":n,"entry":null,"reason":"why no supplied reference supports the proposal"}. '
+                    'Withdrawal means untraced/unknown, never proven unrelated. '
+                    'A full array is accepted only with the same slot count and byte-equivalent accepted entry values. '
+                    'Do not return quotes or a patch.')}

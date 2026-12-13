@@ -16,6 +16,14 @@ from .editing import build_edit_context, propose_prd_revision, canonical_prd
 from .results import check_bundle, file_hash, summarize_kg_trial
 
 
+def editor_input(document, registry, diagnostic, validation, history, structure, domain):
+    chosen = set(diagnostic.selected + diagnostic.conflict_partners)
+    targets = {p['symbol_id'] for p in diagnostic.paths if p['requirement_id'] in chosen}
+    return build_edit_context(document=document, registry=registry, diagnostic=diagnostic,
+        validation=validation, history=history, artifacts={'domain_model':domain,
+            'symbols':{sid:structure.symbols[sid] for sid in sorted(targets)}})
+
+
 def promote_bundle(trial_dir, bundle, *, expected_active):
     root=Path(trial_dir)
     existing=json.loads((root/'active.json').read_text()) if (root/'active.json').exists() else None
@@ -176,7 +184,9 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
             directory=root/active['path']
             state['phase']='diagnosing';save()
             if active['revision_id'] not in cache:
-                state['diagnosis_status']='incomplete';save()
+                state.update(diagnosis_status='incomplete', diagnosis_revision=document.revision_id,
+                             traceable_metric_count=None, unresolved_link_count=None)
+                save()
                 structure=extract_structure(directory/'generation/src',benchmark/'evaluation',scored_items)
                 write_json(directory/'kg/structure.json', {'source_hash':structure.source_hash,
                     'metrics':structure.metrics, 'unresolved':structure.unresolved,
@@ -186,26 +196,29 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                 if not model_path.exists():
                     model_path=directory/'generation/modeling.txt'
                 domain=model_path.read_text(encoding='utf-8') if model_path.exists() else ''
+                review={}
+                state['revisions'][document.revision_id]['review']=review
                 links=infer_links(llm,document=document,structure=structure,domain_model=domain,
                     registry=registry,ledger=ledger,max_response_retries=max_response_retries,
-                    output_dir=directory/'kg/link-requests')
+                    output_dir=directory/'kg/link-requests',review=review)
                 guard()
-                graph=build_graph(document,structure,domain,links)
+                graph=build_graph(document,structure,domain,links,review=review)
                 write_graph(graph,directory/'kg/graph.json')
                 diagnostic=diagnose(graph,{**validation,'prd_hash':document.sha256},top_k=top_k)
                 write_json(directory/'kg/spectrum.json',diagnostic.observations)
                 write_json(directory/'kg/ranking.json',diagnostic.to_dict())
-                cache[active['revision_id']]=(diagnostic,structure,domain)
-            diagnostic,structure,domain=cache[active['revision_id']]
-            state.update(diagnosis_status='built',traceable_metric_count=sum(o['usable'] for o in diagnostic.observations.values()),
+                cache[active['revision_id']]=(diagnostic,structure,domain,review)
+            diagnostic,structure,domain,review=cache[active['revision_id']]
+            state.update(diagnosis_status=review['status'], diagnosis_revision=document.revision_id,
+                         traceable_metric_count=sum(o['usable'] for o in diagnostic.observations.values()),
                          unresolved_link_count=len(structure.unresolved))
+            print(f'  [KG] {review["status"]} revision={document.revision_id} '
+                  f'selected={len(diagnostic.selected)} withheld={len(diagnostic.withheld_targets)} '
+                  f'unresolved={len(review["unresolved_candidates"])}', flush=True)
             if not diagnostic.selected:
-                return finish('no_supported_prd_repair','no_traceable_failed_requirement')
-            chosen=set(diagnostic.selected+diagnostic.conflict_partners)
-            targets={p['symbol_id'] for p in diagnostic.paths if p['requirement_id'] in chosen}
-            context=build_edit_context(document=document,registry=registry,diagnostic=diagnostic,
-                validation=validation,history=state['history'],artifacts={'domain_model':domain,
-                    'symbols':{sid:structure.symbols[sid] for sid in sorted(targets)}})
+                reason = 'unresolved_edit_targets' if diagnostic.withheld_targets else 'no_traceable_failed_requirement'
+                return finish('no_supported_prd_repair',reason)
+            context=editor_input(document,registry,diagnostic,validation,state['history'],structure,domain)
             write_json(directory/'kg/feedback.json',context)
             attempt_dir=root/f'repair_attempts/{state["prd_repairs_used"]:03d}'
             state['phase']='editing_prd';save()

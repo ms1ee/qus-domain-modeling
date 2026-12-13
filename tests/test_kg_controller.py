@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 import generate
 from kg.sources import index_prd
+from test_kg_structured_assessment import mapping_row
 from test_repair import FakeLLM, GOOD, BAD
 
 
@@ -16,7 +17,8 @@ def responses(prd, first=BAD, second=GOOD):
            'citations':doc.items[rid]['citations']}]}
     verify={'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
                        'reason':'Clarifies that adding and returning are the same operation.'}]}
-    return [first,json.dumps(link),'{"conflicts":[]}',json.dumps(edit),json.dumps(verify),second]
+    pair = {'assessments': [mapping_row()]}
+    return [first,json.dumps(link),json.dumps(pair),json.dumps(edit),json.dumps(verify),second]
 
 
 def trial(tmp_path,tiny_benchmark,replies,**kwargs):
@@ -47,8 +49,14 @@ def test_l3_repairs_prd_not_previous_code(tmp_path,tiny_benchmark):
     assert 'return 0' not in llm.prompts[-1]
     assert 'repair limit 0' in llm.prompts[-1]
     assert state['model_request_count']==6
-    assert state['kg_request_count']==2 and state['kg_conflict_request_count']==1
+    assert state['kg_request_count']==2 and state['kg_link_request_count']==2
+    assert state['kg_conflict_request_count']==0  # Single PRD item: no conflict pair.
     assert state['code_request_count']==2
+    assert state['diagnosis_status']=='complete' and state['diagnosis_revision']==0
+    assert state['conflict_review_coverage'] is None and state['mapping_review_coverage']==1
+    assert state['traceable_metric_ratio']==1 and state['unresolved_count']==0
+    assert state['prd_edit_proposal_count']==1 and state['prd_repair_acceptance_rate']==1
+    assert state['pass_rate_improvement_pp']==100
     assert json.loads((run/'active.json').read_text())['revision_id']==1
 
 
@@ -71,6 +79,7 @@ def test_rollback_restores_complete_bundle(tmp_path,tiny_benchmark):
     assert state['latest_candidate_passed']==0
     assert state['final_passed']==1 and state['best_passed']==1
     assert state['active_revision']==0 and state['rollback_count']==1
+    assert state['pass_rate_improvement_pp']==0 and state['candidate_pass_rate_change_pp']==-50
     active=json.loads((run/'active.json').read_text())
     assert (run/active['path']/'PRD.md').read_text()==prd
     assert 'a+b' in (run/active['path']/'generation/src/calculator.py').read_text()
@@ -92,10 +101,10 @@ def test_all_pass_and_zero_budget_skip_diagnosis(tmp_path,tiny_benchmark,first,b
 
 
 def test_insufficient_evidence_stops_normally(tmp_path,tiny_benchmark):
-    llm,run,state=trial(tmp_path,tiny_benchmark,[BAD,'{"links":[]}', '{"conflicts":[]}'])
+    llm,run,state=trial(tmp_path,tiny_benchmark,[BAD,'{"links":[]}'])
     assert state['status']=='no_supported_prd_repair'
     assert state['final_passed']==0
-    assert len(llm.prompts)==3
+    assert len(llm.prompts)==2
 
 
 def test_candidate_format_exhaustion_preserves_active_result(tmp_path,tiny_benchmark):
@@ -136,7 +145,7 @@ def test_internal_kg_error_is_not_labeled_api_failure(tmp_path,tiny_benchmark,mo
 
 def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
     from kg.editing import EDIT_RULES, VERIFY_RULES
-    from kg.requests import LINK_RULES, CONFLICT_RULES
+    from kg.requests import LINK_RULES, MAPPING_RULES
     class BudgetLLM(FakeLLM):
         def __init__(self):
             super().__init__([])
@@ -148,8 +157,9 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
                 req=data['requirements'][0]
                 value=json.dumps({'links':[{'kind':'implements','requirement_id':req['id'],
                     'symbol_id':'calculator.add','concept':'addition'}]})
-            elif prompt.startswith(CONFLICT_RULES):
-                value='{"conflicts":[]}'
+            elif prompt.startswith(MAPPING_RULES):
+                data=json.loads(prompt.split('\nInput JSON:\n')[1])
+                value=json.dumps({'assessments':[mapping_row(data['candidate']['candidate_id'])]})
             elif prompt.startswith(EDIT_RULES):
                 data=json.JSONDecoder().raw_decode(prompt[len(EDIT_RULES):])[0]
                 req=next(iter(data['selected_items'].values()))
@@ -157,7 +167,8 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
                 value=json.dumps({'status':'edit','expected_prd_hash':data['expected_prd_hash'],'edits':[
                     {'op':'replace_item','target_id':req['id'],
                      'new_text':prd+f' Explicitly apply example {self.edits}: add({self.edits}, 0) returns {self.edits}.',
-                     'citations':req['citations']}]})
+                     'citations':[{'evidence_id':data['root_authorities'][0]['excerpts'][0]['evidence_id'],
+                                   'claim':'The given zero example is explicit.'}]}]})
             elif prompt.startswith(VERIFY_RULES):
                 value=json.dumps({'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
                     'reason':'Emphasizes one explicitly supplied boundary example.'}]})
@@ -172,14 +183,39 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
     assert state['prd_repairs_used']==10 and state['prd_revision_count']==11
     assert state['code_request_count']==state['evaluation_count']==11
     assert state['model_request_count']==51
+    assert state['mapping_candidate_count']==state['mapping_reviewed_count']==10
     assert len({r['prd_hash'] for r in state['revisions']})==11
 
 
-def test_unresolved_conflict_stage_never_publishes_a_rank_or_edits_prd(tmp_path,tiny_benchmark):
+def test_unresolved_conflict_blocks_edits_even_if_both_requirements_are_ranked(tmp_path,tiny_benchmark):
+    (tiny_benchmark/'44/vanilla_PRD.md').write_text('Add two integers.\n\nAdd two integers and return 5.')
+    link=responses((tiny_benchmark/'44/vanilla_PRD.md').read_text())[1]
     _,run,state=trial(tmp_path,tiny_benchmark,
-        [BAD,'{"links":[]}', '{"conflicts":[{"requirement_id":"R9999"}]}'], max_response_retries=0)
-    assert state['status']=='response_retry_limit' and state['failed_stage']=='kg_conflict'
-    assert state['diagnosis_status']=='incomplete'
+        [BAD,link, '{"assessments":[]}',json.dumps({'assessments':[mapping_row()]}),
+         json.dumps({'assessments':[mapping_row('M0002')]})], max_response_retries=0)
+    assert state['status']=='no_supported_prd_repair' and state['stop_reason']=='unresolved_edit_targets'
+    assert state['diagnosis_status']=='partial' and state['unresolved_count']==1
+    assert state['conflict_review_coverage']==0 and state['mapping_review_coverage']==1
     assert state['prd_repairs_used']==0 and state['active_revision']==0
-    assert not (run/'revisions/000/kg/graph.json').exists()
-    assert not (run/'revisions/000/kg/ranking.json').exists()
+    assert state['prd_edit_request_count']==0 and state['pass_rate_improvement_pp'] is None
+    assert state['prd_repair_acceptance_rate'] is None
+    root=run/'revisions/000/kg'
+    assert json.loads((root/'graph.json').read_text())['review']['status']=='partial'
+    ranking=json.loads((root/'ranking.json').read_text())
+    assert not ranking['selected'] and len(ranking['withheld_targets'])==2
+
+
+def test_partial_review_still_allows_grounded_independent_edit(tmp_path,tiny_benchmark):
+    prd='Add two integers.\n\nAdd two integers and return their sum.'
+    (tiny_benchmark/'44/vanilla_PRD.md').write_text(prd)
+    replies=responses(prd)
+    from test_kg_structured_assessment import conflict_row
+    replies.insert(2,json.dumps({'assessments':[conflict_row(compatible='yes')]}))
+    replies.insert(4,'bad mapping')
+    _,run,state=trial(tmp_path,tiny_benchmark,replies,max_response_retries=0)
+    assert state['status']=='passed' and state['diagnosis_status']=='partial'
+    assert state['mapping_review_coverage']==state['mapping_unresolved_rate']==0.5
+    assert state['prd_repairs_used']==1 and state['prd_verify_request_count']==1
+    feedback=json.loads((run/'revisions/000/kg/feedback.json').read_text())
+    assert list(feedback['selected_items'])==['R0001']
+    assert {p['requirement_id'] for p in feedback['paths']}=={'R0001'}

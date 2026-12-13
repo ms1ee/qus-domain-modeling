@@ -2,8 +2,8 @@
 from dataclasses import asdict, dataclass, field
 import hashlib
 
-POLICY = 'kg-prd-repair-v2'
-READABLE_POLICIES = frozenset({'kg-prd-repair-v1', POLICY})
+POLICY = 'kg-prd-repair-v12'
+READABLE_POLICIES = frozenset(f'kg-prd-repair-v{n}' for n in range(1, 12)) | {POLICY}
 SCHEMA_VERSION = 1
 NORMAL_STOPS = ('passed', 'repair_limit', 'response_retry_limit', 'no_supported_prd_repair')
 
@@ -60,6 +60,7 @@ class GraphSnapshot:
     source_hash: str
     revision_id: int
     unresolved: list = field(default_factory=list)
+    review: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -72,6 +73,11 @@ class Diagnostic:
     cutoff_ties: list
     prd_hash: str
     source_hash: str
+    included_ties: list = field(default_factory=list)
+    selection_policy: str = 'include-cutoff-ties-v1'
+    conflict_evidence: list = field(default_factory=list)
+    mapping_evidence: list = field(default_factory=list)
+    withheld_targets: dict = field(default_factory=dict)
 
     def to_dict(self):
         return asdict(self)

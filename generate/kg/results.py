@@ -12,7 +12,53 @@ SUMMARY_FIELDS = ['feedback_policy','repair_target','kg_schema_version','kg_top_
     'latest_candidate_passed','prd_revision_count','prd_repairs_used','grounding_rejection_count',
     'kg_request_count','kg_link_request_count','kg_conflict_request_count',
     'prd_edit_request_count','prd_verify_request_count','kg_seconds','kg_link_seconds','kg_conflict_seconds','prd_edit_seconds',
-    'prd_verify_seconds','traceable_metric_count','unresolved_link_count','stop_reason','failed_stage','stage_usage']
+    'prd_verify_seconds','traceable_metric_count','unresolved_link_count','stop_reason','failed_stage','stage_usage',
+    'json_recovery_count','duplicate_response_count','diagnosis_status','diagnosis_revision',
+    'traceable_metric_ratio','unresolved_count','unresolved_rate','prd_edit_proposal_count',
+    'prd_edit_accepted_count','prd_repair_acceptance_rate','pass_rate_improvement_pp',
+    'candidate_pass_rate_change_pp']
+PAIR_COUNTS = ('total', 'reviewed', 'uncertain', 'unresolved')
+PAIR_PHASES = ('conflict', 'mapping')
+SUMMARY_FIELDS += [phase + '_' + key for phase in PAIR_PHASES for key in
+                   ('candidate_count','reviewed_count','uncertain_count','unresolved_count',
+                    'review_coverage','unresolved_rate')]
+
+
+def _review_totals(state, entries):
+    """Sum candidates once per diagnosed PRD revision, including cached rollback targets only once."""
+    revisions = state.get('revisions', [])
+    reviews = [r['review'] for r in revisions if r.get('review')]
+    result = {}
+    total = unresolved = 0
+    has_stage = False
+    for phase in PAIR_PHASES:
+        stages = [review[phase] for review in reviews if phase in review]
+        has_stage |= bool(stages)
+        counts = {key: sum(stage[key] for stage in stages) for key in PAIR_COUNTS}
+        n = counts['total']
+        for key, value in counts.items():
+            name = 'candidate' if key == 'total' else key
+            result[f'{phase}_{name}_count'] = value if stages else None
+        result[phase + '_review_coverage'] = counts['reviewed'] / n if n else None
+        result[phase + '_unresolved_rate'] = counts['unresolved'] / n if n else None
+        total += n
+        unresolved += counts['unresolved']
+    proposals = sum(bool(r.get('prd_edit_proposal')) for r in entries)
+    accepted = sum(bool(r.get('prd_edit_accepted')) for r in entries)
+    traceable, metrics = state.get('traceable_metric_count'), state.get('total')
+    initial, final = state.get('initial_passed'), state.get('final_passed')
+    latest = state.get('latest_candidate_passed')
+    regenerated = any(r.get('bundle_hash') for r in revisions[1:]) and metrics and initial is not None
+    result.update(
+        unresolved_count=unresolved if has_stage else None,
+        unresolved_rate=unresolved / total if total else None,
+        traceable_metric_ratio=traceable / metrics if traceable is not None and metrics else None,
+        prd_edit_proposal_count=proposals, prd_edit_accepted_count=accepted,
+        prd_repair_acceptance_rate=accepted / proposals if proposals else None,
+        pass_rate_improvement_pp=100 * (final - initial) / metrics if regenerated and final is not None else None,
+        candidate_pass_rate_change_pp=100 * (latest - initial) / metrics
+            if regenerated and final is not None and latest is not None else None)
+    return result
 
 
 def file_hash(path):
@@ -31,6 +77,10 @@ def feedback_policy_for_result(row):
 def summarize_kg_trial(state, ledger):
     entries = ledger.entries()
     result = usage_totals([r.get('usage') or {} for r in entries])
+    if state.get('feedback_policy', POLICY) in ('kg-prd-repair-v11', POLICY):
+        result.update(_review_totals(state, entries))
+        result.update(json_recovery_count=sum(bool(r.get('json_recovered')) for r in entries),
+                      duplicate_response_count=sum(bool(r.get('duplicate_of')) for r in entries))
     result.update(model_request_count=len(entries),
         response_rejection_count=sum(r.get('status') not in ('complete','started','api_error') for r in entries),
         response_retry_count=sum(r.get('retry',0)>0 for r in entries),
@@ -166,4 +216,6 @@ def read_kg_result(trial_dir, *, benchmark_dir=None):
             row.update(passed=None,final_passed=None,items={},all_passed=False)
     except (OSError,ValueError,KeyError,TypeError,ArtifactIntegrityError) as error:
         row.update(status='integrity_error',passed=None,final_passed=None,items={},all_passed=False,error=str(error))
+    if row['status']=='integrity_error':
+        row.update(pass_rate_improvement_pp=None, candidate_pass_rate_change_pp=None)
     return row

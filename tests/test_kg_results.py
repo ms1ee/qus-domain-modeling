@@ -30,6 +30,22 @@ def test_score_and_counts_match_active_bundle(tmp_path,tiny_benchmark):
     assert row['status']=='passed' and row['passed']==1
     assert row['repairs_used']==row['prd_repairs_used']==1
     assert row['prd_revision_count']==2
+    assert row['mapping_review_coverage']==1 and row['diagnosis_status']=='complete'
+    assert row['prd_repair_acceptance_rate']==1 and row['pass_rate_improvement_pp']==100
+
+
+def test_no_edit_and_invalid_json_are_excluded_from_proposal_denominator(tmp_path):
+    ledger=RequestLedger(tmp_path)
+    for i, (proposed, accepted) in enumerate([(False,False),(True,False),(True,True)]):
+        ledger.event(str(i), purpose='prd_edit', status='complete',
+                     prd_edit_proposal=proposed, prd_edit_accepted=accepted)
+    ledger.event('3', purpose='prd_edit', status='format_error')
+    row=summarize_kg_trial({'revisions':[]}, ledger)
+    assert row['prd_edit_request_count']==4 and row['prd_edit_proposal_count']==2
+    assert row['prd_edit_accepted_count']==1 and row['prd_repair_acceptance_rate']==0.5
+    assert row['mapping_review_coverage'] is None and row['unresolved_count'] is None
+    legacy=summarize_kg_trial({'feedback_policy':'kg-prd-repair-v10','revisions':[]},ledger)
+    assert 'unresolved_count' not in legacy and 'json_recovery_count' not in legacy
 
 
 @pytest.mark.parametrize('file',['PRD.md','requirements.json','generation/src/calculator.py','generation/result.json'])
@@ -70,7 +86,8 @@ def test_conflict_cost_is_counted_once_with_incomplete_usage(tmp_path):
     assert summary['stage_usage']['kg_conflict']['token_usage_missing_requests'] == 1
 
 
-def test_historical_v1_result_is_readable_but_cannot_be_reused_as_v2(tmp_path,tiny_benchmark,monkeypatch):
+@pytest.mark.parametrize('historical_policy', [f'kg-prd-repair-v{i}' for i in range(1, 12)])
+def test_historical_result_is_readable_but_cannot_be_reused(tmp_path,tiny_benchmark,monkeypatch,historical_policy):
     import generate
     from repair import evaluation
     name = 'fixture/historical/44-vanilla-direct-iter-0'
@@ -85,15 +102,15 @@ def test_historical_v1_result_is_readable_but_cannot_be_reused_as_v2(tmp_path,ti
     # the immutable PRD/code/evaluation bundle and its hashes remain unchanged.
     result = json.loads((run/'result.json').read_text())
     for value in (state, result):
-        value['feedback_policy'] = value['repair_policy'] = 'kg-prd-repair-v1'
-    state['identity']['feedback_policy'] = 'kg-prd-repair-v1'
+        value['feedback_policy'] = value['repair_policy'] = historical_policy
+    state['identity']['feedback_policy'] = historical_policy
     (run/'result.json').write_text(json.dumps(result))
     state['result_hash'] = hashlib.sha256((run/'result.json').read_bytes()).hexdigest()
     (run/'run.json').write_text(json.dumps(state))
     before = {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}
     row = evaluation.managed_result(run)
     assert row['status'] == 'passed' and row['passed'] == 1
-    assert row['feedback_policy'] == 'kg-prd-repair-v1'
+    assert row['feedback_policy'] == historical_policy
     with pytest.raises(RuntimeError,match='differs from this request'):
         generate.main()
     after = {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}

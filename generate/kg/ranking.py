@@ -1,5 +1,6 @@
 """Ochiai-form ranking over static associations of the current representative."""
 import math
+from copy import deepcopy
 import networkx as nx
 from telemetry import failure_category
 from .schema import Diagnostic, validate_top_k
@@ -66,14 +67,44 @@ def diagnose(snapshot, validation, *, top_k=3):
         rows[rid]['rank'] = rank
         previous = rows[rid]['score']
     selected = ordered[:top_k]
-    cutoff = ([r for r in ordered[top_k:] if rows[r]['score'] == rows[selected[-1]]['score']]
+    included = ([r for r in ordered[top_k:] if rows[r]['score'] == rows[selected[-1]]['score']]
               if selected else [])
+    selected.extend(included)
+    # Keep the observed ranks. A blocked target must not promote a lower ranked substitute.
+    blocked = {}
+    for candidate in snapshot.review.get('unresolved_candidates', []):
+        for key in ('requirement_id', 'other_requirement_id'):
+            if key in candidate:
+                blocked.setdefault(candidate[key], []).append(candidate['candidate_id'])
+    withheld = {rid: blocked[rid] for rid in selected if rid in blocked}
+    selected = [rid for rid in selected if rid not in blocked]
+    included = [rid for rid in included if rid not in blocked]
     partners = set()
+    conflicts = []
     for a, b, edge in graph.edges(data=True):
         if edge['relation'] == 'conflicts_with':
+            if a in blocked or b in blocked:
+                if a in selected or b in selected:
+                    other = b if a in selected else a
+                    withheld[other] = blocked[other]
+                continue
             if a in selected:
                 partners.add(b)
             if b in selected:
                 partners.add(a)
-    return Diagnostic(rows, selected, sorted(partners - set(selected)), observations, paths, cutoff,
-                      snapshot.prd_hash, snapshot.source_hash)
+            if a in selected or b in selected:
+                for anchor in edge.get('anchors', []):
+                    conflicts.append({**deepcopy(anchor), 'method': edge['method'],
+                        'diagnostic_only': True, 'prd_hash': snapshot.prd_hash})
+    chosen = set(selected) | partners
+    mappings = []
+    for a, _, edge in graph.edges(data=True):
+        if a in chosen and edge['relation'] == 'mentions':
+            for anchor in edge.get('anchors', []):
+                mappings.append({k: deepcopy(v) for k, v in anchor.items() if k in {
+                    'requirement_id', 'symbol_id', 'concept', 'pair_assessment'}} |
+                    {'method': edge['method'], 'diagnostic_only': True,
+                     'prd_hash': snapshot.prd_hash, 'source_hash': snapshot.source_hash})
+    return Diagnostic(rows, selected, sorted(partners - set(selected)), observations, paths, [],
+                      snapshot.prd_hash, snapshot.source_hash, included_ties=included,
+                      conflict_evidence=conflicts, mapping_evidence=mappings, withheld_targets=withheld)

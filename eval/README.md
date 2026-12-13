@@ -2,11 +2,16 @@
 
 ## Level 3의 PRD 버전 평가
 
-`feedback_policy=kg-prd-repair-v1` 결과는 `active.json`이 가리키는
+`feedback_policy=kg-prd-repair-v1`부터 `kg-prd-repair-v12`까지의 결과는 `active.json`이 가리키는
 `revisions/NNN/generation/src/`를 현재 코드로 취급한다. PRD·도메인 모델·코드·저장된 평가의
 해시가 맞는지 검사하며, 루트에 별도의 `src/`를 만들어 재채점하지 않는다.
 요약 조회는 모델이나 테스트를 다시 실행하지 않는다. 점수가 떨어진 후보의 기록도 보존한다.
 `no_supported_prd_repair`는 근거 부족 등으로 수정을 멈춘 상태이며, 테스트 전체 통과가 아니다.
+v11부터 `diagnosis_status=partial`은 특정 후보의 판정을 얻지 못했다는 뜻이다.
+해당 요구사항을 편집 대상에서 제외하고 나머지 경로로 진행한다.
+v12는 PRD 편집·검증 요청에서 중복된 원문과 경로를 참조로 묶는다.
+`generate/replay_kg.py`의 `replay.json`은 저장된 진단을 별도로 재검증한 기록이며 배치 채점에서 제외한다.
+진단 범위·재요청·수정안 채택률은 [Level 3 설명](../README_LMSTUDIO.md#level-3-kg-기반-prd-수정)을 참고한다.
 
 과거 `feedback_level=3`이면서 KG 정책 필드가 없는 결과는 상세 오류 피드백의 과거 조건이다.
 새 KG 조건과 요약 평균을 섞지 않는다. 기존 0·1·2·4의 평가 기준은 유지한다.

@@ -4,6 +4,7 @@ import pytest
 from test_batch import batch_repo, execute, CODE, DOMAIN
 from conftest import completion
 from test_repair import BAD
+from kg.schema import POLICY
 
 
 def test_l3_batch_forwards_policy_and_top_k(batch_repo,endpoint):
@@ -15,9 +16,10 @@ def test_l3_batch_forwards_policy_and_top_k(batch_repo,endpoint):
     assert result.returncode==0,result.stdout+result.stderr
     batch=repo/'output/batches/fixture'
     manifest=json.loads((batch/'manifest.json').read_text())
-    assert manifest['feedback_policy']=='kg-prd-repair-v2' and manifest['kg_top_k']==2
+    assert manifest['feedback_policy']==POLICY and manifest['kg_top_k']==2
     rows=json.loads((batch/'summary.json').read_text())
-    assert len(rows)==2 and all(r['status']=='passed' and r['feedback_level']==3 for r in rows)
+    assert len(rows)==2 and all(r['status']=='passed' and r['feedback_level']==3
+                               and r['feedback_policy']==POLICY for r in rows)
     assert '--kg-top-k 2' in (batch/'run.log').read_text()
     assert len(requests)==3
 
@@ -46,7 +48,6 @@ def test_each_trial_reloads_and_has_empty_history(batch_repo,endpoint):
 def test_normal_grounding_stop_advances_and_api_error_stops(batch_repo,endpoint):
     repo,env=batch_repo
     with endpoint([(200,completion(BAD)),(200,completion('{"links":[]}')),
-                   (200,completion('{"conflicts":[]}')),
                    (200,completion(CODE))]) as (url,requests):
         env['LMSTUDIO_API_BASE']=url
         result=execute(repo,env,'--models','Qwen3-Coder-30B','--projects','37','44','--feedback-level','3')

@@ -31,7 +31,9 @@ def validate_links(links, document, structure, domain_model=''):
     return links
 
 
-def build_graph(document, structure, domain_model, links):
+def build_graph(document, structure, domain_model, links, *, review=None):
+    if review is not None and review.get('status') not in ('complete', 'partial'):
+        raise EvidenceError('Graph requires a finished candidate review')
     validate_links(links, document, structure, domain_model)
     graph = nx.MultiDiGraph()
     graph.add_node('source:prd', kind='source', sha256=document.sha256)
@@ -67,13 +69,18 @@ def build_graph(document, structure, domain_model, links):
                 graph.add_node(element, kind='domain_element', quote=link['domain_quote'], diagnostic_only=True)
                 edge(rid, element, 'modeled_by', 'llm_inferred', [link])
                 edge(element, link['symbol_id'], 'implemented_by', 'llm_inferred', [link])
-    return GraphSnapshot(graph, document.sha256, structure.source_hash, document.revision_id, structure.unresolved)
+    return GraphSnapshot(graph, document.sha256, structure.source_hash, document.revision_id,
+                         structure.unresolved, review or {})
+
+
+def graph_record(snapshot):
+    return {'kg_schema_version': SCHEMA_VERSION, 'prd_hash': snapshot.prd_hash,
+        'source_hash': snapshot.source_hash, 'revision_id': snapshot.revision_id,
+        'unresolved': snapshot.unresolved, 'review': snapshot.review,
+        'nodes': [{'id': key, **attrs} for key, attrs in snapshot.graph.nodes(data=True)],
+        'edges': [{'source': a, 'target': b, 'key': key, **attrs}
+                  for a, b, key, attrs in snapshot.graph.edges(data=True, keys=True)]}
 
 
 def write_graph(snapshot, path):
-    write_json(path, {'kg_schema_version': SCHEMA_VERSION, 'prd_hash': snapshot.prd_hash,
-        'source_hash': snapshot.source_hash, 'revision_id': snapshot.revision_id,
-        'unresolved': snapshot.unresolved,
-        'nodes': [{'id': key, **attrs} for key, attrs in snapshot.graph.nodes(data=True)],
-        'edges': [{'source': a, 'target': b, 'key': key, **attrs}
-                  for a, b, key, attrs in snapshot.graph.edges(data=True, keys=True)]})
+    write_json(path, graph_record(snapshot))

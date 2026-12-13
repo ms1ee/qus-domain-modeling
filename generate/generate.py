@@ -200,7 +200,7 @@ def main():
                              '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
                              '4: detailed failures (previously 3)')
     parser.add_argument('--kg-top-k', type=int, default=None,
-                        help='Level 3 only: suspicious PRD candidates (default 3; 1..10)')
+                        help='Level 3 only: top PRD candidates including boundary ties (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
     args = parser.parse_args()

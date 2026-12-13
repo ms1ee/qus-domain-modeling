@@ -305,7 +305,7 @@ def main(argv=None):
                              '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
                              '4: detailed failures (previously 3)')
     parser.add_argument('--kg-top-k', type=int, default=None,
-                        help='Level 3 only: suspicious PRD candidates (default 3; 1..10)')
+                        help='Level 3 only: top PRD candidates including boundary ties (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')
