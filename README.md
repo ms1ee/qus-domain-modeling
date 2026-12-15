@@ -1,6 +1,7 @@
 # qus-domain-modeling
 
 LM Studio로 처음 실험하는 팀원은 **[LM Studio 실험 안내](README_LMSTUDIO.md)**부터 읽으면 됩니다.
+기존 실험의 [L0~L2 결과표·그래프와 L3 시작 자료](results/lmstudio/README.md)도 확인할 수 있습니다.
 
 ## Setup
 

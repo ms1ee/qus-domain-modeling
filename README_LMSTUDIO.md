@@ -4,6 +4,10 @@
 gpt-oss-20b로 PRDBench의 37·44·29번을 실행하는 방법**을 설명한다.
 처음에는 아래 빠른 시작을 따라 하고, 설정과 결과 해석이 필요할 때 뒤의 항목을 보면 된다.
 
+**[L0~L2 실험 결과 432건](results/lmstudio/README.md)**에서 결과표와 그래프를 확인할 수 있다.
+KG 피드백을 사용하는 L3의 [시작 자료와 복원 절차](results/lmstudio/README.md#restore-l3)는
+별도 브랜치 `feat/provenance-kg`의 실행기를 기준으로 한다.
+
 ## 1. 무엇을 비교하는 실험인가
 
 | 프로젝트 | 내용 | 현재 채점 범위 |
