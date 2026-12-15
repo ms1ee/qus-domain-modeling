@@ -45,6 +45,24 @@ def evaluation_fixture(tmp_path, evaluator, monkeypatch):
     return run, evaluation, {'task': '37', 'prd': 'vanilla', 'pipeline': 'direct', 'iter': 0}
 
 
+@pytest.mark.parametrize('level', [2, 3])
+def test_child_uses_utc_across_seoul_midnight(evaluator, evaluation_fixture, monkeypatch, level):
+    import os
+    monkeypatch.setenv('TZ', 'Asia/Seoul')
+    run, evaluation, identity = evaluation_fixture
+    (evaluation / 'test_code.py').write_text(
+        'from datetime import datetime, timezone\n'
+        'import os\n'
+        'def test_export_date():\n'
+        '    instant = datetime(2026, 12, 15, 19, tzinfo=timezone.utc)\n'
+        '    assert datetime.fromtimestamp(instant.timestamp()).date() == instant.date()\n'
+        '    assert os.environ["TZ"] == "UTC"\n')
+    result = evaluator.evaluate_snapshot(run, dict(identity, feedback_level=level), run / 'rounds/000')
+    assert result['passed'] == 1
+    assert result['test_timezone'] == result['items']['1.1']['cases'][0]['test_timezone'] == 'UTC'
+    assert os.environ['TZ'] == 'Asia/Seoul'
+
+
 @pytest.mark.parametrize('first,second', [('<testcase/>', '<testcase><skipped/></testcase>'),
                                        ('<testcase><skipped/></testcase>', '<testcase/>')])
 def test_mixed_pass_and_skip_is_never_all_pass(evaluator, tmp_path, first, second):

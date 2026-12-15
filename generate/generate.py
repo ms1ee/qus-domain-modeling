@@ -12,7 +12,7 @@ import initial
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
-                        FEEDBACK_HELP, KG_POLICY,
+                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE,
                         iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
@@ -237,6 +237,7 @@ def main():
         if state_path.exists():
             previous = json.loads(state_path.read_text())
             if (previous['status'] in TERMINAL_RESULTS
+                    and previous.get('test_timezone') == TEST_TIMEZONE
                     and previous['max_repairs'] == args.max_repairs
                     and previous.get('repair_policy') == POLICY
                     and previous.get('max_response_retries') == args.max_response_retries

@@ -336,6 +336,7 @@ def test_dry_run_has_no_model_or_filesystem_side_effects(batch_repo):
     assert plan['pipelines'] == ['modeling'] and plan['projects'] == ['37', '44', '29']
     assert plan['models'] == ['Qwen3-Coder-30B', 'gpt-oss-20b']
     assert plan['max_repairs'] == 10
+    assert plan['test_timezone'] == 'UTC'
     assert plan['prd'] == 'vanilla'
     assert not (repo / 'output').exists()
     assert not Path(env['FIXTURE_EVENTS']).exists()

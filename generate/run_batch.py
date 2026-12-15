@@ -23,7 +23,7 @@ from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
-                        FEEDBACK_HELP, KG_POLICY,
+                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 import initial
@@ -180,6 +180,7 @@ def execute(plan):
             'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
     plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
+    plan['test_timezone'] = TEST_TIMEZONE
     validate_prd_inputs(plan)
     choose_initials(plan)
     if plan['feedback_level'] == 3:
@@ -341,7 +342,7 @@ def main(argv=None):
                             + '_' + uuid.uuid4().hex[:8])
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}', name):
         parser.error('--run-name must be a simple directory name (letters, numbers, _, -, .)')
-    plan = {'run_name': name, 'models': args.models, 'projects': args.projects,
+    plan = {'run_name': name, 'models': args.models, 'projects': args.projects, 'test_timezone': TEST_TIMEZONE,
             'pipelines': ['direct', 'modeling'] if args.pipeline == 'both' else [args.pipeline],
             'iters': args.iters, 'prd': args.prd, 'max_repairs': args.max_repairs,
             'max_response_retries': args.max_response_retries,

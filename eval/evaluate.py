@@ -10,6 +10,7 @@ import hashlib
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
+from experiment import TEST_TIMEZONE
 from initial import INITIAL_FIELDS
 from telemetry import KG_FIELDS, COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
 
@@ -124,7 +125,9 @@ def run_case(workspace, test_command, report_dir, *, trace=False):
     stdout, stderr = report_dir / 'stdout.log', report_dir / 'stderr.log'
     cmd = [sys.executable, '-m', 'pytest'] + args[1:] + [
         '-q', '-rs', '-p', 'no:cacheprovider', '--junitxml', str(junit)]
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    # Match local and UTC calendar dates in the test and generated code without
+    # changing the parent interpreter, model process, or batch log timezone.
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", TZ=TEST_TIMEZONE)
     if trace:
         # Same isolated command and JUnit verdict. No second execution for PG.
         from provenance.coverage_run import read_lines
@@ -155,6 +158,7 @@ def run_case(workspace, test_command, report_dir, *, trace=False):
     if child.returncode and status == 'pass':
         status = 'error'
     case = {'node': shlex.join(args[1:]), 'command': test_command, 'status': status,
+            'test_timezone': env['TZ'],
             'duration': duration, 'returncode': child.returncode,
             'stdout_path': str(stdout), 'stderr_path': str(stderr), 'junit_path': str(junit)}
     if trace:
@@ -201,7 +205,7 @@ def evaluate_snapshot(run_dir: Path, identity: dict, report_dir: Path) -> dict:
             raise EvaluationInfrastructureError('No scored test commands')
         if len({metric for metric, _ in items}) != len(items):
             raise EvaluationInfrastructureError('Duplicate scored metric identifiers')
-        result = {**identity, 'items': {}, 'excluded': EXCLUDED.get(task, {}),
+        result = {**identity, 'test_timezone': TEST_TIMEZONE, 'items': {}, 'excluded': EXCLUDED.get(task, {}),
                   'not_evaluated': other_types(task), 'source_hashes': source_hashes,
                   'source_hash': source_digest(source_hashes), 'input_hashes': inputs,
                   'case_count': sum(len(commands) for _, commands in items),
@@ -255,7 +259,7 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'best_passed', 'final_passed', 'initial_round', 'best_round', 'final_round',
                   'source_hash', 'llm_seconds', 'validation_seconds', 'elapsed_seconds',
                   'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens',
-                  'http_attempts', 'retries', 'error']
+                  'http_attempts', 'retries', 'error', 'test_timezone']
 SUMMARY_FIELDS += INITIAL_FIELDS + list(COUNTER_FIELDS) + USAGE_FIELDS + ['kg_policy', *KG_FIELDS,
     'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
 

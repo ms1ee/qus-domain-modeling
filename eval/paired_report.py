@@ -78,6 +78,7 @@ def _compare(trial, benchmark, expected):
     return {
         **score(trial, benchmark), 'batch': trial.parent.name, 'initial_batch': state['initial_batch'],
         'status': state['status'], 'budget': budget, 'baseline_limit': old['max_repairs'],
+        'l2_test_timezone': old.get('test_timezone'), 'l3_test_timezone': state.get('test_timezone'),
         'initial_passed': state['initial_passed'], 'total': total,
         'first_prompt_match': _prompt_match(prior, trial, old['initial_round']),
         'initial_rejections': old['initial_round'],

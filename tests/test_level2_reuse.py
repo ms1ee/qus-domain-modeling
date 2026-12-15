@@ -49,6 +49,9 @@ def test_paired_reuse_evaluates_accepted_initial_without_inheriting_repairs(batc
     trial = prior.parent.parent / 'fixture' / prior.name
     state = artifact(trial / 'run.json')
     summary = artifact(repo / 'output/batches/fixture/summary.json')[0]
+    assert artifact(repo / 'output/batches/fixture/manifest.json')['test_timezone'] == 'UTC'
+    assert summary['test_timezone'] == state['test_timezone'] == 'UTC'
+    assert artifact(trial / 'result.json')['test_timezone'] == 'UTC'
     assert state['initial_round'] == 0 and state['rounds'][0]['source_hash'] == init['rounds'][1]['source_hash']
     assert state['initial_passed'] == 0 and state['final_passed'] == 2
     assert state['model_request_count'] == state['code_change_count'] == state['repairs_used'] == 1
@@ -67,6 +70,7 @@ def test_paired_reuse_evaluates_accepted_initial_without_inheriting_repairs(batc
     report = compare_batches([repo / 'output/batches/fixture'], repo / 'benchmark')
     assert report['overall']['pairs'] == 1
     row = report['trials'][0]
+    assert row['l2_test_timezone'] == row['l3_test_timezone'] == 'UTC'
     assert row['l2_passed'] == row['l3_passed'] == 2 and row['delta_pp'] == 0
     assert row['initial_passed'] == 0 and row['first_prompt_match']
     assert row['l2_requests'] == row['l3_requests'] == 1

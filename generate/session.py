@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from artifacts import write_json
-from experiment import DEFAULT_FEEDBACK_LEVEL, effective_max_repairs
+from experiment import DEFAULT_FEEDBACK_LEVEL, TEST_TIMEZONE, effective_max_repairs
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from telemetry import POLICY, DEFAULT_RESPONSE_RETRIES, validate_response_retries, EXEMPT_RESPONSES
 
@@ -21,6 +21,7 @@ def create_state(run_dir: Path, identity: dict, *, max_repairs: int, inputs: dic
     if (run_dir / 'run.json').exists():
         raise FileExistsError(f'Trial already exists; use a new run name: {run_dir}')
     state = {'identity': deepcopy(identity), 'max_repairs': max_repairs, 'repairs_used': 0,
+             'test_timezone': TEST_TIMEZONE,
              'tag_cleanup_policy': TAG_CLEANUP_POLICY, 'repair_policy': POLICY,
              'max_response_retries': max_response_retries,
              'status': 'running', 'phase': 'initializing', 'current_round': None,
