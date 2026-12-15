@@ -1,4 +1,6 @@
 """Paired Level 3 starts from a validated Level 2 *initial* evaluation only."""
+import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,10 @@ def test_paired_reuse_evaluates_accepted_initial_without_inheriting_repairs(batc
     assert len(prompts) == 1 and 'return 0' in prompts[0] and 'return a+b' not in prompts[0]
     assert 'invalid' not in prompts[0] and 'SECRET_METRIC' not in prompts[0]
     assert '<Provenance>' in prompts[0]
+    # The model sees the baseline's rejected initial attempt and virtual request numbers.
+    # Local snapshots and charges still start at zero.
+    prior_prompt = (prior / 'rounds/002/prompt.txt').read_text()
+    assert re.sub(r'<Provenance>.*?</Provenance>\n\n', '', prompts[0], flags=re.S) == prior_prompt
     assert ('<DomainModel>' in prompts[0]) == (pipeline == 'modeling')
     trial = prior.parent.parent / 'fixture' / prior.name
     state = artifact(trial / 'run.json')
@@ -54,7 +60,19 @@ def test_paired_reuse_evaluates_accepted_initial_without_inheriting_repairs(batc
     assert summary['input_tokens'] == state['rounds'][1]['usage']['input_tokens']
     assert artifact(trial / 'rounds/000/validation.json')['feedback_level'] == 3
     assert artifact(trial / 'rounds/001/kg.json')['validation_round'] == 0
+    assert artifact(trial / 'rounds/001/context.json')['prompt_round'] == 2
     assert artifact(prior / 'run.json') == init
+    sys.path.insert(0, str(Path(__file__).parents[1] / 'eval'))
+    from paired_report import compare_batches
+    report = compare_batches([repo / 'output/batches/fixture'], repo / 'benchmark')
+    assert report['overall']['pairs'] == 1
+    row = report['trials'][0]
+    assert row['l2_passed'] == row['l3_passed'] == 2 and row['delta_pp'] == 0
+    assert row['initial_passed'] == 0 and row['first_prompt_match']
+    assert row['l2_requests'] == row['l3_requests'] == 1
+    assert row['hit@3'] is None
+    with pytest.raises(ValueError, match='Duplicate'):
+        compare_batches([repo / 'output/batches/fixture'] * 2, repo / 'benchmark')
 
 
 def test_reuse_rejects_corruption_wrong_seed_level_and_ambiguous_sources_before_model_load(batch_repo, endpoint):

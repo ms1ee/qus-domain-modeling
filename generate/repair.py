@@ -12,7 +12,7 @@ from llm import request_completion
 from artifacts import (ArtifactIntegrityError, ResponseFormatError, parse_changes,
                        publish_revision, read_generated_files, snapshot_hashes,
                        source_digest, write_json, restore_revision)
-from initial import INITIAL_FIELDS
+from initial import INITIAL_FIELDS, replay_history
 from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report
@@ -105,6 +105,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
     protected = set(fixed.get('provided_files', {}))
     validation, validation_round, feedback = None, None, None
     kg_cache = {}
+    offset = len(paired.rejected) if paired else 0
     expected_source = {}
     expected_inputs = state['input_hashes']['benchmark']
     record = None
@@ -159,7 +160,10 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 print(f"  [Level 2] imported {state['initial_batch']} round {state['initial_source_round']}", flush=True)
             else:
                 files = read_generated_files(run_dir, protected)
-                request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs,
+                history = state['rounds']
+                if paired:
+                    history = replay_history(paired.rejected, paired.provided_hash, history)
+                request_fixed = {**fixed, 'round': number + offset, 'max_repairs': max_repairs,
                                  'budget_round': budget_round, 'response_retry': response_retry}
                 kg_views = {}
                 if feedback_level == 3 and validation is not None:
@@ -168,21 +172,24 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     if validation['source_hash'] != record['source_hash']:
                         raise ArtifactIntegrityError('PG validation does not match active source')
                     evidence, kg_views, record['kg'] = request_evidence(
-                        kg_cache, run_dir, benchmark, fixed, validation, validation_round)
+                        kg_cache, run_dir, benchmark, fixed, validation, validation_round,
+                        records=state['rounds'], offset=offset)
                     write_json(directory / 'kg.json', evidence)
                     guard()
                     phase = 'preparing_input'
                 if hasattr(llm, 'runtime'):
-                    packed = fit_prompt(request_fixed, files, validation, state['rounds'],
+                    packed = fit_prompt(request_fixed, files, validation, history,
                                         preflight=llm.runtime.preflight, format_error=feedback,
                                         feedback_level=feedback_level, kg_views=kg_views)
                 else:
-                    packed = {'prompt': build_prompt(request_fixed, files, validation, state['rounds'],
+                    packed = {'prompt': build_prompt(request_fixed, files, validation, history,
                                                     format_error=feedback, feedback_level=feedback_level,
                                                     kg_text=next(iter(kg_views.values()), None)),
                               'rendered_tokens': None, 'input_budget': None, 'omissions': [],
                               'feedback_level': feedback_level,
                               'history_mode': 'none' if feedback_level == 0 else 'full', 'error_chars': 6000}
+                if paired:
+                    packed.update(prompt_round=number + offset, restored_initial_attempts=offset)
                 if 'kg' in record:
                     limit = packed.setdefault('kg_limit', max(kg_views, default=0))
                     kg = record['kg']
@@ -298,7 +305,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 record['rollback_to_round'] = best_round
                 feedback = (f'The candidate scored {validation["passed"]}/{validation["total"]}, below the best '
                             f'{best_validation["passed"]}/{best_validation["total"]}. CurrentCode was restored '
-                            f'to request {best_round}; LatestValidation describes that restored source.')
+                            f'to request {best_round + offset}; LatestValidation describes that restored source.')
                 validation, validation_round = best_validation, best_round
                 print(f'  [Rollback] candidate {candidate_validation["passed"]} -> active {validation["passed"]}; best request {best_round}', flush=True)
                 guard()

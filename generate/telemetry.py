@@ -123,6 +123,7 @@ _KG_RATES = {
     'item_repair_rate': ('item_repairs', 'previous_failures'),
     'regression_rate': ('regressions', 'previous_passes'),
     'function_change_rate': ('function_changes', 'function_comparisons'),
+    'passing_function_change_rate': ('passing_function_changes', 'passing_function_comparisons'),
     'pattern_change_rate': ('pattern_changes', 'pattern_comparisons'),
     'mismatch_resolution_rate': ('mismatch_resolutions', 'mismatch_comparisons'),
     'alternative_adoption_rate': ('alternative_adoptions', 'alternative_offers'),

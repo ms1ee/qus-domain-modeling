@@ -44,10 +44,13 @@ def _index(path):
 
 def _observations(block, root, indexes):
     """A numeric match is an association, not an inference about the intended units."""
-    findings = {f"{c['file']} | {f['detail']}" for c in block['interface_links']
-                for f in c.get('findings', [])}
+    findings = {}
+    for link in block['interface_links']:
+        for f in link.get('findings', []):
+            label = f"{link['file']} | {f['detail']}"
+            findings[label + f.get('statement', '')] = label
     if findings:
-        return {key: key for key in sorted(findings)}
+        return findings
     links = block['linked_items'][:3]
     if not links:
         return {}
@@ -113,16 +116,16 @@ def attach_history(graph, root, earlier):
                     break
 
 
-def history_lines(blocks):
+def history_lines(blocks, offset=0):
     groups = defaultdict(list)
     alternatives = []
     for block in blocks:
         change = block.get('alternative')
         if change:
             alternatives.append(f"Metric {block['metric']} still failing | previous choice "
-                                f"at request {change['round']}: {change['previous']} | current: {change['current']}")
+                                f"at request {change['round'] + offset}: {change['previous']} | current: {change['current']}")
         for entry in block.get('history', []):
-            groups[entry['observation'], tuple(entry['rounds'])].append(block['metric'])
+            groups[entry['observation'], tuple(n + offset for n in entry['rounds'])].append(block['metric'])
     if not groups:
         return alternatives[:3]
     result = ['Prior failed evaluations with the same pattern (association only). '

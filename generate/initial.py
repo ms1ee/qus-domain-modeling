@@ -7,7 +7,7 @@ import re
 
 from artifacts import snapshot_hashes, source_digest, read_generated_files
 from config import BENCHMARKS
-from telemetry import POLICY, TERMINAL_RESULTS, usage_totals
+from telemetry import EXEMPT_RESPONSES, POLICY, TERMINAL_RESULTS, usage_totals
 
 INITIAL_FIELDS = ['initial_mode', 'initial_batch', 'initial_source_round', 'initial_source_hash',
                   'initial_baseline_passed', 'initial_recheck_match', 'initial_item_recheck_match',
@@ -25,11 +25,37 @@ class Initial:
     metadata: dict
     domain: str
     outcomes: dict
+    rejected: tuple
+    provided_hash: str
 
     def changes(self, protected):
         if source_digest(snapshot_hashes(self.path / 'src')) != self.metadata['initial_source_hash']:
             raise ValueError('Initial source hash changed after selection')
         return {'updates': read_generated_files(self.path, protected), 'deletes': []}
+
+
+def replay_history(rejected, provided_hash, records):
+    """Project only pre-evaluation rejections into the prompt's numbering space.
+
+    No baseline model output or repairs are copied into L3 storage or accounting.
+    """
+    offset = len(rejected)
+    if not offset:
+        return records
+    history = [dict(round=i, budget_round=0, counts_as_repair=False, response_retry=i,
+                    response_status=status, changed_paths=[], source_hash=provided_hash,
+                    repeat_of_round=i-1 if i else None)
+               for i, status in enumerate(rejected)]
+    for record in records:
+        row = record.copy()
+        if row['round'] == 0:
+            row['response_retry'] = offset
+        for field in ('round', 'repeat_of_round', 'validation_round', 'rollback_to_round',
+                      'active_validation_round'):
+            if row.get(field) is not None:
+                row[field] += offset
+        history.append(row)
+    return history
 
 
 def _validate(path, state, benchmark):
@@ -68,7 +94,15 @@ def _validate(path, state, benchmark):
             or validation.get('passed') != first['passed'] or sum(outcomes.values()) != first['passed']
             or {k for k, ok in outcomes.items() if not ok} != set(first['failed_items'])):
         raise ValueError(f'Inconsistent initial Level 2 evaluation: {folder}')
-    previous = [r for r in state['rounds'] if r['round'] <= first['round']]
+    previous = state['rounds'][:first['round'] + 1]
+    provided_hash = source_digest({k[4:]: v for k, v in provided.items()})
+    if (not previous or previous[-1] is not first or first['response_retry'] != first['round']
+            or any(row['round'] != i or row['budget_round'] or row['response_retry'] != i
+                   or row['response_status'] not in EXEMPT_RESPONSES or row['evaluation_executed']
+                   or row['source_hash'] != provided_hash or row['changed_paths']
+                   for i, row in enumerate(previous[:-1]))):
+        raise ValueError(f'Inconsistent Level 2 initial attempts: {path}')
+    rejected = tuple(row['response_status'] for row in previous[:-1])
     usages = [r['usage'] or {} for r in previous]
     if 'modeling_seconds' in state:
         usages.append(state.get('modeling_usage') or {})
@@ -78,7 +112,7 @@ def _validate(path, state, benchmark):
                 'initial_baseline_passed': first['passed'],
                 'reused_llm_seconds': state.get('modeling_seconds', 0) + sum(r['llm_seconds'] for r in previous),
                 **{f'reused_{k}': totals[k] for k in ('input_tokens', 'output_tokens', 'reasoning_tokens')}}
-    return Initial(folder, metadata, fixed['domain_model'], outcomes)
+    return Initial(folder, metadata, fixed['domain_model'], outcomes, rejected, provided_hash)
 
 
 def key(model, task, pipeline, seed):

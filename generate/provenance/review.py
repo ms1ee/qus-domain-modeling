@@ -205,12 +205,22 @@ def key(check):
     return check['via'], check['kind'], check['slot']
 
 
+def _findings(block):
+    for link in block.get('interface_links', []):
+        for check in link.get('findings', []):
+            yield (link['file'], check['kind'], check['detail'], check.get('statement')), check
+
+
 def set_streaks(graph, last):
     """Only the immediately preceding active evaluation can extend a streak."""
     previous = {b['metric']: b for b in last['failing']} if last else {}
     for block in graph['failing']:
         old = previous.get(block['metric'])
-        if not old or old['categories'] != block['categories']:
+        same_failure = old and old['categories'] == block['categories']
+        issues = dict(_findings(old)) if same_failure else {}
+        for k, finding in _findings(block):
+            finding['streak'] = 1 + issues.get(k, {}).get('streak', 0)
+        if not same_failure:
             continue
         prior = {key(c): c for c in old['reviews']}
         for c in block['reviews']:
@@ -231,12 +241,25 @@ def _recommend(group):
     return all(row['recommend'] and row['target'] == group[0][1]['target'] for _, row in group)
 
 
-def review_lines(graph, focus=True):
+def _observed_attempts(records):
+    # Track actual evaluated operations, including discarded candidates. A
+    # rejected response or an unobserved operation is never marked as tried.
+    seen = {}
+    for record in records:
+        for op in record.get('kg_effect', {}).get('patterns', []):
+            if op['after'] is not None:
+                seen[key(op), op['after']] = record
+    return seen
+
+
+def review_lines(graph, focus=True, records=(), offset=0):
     """One priority, then the rest of the evidence. No scores or test internals."""
     lines = []
+    tried = _observed_attempts(records)
     def rank(group):
         c = group[0][1]
-        return (not _recommend(group), -len(group), -max(row['streak'] for _, row in group), key(c))
+        return (not _recommend(group), (key(c), c['target']) in tried, -len(group),
+                -max(row['streak'] for _, row in group), key(c))
     for group in sorted(grouped(graph).values(), key=rank):
         mid, c = max(group, key=lambda row: row[1]['streak'])
         streak = c['streak']
@@ -250,7 +273,18 @@ def review_lines(graph, focus=True):
         if streak >= 3:
             prompt += ' Recheck unchanged logic, even if other lines changed.'
         if _recommend(group):
-            prompt += (' Prioritize a different interpretation.' if streak >= 4 else ' Consider the alternative.')
+            prior = tried.get((key(c), c['target']))
+            if prior:
+                outcome = 'rolled back' if prior.get('rollback_to_round') is not None else 'evaluated'
+                prompt += (f" Alternative observed in request {prior['round'] + offset} ({outcome})."
+                           " Check interactions before trying it again.")
+            elif streak >= 2:
+                prompt += ' No observed trial of this alternative in measured edits.'
+                if streak >= 4:
+                    prompt += ' Prioritize a different interpretation.'
+                prompt += ' If supported, change the operation itself and check its callers.'
+            else:
+                prompt += ' Consider the alternative.'
         lines.append(prompt)
     if lines:
         lines.insert(0, 'Implementation hypotheses only. Preserve passing behavior. '
@@ -284,6 +318,8 @@ def compare_revision(graph, limit, root, interface=''):
     hashes = graph['function_hashes']
     comparable = sorted(functions.intersection(hashes, candidate.hashes))
     changed = [f for f in comparable if hashes[f] != candidate.hashes[f]]
+    passing = sorted(set(graph.get('passing_functions', {})).intersection(hashes, candidate.hashes))
+    changed_passing = [f for f in passing if hashes[f] != candidate.hashes[f]]
     for (via, kind, slot), group in groups.items():
         check = group[0][1]
         after = candidate.facts.get(via, {}).get((kind, slot))
@@ -296,8 +332,10 @@ def compare_revision(graph, limit, root, interface=''):
     offers = [d for d in changes if d['recommended']]
     verifiable = [d for d in known if d['recommended'] or d['kind'] == 'option']
     return (dict(function_comparisons=len(comparable), function_changes=len(changed),
+                 passing_function_comparisons=len(passing), passing_function_changes=len(changed_passing),
                  pattern_comparisons=len(known), pattern_changes=sum(d['before'] != d['after'] for d in known),
                  mismatch_comparisons=len(verifiable), mismatch_resolutions=sum(d['matches_target'] for d in verifiable),
                  alternative_offers=len(offers), alternative_adoptions=sum(d['matches_target'] for d in offers),
                  pattern_unknowns=len(changes) - len(known)),
-            dict(functions=comparable, changed_functions=changed, patterns=changes))
+            dict(functions=comparable, changed_functions=changed, patterns=changes,
+                 passing_functions=passing, changed_passing_functions=changed_passing))

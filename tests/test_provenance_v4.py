@@ -167,7 +167,8 @@ def test_function_and_item_metrics_reach_run_and_ignore_retries(tiny_benchmark, 
     benchmark(tiny_benchmark)
     state = run_once(FakeLLM([code('4'), '', BAD, GOOD]), '44', PRD, False, tmp_path/'trial',
                      feedback_level=3, max_repairs=2)
-    assert state['identity']['kg_policy'].endswith('v4')
+    from experiment import KG_POLICY
+    assert state['identity']['kg_policy'] == KG_POLICY
     assert state['kg_function_comparisons'] == state['kg_function_changes'] == 2
     assert state['kg_pattern_change_rate'] is None
     assert state['kg_persistent_failures'] == 1

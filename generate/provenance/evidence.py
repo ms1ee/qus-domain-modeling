@@ -38,8 +38,18 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'))
     blocks = []
     review_items = {}
+    passing = {}
     for mid, metric in validation['items'].items():
         if metric['status'] == 'pass':
+            # Only observed bodies. Inferring from test names would overstate coverage.
+            executed = set()
+            for case_number, case in enumerate(metric['cases']):
+                node = (mid, case_number)
+                g.use_coverage(node, case.get('pg_lines', {}))
+                executed.update(sid for sid in g.observed.get(node, ())
+                                if g.symbols[sid].kind == 'function')
+            for sid in sorted(executed):
+                passing.setdefault(sid, []).append(mid)
             continue
         nodes, failures, categories = [], [], set()
         for case_number, case in enumerate(metric['cases']):
@@ -86,6 +96,7 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
                 it = by_idx[idx]
                 review_items[idx] = {'item': idx, 'section': it.section, 'text': it.text}
     return {'source_hash': validation['source_hash'], 'validation_round': validation_round,
+            'passing_functions': passing,
             'function_hashes': index.hashes, 'review_items': list(review_items.values()),
             'domain_vocabulary': bool(g.domain), 'failing': blocks}
 
@@ -123,18 +134,57 @@ def exposure(evidence, limit):
     return count, sorted('src/' + name for name in files)
 
 
-def render(evidence, limit):
+def _issue_guidance(findings, blocked, first):
+    """Escalate only a repeated, independently observed public contract issue."""
+    streak = max(f.get('streak', 1) for f in findings)
+    if streak < 2:
+        return ''
+    text = f' Still present across {streak} consecutive evaluations.'
+    if streak >= 3 and blocked:
+        text += f' Associated with {blocked} blocked metrics. Check loadability before business logic.'
+    if streak >= 4:
+        action = {'relative_import': 'Check imports against the declared module roots and parent packages.',
+                  'module_collision': 'Check for a package shadowing a sibling module before changing callers.',
+                  'syntax': 'Check the statement and its preceding delimiters and indentation.',
+                  'attribute': 'Compare constructor assignments and reads with the public attribute names.'}
+        text += (' Resolve this first. ' if first else ' ') + action[findings[0]['kind']]
+    return text
+
+
+def _preserve(evidence, records):
+    lines = ['Keep passing behavior. Limit edits to the identified cause and necessary callers.']
+    failing = {b['metric'] for b in evidence['failing']}
+    lost = {mid for r in records for mid in r.get('kg_effect', {}).get('regressed', [])}
+    if lost & failing:
+        lines.append('These failing metrics previously passed. Check for regressions in '
+                     + ', '.join(sorted(lost & failing)) + '.')
+    if lost - failing:
+        lines.append('Protect restored passes that regressed in earlier candidates: '
+                     + ', '.join(sorted(lost - failing)) + '.')
+    passing = evidence.get('passing_functions', {})
+    if passing:
+        shared = {sym for b in evidence['failing'] for sym in b['coverage']}
+        names = sorted(passing, key=lambda sym: (sym not in shared, -len(passing[sym]), sym))
+        lines.append('Observed passing paths (function → metrics). Preserve shared cases when editing.')
+        lines.extend(f"{sym} → {', '.join(passing[sym])}" for sym in names[:5])
+    return lines
+
+
+def render(evidence, limit, *, records=(), offset=0):
     """Expose only previously supplied inputs and paths into the generated source."""
     groups, bullets, pairs = {}, {}, set()
     checks = {}
+    blocked = set()
     for block in evidence['failing']:
         rows = []
         priority = _priority(block)
+        if priority == 1:
+            blocked.add(block['metric'])
         for contract in block['interface_links']:
             rows.append('Interface ↔ ' + contract['file'] + ' | ' + ' | '.join(contract['declarations']))
             for finding in contract.get('findings', []):
                 check = f"{contract['file']} L{finding['line']} — {finding['detail']}"
-                checks.setdefault((priority, check), []).append(block['metric'])
+                checks.setdefault((priority, check), {})[block['metric']] = finding
         links, others = displayed(block, limit)
         by_path = {}
         for link in links:
@@ -171,37 +221,41 @@ def render(evidence, limit):
     if checks:
         lines.append('Check shared implementation issues first. Preserve passing behavior. '
                      'The associations below are candidates, not proven causes.')
-    for i, ((priority, check), ids) in enumerate(sorted(checks.items(), key=order)):
+    for i, ((priority, check), findings) in enumerate(sorted(checks.items(), key=order)):
+        ids = list(findings)
         prefix = 'Review first | ' if not i and limit > 1 else ''
+        guidance = _issue_guidance(list(findings.values()), len(blocked.intersection(ids)), i == 0) if limit > 1 else ''
         lines.append(f"{prefix}Priority {priority} | {len(ids)} metric{'s' if len(ids) > 1 else ''} "
-                     f"({', '.join(ids)}) | {check}")
+                     f"({', '.join(ids)}) | {check}{guidance}")
     implementation = []
     if limit > 1:
         for row in evidence.get('review_items', []):
             bullets.setdefault(row['item'], row)
-        implementation = review_lines(evidence, focus=not checks)
+        implementation = review_lines(evidence, focus=not checks, records=records, offset=offset)
         lines.extend(implementation)
     for i, ((priority, rows), ids) in enumerate(sorted(groups.items(), key=order)):
         prefix = 'Review first | ' if limit > 1 and not (i or checks or implementation) else ''
         lines.append(f'{prefix}Priority {priority} | Metric ' + ', '.join(ids))
         lines.extend(rows)
+    if limit > 1:
+        lines.extend(_preserve(evidence, records))
     lines.extend(f"§{b['section']} b{i} {b['text']}" for i, b in bullets.items())
-    prior = history_lines(evidence['failing']) if limit > 1 else []
+    prior = history_lines(evidence['failing'], offset) if limit > 1 else []
     return '\n'.join([*lines, *sorted(pairs), *prior])
 
 
 
-def feedback_views(evidence):
+def feedback_views(evidence, *, records=(), offset=0):
     """Fit at whole link boundaries, with at most one text copy of each PRD bullet."""
     views = {}
     for limit in (TOP_ITEMS, 1):
-        text = render(evidence, limit)
+        text = render(evidence, limit, records=records, offset=offset)
         if text and text not in views.values():
             views[limit] = text
     return views
 
 
-def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_round):
+def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_round, *, records=(), offset=0):
     """The cache belongs to run_trial. A retried response can reuse the active revision."""
     key = (validation_round, validation['source_hash'])
     built = key not in cache
@@ -209,15 +263,18 @@ def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_ro
     if built:
         start = time.monotonic()
         evidence = build_evidence(run_dir, benchmark, fixed, validation, validation_round)
-        set_streaks(evidence, next(reversed(cache.values()))[0] if cache else None)
-        attach_history(evidence, Path(run_dir) / 'src', (graph for graph, _ in cache.values()))
-        cache[key] = evidence, feedback_views(evidence)
-        elapsed = time.monotonic() - start
+        set_streaks(evidence, next(reversed(cache.values())) if cache else None)
+        attach_history(evidence, Path(run_dir) / 'src', cache.values())
+        cache[key] = evidence
     elif key != next(reversed(cache)):
         # A rollback reactivates an older graph. Only that graph should extend
         # the next consecutive streak. Reuse it without counting a new event.
         cache[key] = cache.pop(key)
-    evidence, views = cache[key]
+    evidence = cache[key]
+    # Rollback reuses the active source but can change which alternatives were already tried.
+    views = feedback_views(evidence, records=records, offset=offset)
+    if built:
+        elapsed = time.monotonic() - start
     blocks = evidence['failing']
     mismatches = {(c['file'], f['line'], f['detail']) for block in blocks
                   for c in block['interface_links'] for f in c.get('findings', []) if f['kind'] != 'syntax'}
