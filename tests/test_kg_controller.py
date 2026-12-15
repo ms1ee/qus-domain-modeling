@@ -16,6 +16,7 @@ def responses(prd, first=BAD, second=GOOD):
           {'op':'replace_item','target_id':rid,'new_text':'Add the two integers and return their sum.',
            'citations':doc.items[rid]['citations']}]}
     verify={'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
+                       'supporting_ids':['E0001'],'checked_conflicts':[],'consistent':True,
                        'reason':'Clarifies that adding and returning are the same operation.'}]}
     pair = {'assessments': [mapping_row()]}
     return [first,json.dumps(link),json.dumps(pair),json.dumps(edit),json.dumps(verify),second]
@@ -171,6 +172,7 @@ def test_budget_and_one_representative_per_prd(tmp_path,tiny_benchmark):
                                    'claim':'The given zero example is explicit.'}]}]})
             elif prompt.startswith(VERIFY_RULES):
                 value=json.dumps({'checks':[{'index':0,'verdict':'supported','change_kind':'clarification',
+                    'supporting_ids':['E0001'],'checked_conflicts':[],'consistent':True,
                     'reason':'Emphasizes one explicitly supplied boundary example.'}]})
             else:
                 value=BAD

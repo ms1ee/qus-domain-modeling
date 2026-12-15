@@ -75,6 +75,21 @@ def compact_edit_context(context):
     if digest(text) != data['expected_prd_hash']:
         raise EvidenceError('Mismatched PRD in editor input')
     _reference_root(data, text)
+    spans = {(item['start'],item['end']):rid for rid,item in items.items()}
+    for source in data.get('root_authorities',[]):
+        if source['source_id'] != 'prd:initial' or source['sha256'] != digest(text):
+            continue
+        for part in source['excerpts']:
+            rid = spans.get((part['start'],part['end']))
+            if rid and part.get('quote') == items[rid]['text']:
+                part.pop('quote')
+                part.update(quote_ref='current_prd',item_id=rid)
+            elif rid and part.get('quote_ref') == 'current_prd':
+                part['item_id'] = rid
+            elif 'quote' in part:
+                # The runner alone needs offsets to expand each immutable ID.
+                part.pop('start')
+                part.pop('end')
     data['current_prd'] = _segments(text, items)
     data['paths'] = _group_paths(data['paths'])
     for item in items.values():
@@ -85,21 +100,79 @@ def compact_edit_context(context):
                     citation[key + '_ref'] = 'item.text'
     for link in data['mapping_evidence'] + data['conflict_evidence']:
         _compact_link(link, items, data['expected_prd_hash'])
+    if 'reference_items' in data:
+        # Preserve full links and artifacts on disk. The editor gets the path
+        # and pair findings, never a generated implementation as an authority.
+        data.pop('diagnostic_artifacts',None)
+        data['mapping_evidence'] = [
+            {'requirement_id':link['requirement_id'],'symbol_id':link['symbol_id'],
+             'pair_assessment':{k:v for k,v in link.get('pair_assessment',{}).items()
+                                if k in ('candidate_id','operation_relation','data_relation','value_alignment')}}
+            for link in data['mapping_evidence']]
     return data
+
+
+def reduce_metadata(data, context):
+    """Overflow fallback on a private projection. Keep every pair, claim and path."""
+    for link in data.get('conflict_evidence', []):
+        # Endpoints already identify the full text under selected_items/reference_items.
+        for key in ('source_anchors','prd_quote','other_quote'):
+            link.pop(key,None)
+        assessment=link.get('pair_assessment',{})
+        for row in [assessment,*assessment.get('comparisons',[])]:
+            for key in ('protocol','retrieval_score','origins','left_source','right_source'):
+                row.pop(key,None)
+    text=context['current_prd']
+    # Use this shorthand only for an unchanged original document. All gaps, including
+    # whitespace, remain literal. Revisions must retain their separate authority text.
+    root=next((src for src in context.get('root_authorities',[])
+               if src['source_id']=='prd:initial' and src['sha256']==digest(text)),None)
+    if not root or 'selected_items' not in data:
+        return
+    spans={(v['start'],v['end']):rid for rid,v in data['selected_items'].items()}
+    segments, cursor = [], 0
+    for part in root['excerpts']:
+        a,b=part['start'],part['end']
+        if not cursor <= a < b <= len(text) or text[a:b]!=part['quote']:
+            raise EvidenceError('Root excerpt does not match current PRD')
+        if a>cursor:
+            segments.append(text[cursor:a])
+        rid=spans.get((a,b))
+        segments.append({'item_id':rid} if rid else {'root_evidence_id':part['evidence_id']})
+        cursor=b
+    if cursor<len(text):
+        segments.append(text[cursor:])
+    if len(json.dumps(segments)) < len(json.dumps(data['current_prd'])):
+        data['current_prd']=segments
+        data['root_reference_rule']='Each root_evidence_id in current_prd stands for the exact quote of that ID in root_authorities.'
 
 
 def compact_verification(verification):
     """Reference only exact, validated quotes already present in the independent verifier input."""
     data = deepcopy(verification)
     authorities = {a['source_id']: a for a in data['root_authorities']}
-    for edit in data['edits']:
-        for c in edit['citations']:
+    for edit,review in zip(data['edits'], data['evidence_review'], strict=True):
+        for c,eid in zip(edit['citations'],review['citation_ids_in_order'],strict=True):
+            c['evidence_id'] = eid
             authority = authorities[c['source_id']]
             for index, part in enumerate(authority['excerpts']):
-                if (authority['sha256'] == c['sha256'] and part['start'] == c['start']
-                        and part['end'] == c['end'] and part['quote'] == c['quote']):
+                if (authority['sha256'] == c['sha256'] and part['start'] <= c['start']
+                        and part['end'] >= c['end']
+                        and part['quote'][c['start']-part['start']:c['end']-part['start']] == c['quote']):
+                    # In a dispute, pair the actual source wording with its ID. The
+                    # proposer's free-text claim can describe an entirely different fact.
+                    if review['opposing_clauses']:
+                        break
                     del c['quote']
-                    c['quote_ref'] = {'source_id': c['source_id'], 'excerpt_index': index}
+                    c['quote_ref'] = {'source_id':c['source_id'],'excerpt_index':index,
+                                      'start_in_excerpt':c['start']-part['start'],
+                                      'end_in_excerpt':c['end']-part['start']}
                     break
     _reference_root(data, data['current_prd'])
+    # Give the reviewer a checklist, never a pre-filled verdict. The audit still
+    # compares the response with the original evidence_review held by the caller.
+    data['conflicts_to_check'] = [
+        {'index':i, 'requirement_id':rid, 'text':text}
+        for i,review in enumerate(data['evidence_review'])
+        for rid,text in review.pop('opposing_clauses').items()]
     return data

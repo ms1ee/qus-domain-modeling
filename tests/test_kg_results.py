@@ -86,7 +86,7 @@ def test_conflict_cost_is_counted_once_with_incomplete_usage(tmp_path):
     assert summary['stage_usage']['kg_conflict']['token_usage_missing_requests'] == 1
 
 
-@pytest.mark.parametrize('historical_policy', [f'kg-prd-repair-v{i}' for i in range(1, 12)])
+@pytest.mark.parametrize('historical_policy', [f'kg-prd-repair-v{i}' for i in range(1, 19)])
 def test_historical_result_is_readable_but_cannot_be_reused(tmp_path,tiny_benchmark,monkeypatch,historical_policy):
     import generate
     from repair import evaluation

@@ -121,6 +121,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
         expected_source = snapshot_hashes(run_dir / 'src')
         state['total'] = len(evaluation.unit_test_items(identity['task']))
         fixed_view = {key: fixed.get(key) for key in ('prd', 'interface', 'domain_model', 'provided_files')}
+        if 'regeneration' in fixed:
+            fixed_view['regeneration']=fixed['regeneration']
         write_json(run_dir / 'inputs.json', fixed_view)
         frozen = {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
                   for name in ('inputs.json', 'modeling.txt', 'modeling.json') if (run_dir / name).exists()}
@@ -193,6 +195,9 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 (directory / 'tag_cleanup.txt').write_text(cleanup_report(audit), encoding='utf-8')
                 try:
                     changes = parse_changes(normalized, current_files=files, protected_paths=protected)
+                    if 'regeneration' in fixed:
+                        from kg.regeneration import check_changes
+                        check_changes(fixed['regeneration'],changes)
                 except ResponseFormatError as error:
                     record['response_status'] = 'format_error'
                     feedback = str(error)

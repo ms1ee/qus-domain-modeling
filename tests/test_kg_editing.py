@@ -118,10 +118,12 @@ def test_unresolved_conflict_cannot_be_decided_from_scores(tmp_path):
 
 def test_editor_can_select_runner_owned_root_evidence_without_copying_offsets(tmp_path):
     d,r,g,p=edit_fixture(tmp_path)
-    p['edits'][0]['citations']=[{'evidence_id':'E0002','claim':'The interface defines returning the sum.'}]
     context=build_edit_context(document=d,registry=r,diagnostic=g,
         validation={'passed':0,'total':1,'items':{}},history=[],artifacts={})
+    eid=context['root_authorities'][1]['excerpts'][0]['evidence_id']
+    p['edits'][0]['citations']=[{'evidence_id':eid,'claim':'The interface defines returning the sum.'}]
     llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':'supported',
+        'supporting_ids':[eid],'checked_conflicts':[],'consistent':True,
         'change_kind':'clarification','reason':'Makes the existing operation explicit.'}]})])
     result=propose_prd_revision(llm,context=context,document=d,registry=r,diagnostic=g,
         seen_prd_hashes={d.sha256},ledger=RequestLedger(tmp_path),max_response_retries=0,
@@ -136,7 +138,7 @@ def test_editor_can_select_runner_owned_root_evidence_without_copying_offsets(tm
 
 def test_repeated_invalid_proposal_gets_specific_distinct_correction_context(tmp_path):
     d,r,g,p=edit_fixture(tmp_path)
-    bad=deepcopy(p);bad['edits'][0]['new_text']+='\n'
+    bad=deepcopy(p);bad['edits'][0]['new_text']+='\n\n'
     llm=JsonLLM([json.dumps(bad)]*3)
     result=propose_prd_revision(llm,context={'current_prd':d.text},document=d,registry=r,diagnostic=g,
         seen_prd_hashes={d.sha256},ledger=RequestLedger(tmp_path),max_response_retries=2,

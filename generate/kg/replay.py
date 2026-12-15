@@ -10,9 +10,12 @@ from .editing import prepare_edit_request, propose_prd_revision
 from .extract import extract_structure
 from .graph import build_graph, graph_record
 from .ranking import diagnose
+from .relations import review_relations, attach_relations, with_relations, relation_candidates
+from .runtime import apply_runtime
 from .requests import RequestLedger, now
-from .results import check_bundle, read_kg_result, summarize_kg_trial
-from .schema import POLICY, Diagnostic, PRDDocument, SourceRegistry
+from .results import check_bundle, file_hash, read_kg_result, summarize_kg_trial
+from .schema import RELATION_POLICIES, POLICY, Diagnostic, PRDDocument, SourceRegistry, validate_scope, Structure
+from .regeneration import build_plan
 from .sources import build_registry, index_prd
 
 
@@ -26,6 +29,7 @@ class SavedDiagnosis:
     registry: SourceRegistry
     diagnostic: Diagnostic
     context: dict
+    structure: Structure
 
     def check_unchanged(self):
         if (snapshot_hashes(self.root) != self.hashes or
@@ -48,16 +52,20 @@ def load_diagnosis(root, *, benchmark, interface, scored_items):
     hashes = snapshot_hashes(root)
     state = _read(root/'run.json')
     identity = state['identity']
-    if (state['status'] == 'running' or state['feedback_policy'] not in ('kg-prd-repair-v11', POLICY)
+    if (state['status'] == 'running' or state['feedback_policy'] not in (
+            'kg-prd-repair-v11','kg-prd-repair-v12','kg-prd-repair-v13','kg-prd-repair-v14','kg-prd-repair-v15',*RELATION_POLICIES)
             or identity['feedback_level'] != 3 or identity['task'] != benchmark.name
-            or state['active_revision'] != 0 or len(state['revisions']) != 1
+            or not state['revisions'] or state['revisions'][0]['revision_id']!=0
             or state['diagnosis_revision'] != 0 or state['diagnosis_status'] not in ('complete','partial')):
         raise ArtifactIntegrityError('Expected a stopped trial with its initial reviewed KG and active code')
     row = read_kg_result(root, benchmark_dir=benchmark)
-    if row['status'] == 'integrity_error' or row['passed'] is None or row['all_passed']:
+    if row['status'] == 'integrity_error' or row['passed'] is None:
         raise ArtifactIntegrityError('Expected a verified initial bundle with failing tests')
-    validation = check_bundle(root, _read(root/'active.json'), state=state)
     rev = root/'revisions/000'
+    validation=check_bundle(root,{**_read(rev/'bundle.json'),
+                           'bundle_hash':state['revisions'][0]['bundle_hash']},state=state)
+    if validation['all_passed']:
+        raise ArtifactIntegrityError('Initial version has no failures to diagnose')
     kg = rev/'kg'
     prd = benchmark/(identity['prd']+'_PRD.md')
     if prd.parent != benchmark or not prd.is_file():
@@ -67,6 +75,11 @@ def load_diagnosis(root, *, benchmark, interface, scored_items):
     _match(root/'inputs.json', registry.to_dict())
     _match(rev/'requirements.json', document.to_dict())
     structure = extract_structure(rev/'generation/src', benchmark/'evaluation', scored_items)
+    legacy = state['feedback_policy'] in ('kg-prd-repair-v11','kg-prd-repair-v12')
+    if not legacy:
+        if state['revisions'][0]['runtime']['sha256'] != file_hash(kg/'runtime.json'):
+            raise ArtifactIntegrityError('Changed runtime trace')
+        apply_runtime(structure,_read(kg/'runtime.json'))
     domain_file = rev/'generation/modeling.json'
     if not domain_file.exists():
         domain_file = rev/'generation/modeling.txt'
@@ -75,17 +88,34 @@ def load_diagnosis(root, *, benchmark, interface, scored_items):
     _match(kg/'link-requests/status.json', review)
     _match(kg/'link-requests/unresolved.json', review['unresolved_candidates'])
     graph = build_graph(document, structure, domain, _read(kg/'link-requests/links.json'), review=review)
+    diagnostic = diagnose(graph, {**validation,'prd_hash':document.sha256}, top_k=state['kg_top_k'],
+                          legacy=legacy,by_module=state['feedback_policy'] in ('kg-prd-repair-v14','kg-prd-repair-v15',*RELATION_POLICIES),
+                          editor_priority=state['feedback_policy'] in ('kg-prd-repair-v15',*RELATION_POLICIES))
+    relations=[]
+    if state['feedback_policy'] in RELATION_POLICIES:
+        folder=kg/'relations'
+        stats=state['revisions'][0]['relations']
+        _match(folder/'status.json',stats)
+        _match(folder/'candidates.json',relation_candidates(document,diagnostic))
+        if file_hash(folder/'links.json')!=stats['sha256']:
+            raise ArtifactIntegrityError('Changed KG evidence relations')
+        relations=_read(folder/'links.json')
+        attach_relations(graph.graph,document,relations)
     _match(kg/'graph.json', graph_record(graph))
-    diagnostic = diagnose(graph, {**validation,'prd_hash':document.sha256}, top_k=state['kg_top_k'])
     _match(kg/'ranking.json', diagnostic.to_dict())
     _match(kg/'spectrum.json', diagnostic.observations)
     if not diagnostic.selected:
         raise ArtifactIntegrityError('No eligible edit target')
-    history = [{'revision':0, 'parent_revision':None, 'passed':row['passed'], 'total':validation['total'],
-                'active_revision':0, 'active_passed':row['passed'], 'decision':'retained'}]
-    context = editor_input(document, registry, diagnostic, validation, history, structure, domain)
+    history = [{'revision':0, 'parent_revision':None, 'passed':validation['passed'], 'total':validation['total'],
+                'active_revision':0, 'active_passed':validation['passed'], 'decision':'retained'}]
+    context = editor_input(document, registry, diagnostic, validation, history, structure, domain, legacy=legacy)
+    context = with_relations(context,relations)
     _match(kg/'feedback.json', context)
-    result = SavedDiagnosis(root, benchmark, hashes, state, document, registry, diagnostic, context)
+    if state['feedback_policy'] not in RELATION_POLICIES:
+        # Verify the historical archive first. New proposals always use the current evidence rules.
+        diagnostic = diagnose(graph,{**validation,'prd_hash':document.sha256},top_k=state['kg_top_k'])
+        context = editor_input(document, registry, diagnostic, validation, history, structure, domain)
+    result = SavedDiagnosis(root, benchmark, hashes, state, document, registry, diagnostic, context, structure)
     result.check_unchanged()
     return result
 
@@ -96,7 +126,8 @@ def _profile(settings):
     return {**settings, 'runtime':runtime}
 
 
-def replay_edit(source, destination, llm, *, code_generator, measure_only=False):
+def replay_edit(source, destination, llm, *, code_generator, measure_only=False, regeneration_scope='full'):
+    scope=validate_scope(regeneration_scope,3)
     destination = Path(destination).resolve()
     if any(destination.is_relative_to(p) for p in (source.root, source.benchmark)):
         raise ValueError('A replay needs an independent output directory')
@@ -114,7 +145,7 @@ def replay_edit(source, destination, llm, *, code_generator, measure_only=False)
     initial = source.context['validation']['passed']
     report = {'mode':'kg_edit_replay', 'policy':POLICY, 'started_at':now(),
               'source':str(source.root), 'source_hash':source_digest(source.hashes),
-              'source_identity':identity, 'settings':llm.settings, 'measure_only':measure_only,
+              'source_identity':identity, 'regeneration_scope':scope, 'settings':llm.settings, 'measure_only':measure_only,
               'initial_passed':initial, 'total':source.context['validation']['total'],
               'final_passed':initial, 'candidate_passed':None, 'status':'running'}
     write_json(destination/'replay.json', report)
@@ -123,7 +154,14 @@ def replay_edit(source, destination, llm, *, code_generator, measure_only=False)
             prepare_edit_request(llm, source.context, '', output/'context-0.json')
             report.update(status='measured')
             return report
-        decision = propose_prd_revision(llm, context=source.context, document=source.document,
+        context=source.context
+        if state['feedback_policy'] not in RELATION_POLICIES:
+            links,stats=review_relations(llm,document=source.document,diagnostic=source.diagnostic,
+                ledger=ledger,max_response_retries=state['max_response_retries'],output_dir=destination/'relations')
+            report['relations']=stats
+            context=with_relations(context,links)
+        write_json(destination/'feedback.json',context)
+        decision = propose_prd_revision(llm, context=context, document=source.document,
             registry=source.registry, diagnostic=source.diagnostic, seen_prd_hashes={source.document.sha256},
             ledger=ledger, max_response_retries=state['max_response_retries'], output_dir=output)
         source.check_unchanged()
@@ -135,11 +173,20 @@ def replay_edit(source, destination, llm, *, code_generator, measure_only=False)
         directory.mkdir(parents=True)
         (directory/'PRD.md').write_text(decision.document.text, encoding='utf-8')
         write_json(directory/'requirements.json', decision.document.to_dict())
+        regen={}
+        if scope=='affected':
+            protected={p for p in state['input_hashes']['benchmark'] if p.startswith('src/')}
+            plan=build_plan(decision.edits,source.diagnostic,source.structure,protected)
+            write_json(output/'regeneration.json',plan)
+            if plan['unmapped'] or not plan['files']:
+                report.update(status='no_supported_prd_repair',edit_reason='no_verified_regeneration_scope')
+                return report
+            regen={'regeneration':{'plan':plan,'parent_src':source.root/'revisions/000/generation/src'}}
         generated.append({})
         child = code_generator(llm, identity['task'], decision.document.text, identity['pipeline']=='modeling',
             directory/'generation', max_repairs=0, prd_name=identity['prd'], nth=identity['iter'],
             feedback_level=3, seed=identity['seed'], max_response_retries=state['max_response_retries'],
-            request_ledger=ledger)
+            request_ledger=ledger,**regen)
         generated[0] = child
         candidate = child.get('final_passed')
         report.update(status=child['status'], candidate_passed=candidate)

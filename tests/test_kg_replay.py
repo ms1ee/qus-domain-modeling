@@ -52,7 +52,7 @@ def test_saved_graph_replay_is_isolated_and_charges_only_new_calls(tmp_path,arch
 @pytest.mark.parametrize('file',['result.json','revisions/000/generation/src/calculator.py',
     'revisions/000/kg/feedback.json','revisions/000/kg/ranking.json',
     'revisions/000/kg/link-requests/links.json','revisions/000/kg/graph.json',
-    'revisions/000/kg/link-requests/status.json','inputs.json'])
+    'revisions/000/kg/link-requests/status.json','revisions/000/kg/runtime.json','inputs.json'])
 def test_modified_input_fails_before_request(tmp_path,archive,file):
     root,_=archive
     path=root/file

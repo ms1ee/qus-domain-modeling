@@ -53,6 +53,8 @@ def build_graph(document, structure, domain_model, links, *, review=None):
             edge(mid, tid, 'contains_test', 'ast', [tid])
             for target in info.get('test_targets',{}).get(tid,info['targets'] if len(info['test_ids'])==1 else []):
                 edge(tid, target, 'invokes', 'ast', [tid,target])
+            for target, lines in info.get('runtime_tests',{}).get(tid,{}).items():
+                edge(tid, target, 'invokes', 'runtime', [{'symbol_id':target,'lines':lines}])
     if domain_model:
         graph.add_node('domain', kind='domain', sha256=digest(domain_model), diagnostic_only=True)
     for link in links:

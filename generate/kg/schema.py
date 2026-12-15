@@ -2,8 +2,9 @@
 from dataclasses import asdict, dataclass, field
 import hashlib
 
-POLICY = 'kg-prd-repair-v12'
-READABLE_POLICIES = frozenset(f'kg-prd-repair-v{n}' for n in range(1, 12)) | {POLICY}
+POLICY = 'kg-prd-repair-v19'
+RELATION_POLICIES = ('kg-prd-repair-v16', 'kg-prd-repair-v17', 'kg-prd-repair-v18', POLICY)
+READABLE_POLICIES = frozenset(f'kg-prd-repair-v{n}' for n in range(1, 19)) | {POLICY}
 SCHEMA_VERSION = 1
 NORMAL_STOPS = ('passed', 'repair_limit', 'response_retry_limit', 'no_supported_prd_repair')
 
@@ -90,6 +91,18 @@ class EditDecision:
     document: PRDDocument | None = None
     edits: list = field(default_factory=list)
     status: str = 'no_supported_prd_repair'
+
+
+def validate_scope(value, feedback_level):
+    if feedback_level != 3:
+        if value is not None:
+            raise ValueError('--regeneration-scope is valid only for feedback level 3')
+        return None
+    if value is None:
+        return 'full'
+    if value not in ('full','affected'):
+        raise ValueError('--regeneration-scope must be full or affected')
+    return value
 
 
 def validate_top_k(value, feedback_level):

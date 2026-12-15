@@ -110,7 +110,7 @@ def ensure_test_runner():
     _check_pytest(sys.executable)
 
 
-def run_case(workspace, test_command, report_dir):
+def run_case(workspace, test_command, report_dir, *, trace_path=None):
     ensure_test_runner()
     try:
         args = shlex.split(test_command)
@@ -125,6 +125,9 @@ def run_case(workspace, test_command, report_dir):
     stdout, stderr = report_dir / 'stdout.log', report_dir / 'stderr.log'
     cmd = [sys.executable, '-m', 'pytest'] + args[1:] + [
         '-q', '-rs', '-p', 'no:cacheprovider', '--junitxml', str(junit)]
+    if trace_path is not None:  # Separate KG replay only. The scoring command above is unchanged.
+        worker = Path(__file__).resolve().parents[1] / 'generate/kg/trace_worker.py'
+        cmd = [sys.executable, '-I', '-B', str(worker), str(Path(trace_path).resolve()), *cmd[3:]]
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     start = time.monotonic()
     timed_out = False
@@ -327,16 +330,18 @@ def summarize(outdir, results):
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), feedback_policy_for_result(r))].append(r)
+        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), feedback_policy_for_result(r), r.get('regeneration_scope'))].append(r)
     measured = {k: [r for r in v if r.get('passed') is not None and r.get('total')] for k, v in groups.items()}
     rate = {k: sum(r['passed'] / r['total'] for r in v) / len(v) for k, v in measured.items() if v}
     for key in sorted(groups, key=lambda key: (*key[:3], str(key[3]))):
-        task, prd, pipeline, feedback_level, feedback_policy = key
+        task, prd, pipeline, feedback_level, feedback_policy, scope = key
         runs = groups[key]
         score = f'{rate[key] * 100:.1f}%' if key in rate else 'unmeasured'
         level = feedback_level if feedback_level is not None else 'unknown'
         line = f'{task} {prd} {pipeline} feedback={level} policy={feedback_policy}: {score} ({len(measured[key])}/{len(runs)} measured iters)'
-        base = (task, "vanilla", pipeline, feedback_level, feedback_policy)
+        if scope:
+            line += f' scope={scope}'
+        base = (task, "vanilla", pipeline, feedback_level, feedback_policy, scope)
         if prd != "vanilla" and base in rate and key in rate:
             line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
         print(line)

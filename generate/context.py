@@ -75,7 +75,16 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
                  format_error: str | None = None, history_mode='full', error_chars=6000,
                  feedback_level=DEFAULT_FEEDBACK_LEVEL) -> str:
     validate_feedback_level(feedback_level)
-    sections = [STATE_CODE_RULES,
+    plan=fixed.get('regeneration')
+    rules=STATE_CODE_RULES if not plan else """Regenerate only the listed Python files for the revised PRD.
+Use Python 3.10 and the standard library. No tools are available. The PRD and Interface are authoritative.
+RevisedRequirements contains the approved changes and the KG links to relevant symbols.
+Apply every revised rule, checking its exact units, boundary conditions and exceptions.
+CurrentCode is the prior source. Preserve unrelated behavior, interfaces and callers.
+All files outside the permitted list are read-only, including dependencies, tests and supplied data.
+Return ONLY one complete <file path="src/...">content</file> block per permitted file.
+No new files, deletions, patches, partial implementations or explanations."""
+    sections = [rules,
                 f'Code request round {fixed.get("round", 0)}; repair limit {fixed.get("max_repairs", 10)}.',
                 f'Repair budget step {fixed.get("budget_round", fixed.get("round", 0))}; '
                 f'response retry {fixed.get("response_retry", 0)}. Step 0 is initial generation.',
@@ -93,6 +102,11 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
         sections.append('<ResponseFeedback>\n' + _excerpt(format_error, error_chars) + '\n</ResponseFeedback>')
     sections.append('<RepairHistory>\n' + json.dumps(_history_view(history, history_mode, feedback_level),
                                                     ensure_ascii=False) + '\n</RepairHistory>')
+    if plan:
+        sections.extend(['<RevisedRequirements>\n'+json.dumps(plan['changes'],ensure_ascii=False)+
+                         '\n</RevisedRequirements>',
+                         'Read-only directly related files: '+json.dumps(plan['dependencies']),
+                         'Only return these files in full: '+json.dumps(plan['files'])])
     return '\n\n'.join(sections)
 
 

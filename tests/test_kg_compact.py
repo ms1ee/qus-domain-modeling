@@ -50,7 +50,8 @@ def test_prompt_uses_one_copy_and_preserves_paths_ties_and_citations(tmp_path):
     assert compact['validation']==original['validation']
     assert ''.join(chunk if isinstance(chunk,str) else compact['selected_items'][chunk['item_id']]['text']
                    for chunk in compact['current_prd'])==doc.text
-    assert compact['root_authorities'][0]['excerpts'][0]['quote_ref']=='current_prd'
+    assert compact['root_authorities'][0]['excerpts'][1]['quote_ref']=='current_prd'
+    assert compact['root_authorities'][0]['excerpts'][1]['item_id']==diag.selected[0]
     assert compact['root_authorities'][1]==original['root_authorities'][1]
     assert len(compact['paths'])==2
     assert {(rid,tuple(p['path'])) for p in compact['paths'] for rid in p['requirement_ids']}=={
@@ -86,15 +87,18 @@ def test_limit_measurements_survive_refusal_and_do_not_drop_targets(tmp_path):
 
 def test_verification_and_retry_do_not_repeat_expanded_root_quotes(tmp_path):
     doc,registry,diag,proposal,context=sample(tmp_path)
-    proposal['edits'][0]['citations']=[{'evidence_id':'E0001','claim':'Adding two integers.'}]
+    diag.conflict_evidence=[]
+    context['conflict_evidence']=[]
+    proposal['edits'][0]['citations']=[{'evidence_id':'E0002','claim':'Adding two integers.'}]
     bad=deepcopy(proposal)
-    bad['edits'][0]['new_text']+='\n'
+    bad['edits'][0]['new_text']+='\n\n'
     llm=JsonLLM([json.dumps(bad),json.dumps(proposal),json.dumps({'checks':[{
+        'supporting_ids':['E0002'],'checked_conflicts':[],'consistent':True,
         'index':0,'verdict':'supported','reason':'Explicit in the source.','change_kind':'clarification'}]})])
     decision=editing.propose_prd_revision(llm,context=context,document=doc,registry=registry,diagnostic=diag,
         seen_prd_hashes={doc.sha256},ledger=RequestLedger(tmp_path),max_response_retries=1,
         output_dir=tmp_path/'attempt')
-    assert decision.accepted and decision.edits[0]['citations'][0]['quote']==doc.text
+    assert decision.accepted and decision.edits[0]['citations'][0]['quote']==doc.items[diag.selected[0]]['text']
     assert llm.prompts[1].count('Return the sum of two integers.')==1
     verify=json.loads(llm.prompts[2][len(editing.VERIFY_RULES):])
     assert verify['current_prd']==doc.text and verify['proposed_prd']==decision.document.text

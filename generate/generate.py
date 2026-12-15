@@ -13,7 +13,7 @@ from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
                         iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
-from kg.schema import POLICY as KG_POLICY, validate_top_k
+from kg.schema import POLICY as KG_POLICY, validate_top_k, validate_scope
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
@@ -51,10 +51,11 @@ def extract_files(response):
 
 def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
              feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES,
-             kg_top_k=None):
+             kg_top_k=None, regeneration_scope=None):
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
     top_k = validate_top_k(kg_top_k, feedback_level)
+    scope = validate_scope(regeneration_scope, feedback_level)
     if feedback_level == 3:
         from kg.controller import run_kg_trial
         if isinstance(llm, LMStudio):
@@ -65,7 +66,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         return run_kg_trial(llm, task=task, prd=prd, use_modeling=use_modeling, run_dir=run_dir,
                             prd_name=prd_name, nth=nth, seed=seed, max_repairs=max_repairs,
                             max_response_retries=max_response_retries, top_k=top_k,
-                            code_generator=run_code_trial, benchmark_dir=Path(BENCHMARK_DIR)/task,
+                            code_generator=run_code_trial, benchmark_dir=Path(BENCHMARK_DIR)/task, regeneration_scope=scope,
                             interface=BENCHMARKS[task]['interface'], scored_items=dict(evaluation.unit_test_items(task)))
     return run_code_trial(llm, task, prd, use_modeling, run_dir, max_repairs=max_repairs, prd_name=prd_name,
                           nth=nth, feedback_level=feedback_level, seed=seed, max_response_retries=max_response_retries)
@@ -73,7 +74,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
 
 def run_code_trial(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
                    feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None,
-                   max_response_retries=DEFAULT_RESPONSE_RETRIES, request_ledger=None):
+                   max_response_retries=DEFAULT_RESPONSE_RETRIES, request_ledger=None, regeneration=None):
     if feedback_level == 3 and max_repairs != 0:
         raise ValueError('Level 3 inner generator cannot repair code')
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
@@ -96,7 +97,12 @@ def run_code_trial(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd
     try:
         evaluation.ensure_test_runner()
         provided = benchmark / 'src'
-        if provided.is_dir():
+        if regeneration is not None:
+            from kg.regeneration import copy_parent
+            if feedback_level!=3:
+                raise ValueError('Affected regeneration requires Level 3')
+            copy_parent(regeneration,run_dir/'src')
+        elif provided.is_dir():
             shutil.copytree(provided, run_dir / 'src')
         else:
             (run_dir / 'src').mkdir()
@@ -137,6 +143,8 @@ def run_code_trial(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd
                  'provided_files': {'src/' + name: digest for name, digest in snapshot_hashes(provided).items()},
                  'output_reserve_tokens': api.get('output_reserve_tokens', 8192),
                  'template_margin_tokens': api.get('template_margin_tokens', 1024)}
+        if regeneration is not None:
+            fixed['regeneration']=regeneration['plan']
     except BaseException as error:
         status = ('interrupted' if isinstance(error, KeyboardInterrupt) else
                   'integrity_error' if isinstance(error, ArtifactIntegrityError) else
@@ -173,6 +181,7 @@ def log_gen_info(outdir, args, llm):
                  getattr(args, 'max_response_retries', DEFAULT_RESPONSE_RETRIES)))
         if getattr(args, 'feedback_level', None) == 3:
             f.write("KG top-k: %d; repair target: PRD\n" % getattr(args, 'kg_top_k', 3))
+            f.write("Regeneration scope: %s\n" % getattr(args,'regeneration_scope','full'))
         f.write("Feedback level: %d\n" % getattr(args, 'feedback_level', DEFAULT_FEEDBACK_LEVEL))
         if isinstance(llm, LMStudio):
             base = getattr(args, 'seed_base', None)
@@ -199,6 +208,8 @@ def main():
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
                              '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
                              '4: detailed failures (previously 3)')
+    parser.add_argument('--regeneration-scope',choices=['full','affected'],
+                        help='Level 3 only. Regenerate the whole program (default) or KG-linked files.')
     parser.add_argument('--kg-top-k', type=int, default=None,
                         help='Level 3 only: top PRD candidates including boundary ties (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int,
@@ -210,6 +221,7 @@ def main():
         validate_response_retries(args.max_response_retries)
         args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
         args.kg_top_k = validate_top_k(args.kg_top_k, args.feedback_level)
+        args.regeneration_scope = validate_scope(args.regeneration_scope,args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     if args.iteration_index is not None and not 0 <= args.iteration_index < args.iters:
@@ -248,7 +260,8 @@ def main():
                     and previous['max_repairs'] == args.max_repairs
                     and previous.get('repair_policy') == (KG_POLICY if args.feedback_level == 3 else POLICY)
                     and (args.feedback_level != 3 or (previous.get('feedback_policy') == KG_POLICY
-                         and previous.get('kg_top_k') == args.kg_top_k))
+                         and previous.get('kg_top_k') == args.kg_top_k
+                         and previous.get('regeneration_scope') == args.regeneration_scope))
                     and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
                     and previous['identity'].get('seed') == seeds[i]
@@ -271,7 +284,8 @@ def main():
         print("[*] Generating %s" % run_dir)
         state = run_once(llm, args.task, prd, args.modeling, run_dir, max_repairs=args.max_repairs,
                          prd_name=args.prd, nth=i, feedback_level=args.feedback_level, seed=seeds[i],
-                         max_response_retries=args.max_response_retries, kg_top_k=args.kg_top_k)
+                         max_response_retries=args.max_response_retries, kg_top_k=args.kg_top_k,
+                         regeneration_scope=args.regeneration_scope)
         if state['status'] not in TERMINAL_RESULTS:
             raise SystemExit(1)
 

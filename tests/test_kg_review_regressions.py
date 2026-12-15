@@ -70,10 +70,9 @@ def test_verifier_sees_independent_authority_context(tmp_path):
     source['text']='The retry limit is 5. The fare is unspecified.'
     from kg.schema import digest
     source['sha256']=digest(source['text'])
-    start=source['text'].index('5')
     p['edits'][0]['new_text']='The fare is 5.'
     p['edits'][0]['citations']=[{'source_id':'interface','sha256':source['sha256'],
-        'start':start,'end':start+1,'quote':'5','claim':'The fare is 5.'}]
+        'start':0,'end':len(source['text']),'quote':source['text'],'claim':'The fare is 5.'}]
     llm=JsonLLM([json.dumps(p),json.dumps({'checks':[{'index':0,'verdict':'unsupported',
         'reason':'The number is a retry limit.','change_kind':'correction'}]})])
     decision=propose_prd_revision(llm,context={},document=d,registry=r,diagnostic=g,

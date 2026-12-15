@@ -3,13 +3,14 @@ import math
 
 from .schema import EvidenceError
 
-PAIR_PROTOCOL = 'structured-pair-review-v10'
+PAIR_PROTOCOL = 'structured-pair-review-v15'
+OPERATIONS = 'compute transform select validate read write store retrieve initialize update present configure orchestrate unknown'
 
 SCALAR_CONFLICT_RULES = '''Assess the ONE assigned requirement pair using only the supplied text and headings.
 Return only {"assessments":[{"candidate_id":"supplied ID",
 "left":{"subject":"...","property":"...","condition":"...","value":"...","numeric_scope":null},
 "right":{"subject":"...","property":"...","condition":"...","value":"...","numeric_scope":null},
-"same_subject_property":"yes|no|uncertain","scope_overlap":"yes|no|uncertain",
+"same_subject_property":"yes|no|uncertain","scope_overlap":"yes|no|uncertain|not_applicable",
 "values_compatible":"yes|no|uncertain|not_applicable","reason":"brief source evidence"}]}.
 Exactly one assessment, including negative cases. Do not output a verdict: the runner derives it.
 left/right correspond to the supplied requirements in order. Compare the underlying domain entity
@@ -46,7 +47,7 @@ Return only {"assessments":[{"candidate_id":"supplied ID","comparisons":[{
 "left_id":"supplied left fragment ID","right_id":"supplied right fragment ID",
 "left":{"subject":"...","property":"...","condition":"...","value":"...","numeric_scope":null},
 "right":{"subject":"...","property":"...","condition":"...","value":"...","numeric_scope":null},
-"same_subject_property":"yes|no|uncertain","scope_overlap":"yes|no|uncertain",
+"same_subject_property":"yes|no|uncertain","scope_overlap":"yes|no|uncertain|not_applicable",
 "values_compatible":"yes|no|uncertain|not_applicable","reason":"brief source facts"}],
 "unmatched_left":[{"fragment_id":"supplied ID","status":"no_counterpart|uncertain","reason":"..."}],
 "unmatched_right":[]}]}.
@@ -95,6 +96,8 @@ If subjects/properties are the same but a necessary condition is not_specified, 
 as uncertain. If a necessary value is not_specified for a shared case, values_compatible is uncertain.
 If subjects/properties differ, values_compatible is not_applicable; unrelated responsibilities do
 not require fabricated conditions or values. Never infer conflict/nonconflict from equal markers.
+Use scope_overlap="not_applicable" ONLY if same_subject_property="no". If the subject or property
+is uncertain, use scope_overlap="uncertain". Resolve list_context before comparing headings.
 Correction material contains a rejected response and field paths, not additional source authority.
 Correct the named format defects and return the COMPLETE requested JSON object, never a patch.
 '''
@@ -112,7 +115,9 @@ Return only {"assessments":[{"candidate_id":"supplied ID",
 "reason":"brief source evidence"}]}.
 Exactly one assessment, including negative cases. Do not output a verdict: the runner derives it
 from operation_relation AND data_relation. Operation vocabulary:
-compute, transform, select, validate, read, write, present, configure, orchestrate, unknown.
+''' + ', '.join(OPERATIONS.split()) + '''.
+Store persists data, retrieve obtains saved data, initialize sets initial state, update changes it.
+Judge actual responsibilities independently. If their relationship is unclear, use uncertain.
 Classify the broad operation independently of HOW it is implemented. Then compare domain inputs
 and outputs independently of the formula, algorithm, coordinate convention, rule or parameter.
 For example, two image resizing routines have the same transform operation and image data even
@@ -167,12 +172,13 @@ def _claim_descriptions(row):
         raise AssessmentFormatError(errors)
 
 
-def _choice(value, choices):
+def _choice(value, choices, path='assessments[0]'):
     if not isinstance(value, str) or value not in choices.split():
-        raise EvidenceError('Expected one of: ' + choices)
+        raise AssessmentFormatError([{'path':path,'actual':value,'allowed':choices.split(),
+                                      'repair':'Expected one of: ' + choices}])
 
 
-def _scope(value):
+def _scope(value, path='numeric_scope'):
     if value is None:
         return
     _fields(value, 'quantity unit lower upper lower_inclusive upper_inclusive')
@@ -183,7 +189,8 @@ def _scope(value):
         number, inclusive = value[end], value[end + '_inclusive']
         if number is None:
             if inclusive is not None:
-                raise EvidenceError('Unbounded end requires inclusive=null')
+                raise AssessmentFormatError([{'path':path+'.'+end+'_inclusive','actual':inclusive,
+                                              'repair':'Unbounded end requires inclusive=null'}])
         elif (type(number) not in (int, float) or
               (type(number) is float and not math.isfinite(number)) or type(inclusive) is not bool):
             raise EvidenceError('Finite numeric bounds require a boolean inclusive flag')
@@ -263,11 +270,12 @@ def validate_assessment(value, candidate, purpose):
         _text(row['reason'])
         for key in ('requirement_job', 'code_job'):
             _fields(row[key], 'operation data')
-            _choice(row[key]['operation'], 'compute transform select validate read write present configure orchestrate unknown')
-            _text(row[key]['data'])
+            _choice(row[key]['operation'], OPERATIONS,
+                    f'assessments[0].{key}.operation')
+            _text(row[key]['data'],f'assessments[0].{key}.data')
         for key in ('operation_relation', 'data_relation'):
-            _choice(row[key], 'same partial different uncertain')
-        _choice(row['value_alignment'], 'matching different uncertain not_applicable')
+            _choice(row[key], 'same partial different uncertain', f'assessments[0].{key}')
+        _choice(row['value_alignment'], 'matching different uncertain not_applicable','assessments[0].value_alignment')
         operation, data = row['operation_relation'], row['data_relation']
         jobs = [row[key]['operation'] for key in ('requirement_job', 'code_job')]
         guard = None
@@ -284,8 +292,9 @@ def validate_assessment(value, candidate, purpose):
     _fields(row, 'candidate_id left right same_subject_property scope_overlap values_compatible reason')
     _claim_descriptions(row)
     for key in ('left', 'right'):
-        _scope(row[key]['numeric_scope'])
-    for key in ('same_subject_property', 'scope_overlap'):
-        _choice(row[key], 'yes no uncertain')
-    _choice(row['values_compatible'], 'yes no uncertain not_applicable')
+        _scope(row[key]['numeric_scope'],f'assessments[0].{key}.numeric_scope')
+    _choice(row['same_subject_property'],'yes no uncertain','assessments[0].same_subject_property')
+    scopes = 'yes no uncertain' + (' not_applicable' if row['same_subject_property']=='no' else '')
+    _choice(row['scope_overlap'],scopes,'assessments[0].scope_overlap')
+    _choice(row['values_compatible'], 'yes no uncertain not_applicable','assessments[0].values_compatible')
     return {**candidate, **row, **_conflict_decision(row), 'protocol': PAIR_PROTOCOL}

@@ -25,7 +25,7 @@ from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
-from kg.schema import POLICY as KG_POLICY, SCHEMA_VERSION as KG_SCHEMA_VERSION, validate_top_k
+from kg.schema import POLICY as KG_POLICY, SCHEMA_VERSION as KG_SCHEMA_VERSION, validate_top_k, validate_scope
 
 ROOT = Path(ROOT_DIR)
 LOCAL_MODELS = ['Qwen3-Coder-30B', 'gpt-oss-20b']
@@ -172,6 +172,9 @@ def execute(plan):
             'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
     plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
     plan['kg_top_k'] = validate_top_k(plan.get('kg_top_k'), plan['feedback_level'])
+    scope = validate_scope(plan.get('regeneration_scope'),plan['feedback_level'])
+    if scope:
+        plan['regeneration_scope'] = scope
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
     batch = ROOT / 'output/batches' / plan['run_name']
@@ -246,6 +249,7 @@ def execute(plan):
                                         command.append('--modeling')
                                     if plan['feedback_level'] == 3:
                                         command.extend(['--kg-top-k', str(plan['kg_top_k'])])
+                                        command.extend(['--regeneration-scope', scope])
                                     run_command(command, env, batch / 'logs' / f'{label}.log', emit)
                                 finally:
                                     if loaded is not None:
@@ -262,6 +266,15 @@ def execute(plan):
                     run_command([sys.executable, '-u', str(ROOT / 'eval/evaluate.py'), model,
                                  plan['run_name']], base_env, batch / 'logs' / f'{alias}-evaluation.log', emit)
                     combine_summaries(plan, batch)
+                if plan['feedback_level'] == 3:
+                    stage('POSTHOC KG')
+                    try:
+                        from kg.analysis import analyze_batch
+                        status['analysis_trials'] = analyze_batch(ROOT, batch, plan)
+                    except Exception as error:
+                        # A reporting failure cannot change official scores.
+                        status['analysis_error'] = str(error)
+                        emit(f'POSTHOC analysis failed: {error}')
                 status['status'] = 'completed'
                 stage('COMPLETED')
             except KeyboardInterrupt:
@@ -304,6 +317,8 @@ def main(argv=None):
                         help='0: initial evaluation only, keeping output retries; 1: score (default); '
                              '2: score and item outcomes; 3: KG-guided PRD repair and regeneration; '
                              '4: detailed failures (previously 3)')
+    parser.add_argument('--regeneration-scope',choices=['full','affected'],
+                        help='Level 3 only. Regenerate the whole program (default) or KG-linked files.')
     parser.add_argument('--kg-top-k', type=int, default=None,
                         help='Level 3 only: top PRD candidates including boundary ties (default 3; 1..10)')
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
@@ -321,6 +336,7 @@ def main(argv=None):
         validate_response_retries(args.max_response_retries)
         args.max_repairs = effective_max_repairs(args.max_repairs, args.feedback_level)
         args.kg_top_k = validate_top_k(args.kg_top_k, args.feedback_level)
+        scope = validate_scope(args.regeneration_scope,args.feedback_level)
     except ValueError as error:
         parser.error(str(error))
     try:
@@ -337,6 +353,8 @@ def main(argv=None):
             'max_response_retries': args.max_response_retries,
             'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds,
             'kg_top_k': args.kg_top_k}
+    if scope:
+        plan['regeneration_scope'] = scope
     if args.dry_run:
         try:
             validate_prd_inputs(plan)

@@ -21,6 +21,10 @@ def test_l3_batch_forwards_policy_and_top_k(batch_repo,endpoint):
     assert len(rows)==2 and all(r['status']=='passed' and r['feedback_level']==3
                                and r['feedback_policy']==POLICY for r in rows)
     assert '--kg-top-k 2' in (batch/'run.log').read_text()
+    reports=json.loads((batch/'analysis/metrics.json').read_text())
+    assert len(reports)==2 and all(r['final']['commands_passed']==1 for r in reports)
+    assert (batch/'analysis/revisions.csv').is_file()
+    assert (batch/'run.log').read_text().rindex('UNLOAD') < (batch/'run.log').read_text().index('POSTHOC KG')
     assert len(requests)==3
 
 

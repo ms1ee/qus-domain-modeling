@@ -3,8 +3,9 @@ from collections import Counter
 import math
 import re
 from .fragments import fragment_view, list_context
+from .evidence import quantities, scope_endpoints
 
-RETRIEVAL_POLICY = 'prd-neighbors-v1'
+RETRIEVAL_POLICY = 'prd-neighbors-v2'
 NEIGHBORS = 2
 LOCAL_WINDOW = 2
 HEADING_WEIGHT = 0.25
@@ -27,12 +28,61 @@ def requirement_view(document, rid):
             'list_context': list_context(document, rid)})
 
 
+_RULE = re.compile(r'\b(?:boundar(?:y|ies)|thresholds?|intervals?|limits?|tiers?|rules?|'
+                   r'examples?|cases?|if|when|unless|must|shall|always|never|only|except)\b', re.I)
+
+
+def _structured_pairs(items, views):
+    """Find explicit list cases and points at a numeric rule's endpoints, independent of TF-IDF."""
+    values = {rid:quantities(row['text']) for rid,row in items.items()}
+    intervals = {rid:points for rid,row in items.items() if (points := scope_endpoints(row['text']))}
+    for rid,view in views.items():
+        if view['list_context']:
+            parent = view['list_context'][-1]
+            if parent['id'] in items and _RULE.search(parent['text']):
+                yield tuple(sorted((rid,parent['id']))), 'rule_example'
+    for rid,nums in values.items():
+        if not nums:
+            continue
+        for other,points in intervals.items():
+            if other==rid or not nums.intersection(points):
+                continue
+            # Same section, or a cross-section comparison with two shared dimensions.
+            same = items[rid]['parent_id']==items[other]['parent_id']
+            common = {u for u,_ in nums} & {u for u,_ in values[other]}
+            if same or len(common)>=2:
+                yield tuple(sorted((rid,other))), 'numeric_scope'
+
+
+def rule_context(document, candidate):
+    """Narrow, read-only schedule context for a rule/example comparison only."""
+    if 'rule_example' not in candidate.get('origins',[]):
+        return []
+    a,b = candidate['requirement_id'],candidate['other_requirement_id']
+    refs = []
+    points = quantities(document.items[b]['text']) | quantities(document.items[a]['text'])
+    if not points:
+        return []
+    for r,item in document.items.items():
+        if r in (a,b) or item['kind']!='item' or item['parent_id']!=document.items[a]['parent_id']:
+            continue
+        if not points.intersection(scope_endpoints(item['text'])):
+            continue
+        # Exclude sibling examples and ranges nested under an example or boundary.
+        if any(p['id'] in (a,b) or re.search(r'\b(?:boundar(?:y|ies)|examples?)\b',p['text'],re.I)
+               for p in list_context(document,r)):
+            continue
+        refs.append({k:item[k] for k in ('id','start','end','text')})
+    return refs
+
+
 def conflict_candidates(document):
     items = {rid: item for rid, item in document.items.items() if item['kind'] == 'item'}
+    views = {rid:requirement_view(document, rid) for rid in items}
     body = {rid: Counter(_tokens(item['text'])) for rid, item in items.items()}
     counts = {rid: Counter(words) for rid, words in body.items()}
     for rid in counts:
-        for term, n in Counter(_tokens(requirement_view(document, rid)['parent_heading'])).items():
+        for term, n in Counter(_tokens(views[rid]['parent_heading'])).items():
             counts[rid][term] += HEADING_WEIGHT * n
     df = Counter(term for row in counts.values() for term in row)
     idf = {term: math.log((len(items) + 1) / (n + 1)) + 1 for term, n in df.items()}
@@ -50,14 +100,19 @@ def conflict_candidates(document):
                 ranked.append((other, score))
         for other, score in sorted(ranked, key=lambda x: (-x[1], x[0]))[:NEIGHBORS]:
             pairs[tuple(sorted((rid, other)))] = score
+    origins = {p:{'tfidf'} for p in pairs}
+    for pair,method in _structured_pairs(items,views):
+        origins.setdefault(pair,set()).add(method)
+    # Append supplementary pairs to keep lexical candidate identifiers stable.
+    order = sorted(pairs,key=lambda p:(-pairs[p],p)) + sorted(set(origins)-set(pairs))
     candidates = [dict(candidate_id=f'C{i:04d}', requirement_id=pair[0],
-                       other_requirement_id=pair[1], retrieval_score=score)
-                  for i, (pair, score) in enumerate(sorted(pairs.items(), key=lambda x: (-x[1], x[0])), 1)]
+                       other_requirement_id=pair[1], retrieval_score=pairs.get(pair), origins=sorted(origins[pair]))
+                  for i,pair in enumerate(order,1)]
     return {'policy': RETRIEVAL_POLICY, 'prd_hash': document.sha256,
             'neighbors_per_item': NEIGHBORS, 'heading_weight': HEADING_WEIGHT,
             'candidates': candidates, 'possible_pair_count': len(items) * (len(items) - 1) // 2,
-            'unreviewed_requirements': sorted(set(items) - {rid for pair in pairs for rid in pair}),
-            'exhaustive': len(pairs) == len(items) * (len(items) - 1) // 2}
+            'unreviewed_requirements': sorted(set(items) - {rid for pair in order for rid in pair}),
+            'exhaustive': len(order) == len(items) * (len(items) - 1) // 2}
 
 
 def mapping_candidates(document, proposals, neighbors):

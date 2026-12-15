@@ -71,7 +71,7 @@ def validate_coverage(value, candidate, requirements):
                 errors.append({'path': f'assessments[0].unmatched_{side}[{index}].fragment_id',
                                'fragment_id': sid, 'repair': problem})
                 continue
-            _choice(entry['status'], 'no_counterpart uncertain')
+            _choice(entry['status'], 'no_counterpart uncertain',f'assessments[0].unmatched_{side}[{index}].status')
             _text(entry['reason'], path=f'assessments[0].unmatched_{side}[{index}].reason')
             unmatched.add(sid)
             uncertain |= entry['status'] == 'uncertain'

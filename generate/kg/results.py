@@ -6,17 +6,25 @@ from pathlib import Path
 
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest
 from telemetry import usage_totals
-from .schema import POLICY
+from .schema import RELATION_POLICIES, POLICY
 
-SUMMARY_FIELDS = ['feedback_policy','repair_target','kg_schema_version','kg_top_k','active_revision',
+SUMMARY_FIELDS = ['feedback_policy','repair_target','kg_schema_version','kg_top_k','regeneration_scope','active_revision',
     'latest_candidate_passed','prd_revision_count','prd_repairs_used','grounding_rejection_count',
     'kg_request_count','kg_link_request_count','kg_conflict_request_count',
-    'prd_edit_request_count','prd_verify_request_count','kg_seconds','kg_link_seconds','kg_conflict_seconds','prd_edit_seconds',
+    'kg_relation_request_count','kg_relation_seconds','relation_candidate_count',
+    'relation_linked_count','relation_uncertain_count','relation_unresolved_count',
+    'prd_edit_request_count','prd_verify_request_count','prd_verify_recheck_count','prd_verify_subset_count',
+    'prd_citation_request_count','prd_citation_seconds',
+    'kg_seconds','kg_link_seconds','kg_conflict_seconds','prd_edit_seconds',
     'prd_verify_seconds','traceable_metric_count','unresolved_link_count','stop_reason','failed_stage','stage_usage',
     'json_recovery_count','duplicate_response_count','diagnosis_status','diagnosis_revision',
+    'prd_normalized_count','prd_duplicate_count','prd_format_rejection_count',
+    'prd_citation_rejection_count','prd_semantic_rejection_count','prd_policy_rejection_count',
+    'conflict_recheck_count','conflict_recheck_positive_count',
     'traceable_metric_ratio','unresolved_count','unresolved_rate','prd_edit_proposal_count',
     'prd_edit_accepted_count','prd_repair_acceptance_rate','pass_rate_improvement_pp',
-    'candidate_pass_rate_change_pp']
+    'candidate_pass_rate_change_pp','static_metric_count','runtime_metric_count',
+    'runtime_recovered_count','runtime_seconds','runtime_command_count','reference_item_count']
 PAIR_COUNTS = ('total', 'reviewed', 'uncertain', 'unresolved')
 PAIR_PHASES = ('conflict', 'mapping')
 SUMMARY_FIELDS += [phase + '_' + key for phase in PAIR_PHASES for key in
@@ -77,8 +85,25 @@ def feedback_policy_for_result(row):
 def summarize_kg_trial(state, ledger):
     entries = ledger.entries()
     result = usage_totals([r.get('usage') or {} for r in entries])
-    if state.get('feedback_policy', POLICY) in ('kg-prd-repair-v11', POLICY):
+    if state.get('feedback_policy', POLICY) in ('kg-prd-repair-v14','kg-prd-repair-v15', *RELATION_POLICIES):
+        edits = [r for r in entries if r['purpose']=='prd_edit']
+        phases = [r.get('review',{}).get('conflict',{}) for r in state.get('revisions',[])]
+        result.update(prd_normalized_count=sum(bool(r.get('prd_normalized')) for r in edits),
+                      prd_duplicate_count=sum(bool(r.get('duplicate_of')) for r in edits),
+                      prd_format_rejection_count=sum(r.get('status')=='format_error' for r in edits),
+                      conflict_recheck_count=sum(p.get('rechecked',0) for p in phases),
+                      conflict_recheck_positive_count=sum(p.get('recheck_conflicts',0) for p in phases))
+        for kind in ('citation','semantic','policy'):
+            result[f'prd_{kind}_rejection_count'] = sum(
+                r.get('rejection_kind')==kind and r.get('status') in ('evidence_rejected','policy_rejected')
+                for r in edits)
+    if state.get('feedback_policy', POLICY) in ('kg-prd-repair-v11', 'kg-prd-repair-v12', 'kg-prd-repair-v13',
+                                               'kg-prd-repair-v14','kg-prd-repair-v15', *RELATION_POLICIES):
         result.update(_review_totals(state, entries))
+        traces = [r['runtime'] for r in state.get('revisions',[]) if 'runtime' in r]
+        if traces:
+            result.update(runtime_seconds=sum(t['seconds'] for t in traces),
+                          runtime_command_count=sum(t['command_count'] for t in traces))
         result.update(json_recovery_count=sum(bool(r.get('json_recovered')) for r in entries),
                       duplicate_response_count=sum(bool(r.get('duplicate_of')) for r in entries))
     result.update(model_request_count=len(entries),
@@ -94,8 +119,26 @@ def summarize_kg_trial(state, ledger):
         result[prefix+'_request_count'] = len(rows)
         result[prefix+'_seconds'] = sum(r.get('llm_seconds') or 0 for r in rows)
         stage_usage[purpose] = usage_totals([r.get('usage') or {} for r in rows])
-    result['kg_request_count'] = result['kg_link_request_count'] + result['kg_conflict_request_count']
-    result['kg_seconds'] = result['kg_link_seconds'] + result['kg_conflict_seconds']
+    if state.get('feedback_policy', POLICY)==POLICY:
+        calls=[r for r in entries if r['purpose']=='prd_citation']
+        result['prd_citation_request_count']=len(calls)
+        result['prd_citation_seconds']=sum(r.get('llm_seconds') or 0 for r in calls)
+        stage_usage['prd_citation']=usage_totals([r.get('usage') or {} for r in calls])
+    if state.get('feedback_policy', POLICY) in ('kg-prd-repair-v18',POLICY):
+        for action in ('recheck','subset'):
+            result['prd_verify_'+action+'_count'] = sum(
+                r['purpose']=='prd_verify' and r.get('verify_action')==action for r in entries)
+    if state.get('feedback_policy', POLICY) in RELATION_POLICIES:
+        calls = [r for r in entries if r['purpose']=='kg_relation']
+        result['kg_relation_request_count'] = len(calls)
+        result['kg_relation_seconds'] = sum(r.get('llm_seconds') or 0 for r in calls)
+        stage_usage['kg_relation'] = usage_totals([r.get('usage') or {} for r in calls])
+        phases = [r['relations'] for r in state.get('revisions',[]) if 'relations' in r]
+        for key in ('candidate','linked','uncertain','unresolved'):
+            result['relation_'+key+'_count'] = sum(p[key] for p in phases) if phases else None
+    for suffix in ('request_count','seconds'):
+        result['kg_'+suffix] = sum(result.get('kg_'+stage+'_'+suffix,0)
+                                   for stage in ('link','conflict','relation'))
     result['stage_usage'] = stage_usage
     revisions = state.get('revisions',[])
     for field in ('evaluation_count','code_change_count','validation_seconds'):
@@ -152,6 +195,18 @@ def check_bundle(trial_dir, bundle, *, state=None):
             child['input_hashes']['benchmark']!=state['input_hashes']['benchmark'] or
             fixed.get('provided_files')!={k:v for k,v in state['input_hashes']['benchmark'].items() if k.startswith('src/')}):
         raise ArtifactIntegrityError('Generation inputs, PRD index and root evidence disagree')
+    if state.get('regeneration_scope')!=state['identity'].get('regeneration_scope'):
+        raise ArtifactIntegrityError('Mismatch in recorded regeneration scope')
+    parent=bundle['parent_revision']
+    if state.get('regeneration_scope')=='affected' and parent is not None:
+        from .regeneration import check_preserved
+        plan=fixed.get('regeneration')
+        if not plan or plan['files']!=entries[0].get('regenerated_files') or not 0<=parent<bundle['revision_id']:
+            raise ArtifactIntegrityError('Missing or inconsistent regeneration plan')
+        check_preserved(plan,snapshot_hashes(root/f'revisions/{parent:03d}/generation/src'),
+                        snapshot_hashes(gen/'src'),set(fixed['provided_files']))
+    elif 'regeneration' in fixed:
+        raise ArtifactIntegrityError('Unexpected partial regeneration')
     if state['identity']['pipeline']=='modeling':
         if 'modeling.txt' not in actual_domain:
             raise ArtifactIntegrityError('Modeling bundle has no domain artifact')
@@ -206,7 +261,7 @@ def read_kg_result(trial_dir, *, benchmark_dir=None):
                 validation['input_hashes']!=state['input_hashes']['benchmark'] or
                 any(saved.get(k)!=v for k,v in state['identity'].items()) or
                 any(validation.get(k)!=v for k,v in state['identity'].items()
-                    if k not in ('feedback_policy','repair_target'))):
+                    if k not in ('feedback_policy','repair_target','regeneration_scope'))):
             raise ArtifactIntegrityError('Saved evaluation and active bundle disagree')
         if state['status']=='passed' and not validation['all_passed']:
             raise ArtifactIntegrityError('Passed status lacks an all-passed evaluation')

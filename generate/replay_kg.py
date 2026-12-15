@@ -44,8 +44,9 @@ def replay_model(model, seed):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('source', type=Path, help='Existing Level 3 trial directory, v11 or v12')
+    parser.add_argument('source', type=Path, help='Existing Level 3 trial directory, v11 to v19')
     parser.add_argument('destination', type=Path, help='New directory outside the original trial')
+    parser.add_argument('--regeneration-scope',choices=['full','affected'],default='full')
     parser.add_argument('--measure-only', action='store_true', help='Count tokens without sampling')
     args = parser.parse_args(argv)
     if args.destination.exists():
@@ -62,7 +63,7 @@ def main(argv=None):
               f'targets={len(source.context["selected_items"])}', flush=True)
         with replay_model(model, identity['seed']) as llm:
             report = replay_edit(source, args.destination, llm, code_generator=generate.run_code_trial,
-                                 measure_only=args.measure_only)
+                                 measure_only=args.measure_only,regeneration_scope=args.regeneration_scope)
     print(json.dumps({k: report[k] for k in ('status','initial_passed','candidate_passed','final_passed',
                                               'total','source_unchanged')}, ensure_ascii=False))
     return 0 if report['status'] in (*NORMAL_STOPS,'measured') else 1

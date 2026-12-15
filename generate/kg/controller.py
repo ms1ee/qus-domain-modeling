@@ -6,21 +6,24 @@ import time
 
 from artifacts import ArtifactIntegrityError, snapshot_hashes, write_json
 from context import ContextBudgetError
-from .schema import POLICY, SCHEMA_VERSION, NORMAL_STOPS, ResponseLimitError, validate_top_k, digest
+from .schema import POLICY, SCHEMA_VERSION, NORMAL_STOPS, ResponseLimitError, validate_top_k, validate_scope, digest
+from .regeneration import build_plan
 from .sources import build_registry, index_prd
 from .extract import extract_structure
 from .graph import build_graph, write_graph
 from .ranking import diagnose
+from .runtime import collect_runtime, apply_runtime
 from .requests import RequestLedger, infer_links, now
 from .editing import build_edit_context, propose_prd_revision, canonical_prd
 from .results import check_bundle, file_hash, summarize_kg_trial
+from .relations import review_relations, attach_relations, with_relations
 
 
-def editor_input(document, registry, diagnostic, validation, history, structure, domain):
+def editor_input(document, registry, diagnostic, validation, history, structure, domain, *, legacy=False):
     chosen = set(diagnostic.selected + diagnostic.conflict_partners)
     targets = {p['symbol_id'] for p in diagnostic.paths if p['requirement_id'] in chosen}
     return build_edit_context(document=document, registry=registry, diagnostic=diagnostic,
-        validation=validation, history=history, artifacts={'domain_model':domain,
+        validation=validation, history=history, legacy=legacy, artifacts={'domain_model':domain,
             'symbols':{sid:structure.symbols[sid] for sid in sorted(targets)}})
 
 
@@ -35,15 +38,16 @@ def promote_bundle(trial_dir, bundle, *, expected_active):
 
 def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                  max_repairs, max_response_retries, top_k, code_generator, benchmark_dir, interface,
-                 scored_items):
+                 scored_items, regeneration_scope='full'):
     root,benchmark=Path(run_dir),Path(benchmark_dir)
     validate_top_k(top_k,3)
+    scope=validate_scope(regeneration_scope,3)
     if root.is_symlink() or (root.exists() and any(root.iterdir())):
         raise FileExistsError('Trial directory must be fresh: '+str(root))
     root.mkdir(parents=True,exist_ok=True)
     started=time.monotonic()
     identity={'task':task,'prd':prd_name,'pipeline':'modeling' if use_modeling else 'direct',
-              'iter':nth,'seed':seed,'feedback_level':3,'feedback_policy':POLICY,'repair_target':'prd',
+              'iter':nth,'seed':seed,'feedback_level':3,'feedback_policy':POLICY,'repair_target':'prd','regeneration_scope':scope,
               'model':getattr(llm,'model_name',getattr(llm,'model_id',type(llm).__name__))}
     initial=root/'revisions/000'
     initial.mkdir(parents=True)
@@ -52,7 +56,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
     write_json(root/'inputs.json',registry.to_dict())
     state={'identity':identity,'status':'running','phase':'initializing','started_at':now(),
            'feedback_policy':POLICY,'repair_policy':POLICY,'repair_target':'prd','kg_schema_version':SCHEMA_VERSION,
-           'kg_top_k':top_k,'max_repairs':max_repairs,'max_response_retries':max_response_retries,
+           'kg_top_k':top_k,'regeneration_scope':scope,'max_repairs':max_repairs,'max_response_retries':max_response_retries,
            'repairs_used':0,'prd_repairs_used':0,'active_revision':None,'best_revision':None,'rollback_count':0,
            'initial_passed':None,'best_passed':None,'final_passed':None,'latest_candidate_passed':None,
            'first_pass_round':None,'total':len(scored_items),'revisions':[],'history':[],
@@ -106,7 +110,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
               f'final={state["final_passed"]}/{state["total"]}',flush=True)
         return state
 
-    def generate_revision(document,parent_revision):
+    def generate_revision(document,parent_revision,regeneration=None):
         nonlocal active,best,validation
         guard()
         revision=document.revision_id
@@ -115,7 +119,9 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
         (directory/'PRD.md').write_text(document.text,encoding='utf-8')
         write_json(directory/'requirements.json',document.to_dict())
         entry={'revision_id':revision,'parent_revision':parent_revision,'prd_hash':document.sha256,
-               'status':'running'}
+               'status':'running','started_at':now(),'request_start':len(ledger.entries())}
+        if regeneration:
+            entry['regenerated_files']=regeneration['plan']['files']
         state['revisions'].append(entry)
         state['phase']='generating_code'
         state['latest_candidate_passed']=None
@@ -123,7 +129,9 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
         print(f'  [KG] Generate PRD revision {revision}; representative sample 1/1',flush=True)
         child=code_generator(llm,task,document.text,use_modeling,directory/'generation',
                   max_repairs=0,prd_name=prd_name,nth=nth,feedback_level=3,seed=seed,
-                  max_response_retries=max_response_retries,request_ledger=ledger)
+                  max_response_retries=max_response_retries,request_ledger=ledger,
+                  **({'regeneration':regeneration} if regeneration else {}))
+        entry.update(request_end=len(ledger.entries()),finished_at=now())
         for key in ('status','passed','final_passed','evaluation_count','code_change_count','validation_seconds',
                     'evaluation_failure_counts'):
             entry[key]=child.get(key)
@@ -188,6 +196,23 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                              traceable_metric_count=None, unresolved_link_count=None)
                 save()
                 structure=extract_structure(directory/'generation/src',benchmark/'evaluation',scored_items)
+                record=collect_runtime(structure,validation,directory/'generation/src',
+                                       benchmark/'evaluation',directory/'kg/runtime-reports')
+                apply_runtime(structure,record)
+                trace_file=directory/'kg/runtime.json'
+                write_json(trace_file,record)
+                metrics=list(structure.metrics.values())
+                state['revisions'][document.revision_id]['runtime']={
+                    'sha256':file_hash(trace_file),'seconds':record['elapsed_seconds'],
+                    'command_count':len(record['commands'])}
+                state.update(static_metric_count=sum(m['resolved'] for m in metrics),
+                             runtime_metric_count=sum(bool(m.get('runtime_targets')) for m in metrics),
+                             runtime_recovered_count=sum(not m['resolved'] and bool(m.get('runtime_targets'))
+                                                         for m in metrics),reference_item_count=None)
+                guard()
+                save()
+                print(f'  [KG] AST={state["static_metric_count"]} runtime={state["runtime_metric_count"]}'
+                      f'/{len(metrics)} recovered={state["runtime_recovered_count"]}',flush=True)
                 write_json(directory/'kg/structure.json', {'source_hash':structure.source_hash,
                     'metrics':structure.metrics, 'unresolved':structure.unresolved,
                     'statically_resolved_metric_count':sum(m['resolved'] for m in structure.metrics.values()),
@@ -203,12 +228,19 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                     output_dir=directory/'kg/link-requests',review=review)
                 guard()
                 graph=build_graph(document,structure,domain,links,review=review)
-                write_graph(graph,directory/'kg/graph.json')
                 diagnostic=diagnose(graph,{**validation,'prd_hash':document.sha256},top_k=top_k)
                 write_json(directory/'kg/spectrum.json',diagnostic.observations)
                 write_json(directory/'kg/ranking.json',diagnostic.to_dict())
-                cache[active['revision_id']]=(diagnostic,structure,domain,review)
-            diagnostic,structure,domain,review=cache[active['revision_id']]
+                state['phase']='reviewing_relations'
+                save()
+                relations,stats=review_relations(llm,document=document,diagnostic=diagnostic,
+                    ledger=ledger,max_response_retries=max_response_retries,output_dir=directory/'kg/relations')
+                guard()
+                state['revisions'][document.revision_id]['relations']=stats
+                attach_relations(graph.graph,document,relations)
+                write_graph(graph,directory/'kg/graph.json')
+                cache[active['revision_id']]=(diagnostic,structure,domain,review,relations)
+            diagnostic,structure,domain,review,relations=cache[active['revision_id']]
             state.update(diagnosis_status=review['status'], diagnosis_revision=document.revision_id,
                          traceable_metric_count=sum(o['usable'] for o in diagnostic.observations.values()),
                          unresolved_link_count=len(structure.unresolved))
@@ -219,6 +251,8 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                 reason = 'unresolved_edit_targets' if diagnostic.withheld_targets else 'no_traceable_failed_requirement'
                 return finish('no_supported_prd_repair',reason)
             context=editor_input(document,registry,diagnostic,validation,state['history'],structure,domain)
+            context=with_relations(context,relations)
+            state['reference_item_count']=len(context['reference_items'])
             write_json(directory/'kg/feedback.json',context)
             attempt_dir=root/f'repair_attempts/{state["prd_repairs_used"]:03d}'
             state['phase']='editing_prd';save()
@@ -231,6 +265,16 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                     state['failed_stage']='prd_edit'
                 return finish(decision.status,decision.reason)
             parent=active['revision_id']
+            regeneration=None
+            if scope=='affected':
+                plan=build_plan(decision.edits,diagnostic,structure,
+                                {p for p in state['input_hashes']['benchmark'] if p.startswith('src/')})
+                write_json(attempt_dir/'regeneration.json',plan)
+                if plan['unmapped'] or not plan['files']:
+                    state['unmapped_regeneration_targets']=plan['unmapped']
+                    return finish('no_supported_prd_repair','no_verified_regeneration_scope')
+                regeneration={'plan':plan,'parent_src':directory/'generation/src'}
+                print('[KG] Regenerate only '+', '.join(plan['files']),flush=True)
             document=decision.document
             document.revision_id=len(state['revisions'])
             docs[document.revision_id]=document
@@ -242,7 +286,7 @@ def run_kg_trial(llm, *, task, prd, use_modeling, run_dir, prd_name, nth, seed,
                 'changed_items':[e['target_id'] for e in decision.edits],
                 'changes':[{'target_id':e['target_id'],'new_text':e['new_text']} for e in decision.edits],
                 'decision':'grounded_edit_accepted'})
-            outcome=generate_revision(document,parent)
+            outcome=generate_revision(document,parent,regeneration)
             if outcome:
                 return finish(outcome,'candidate_generation')
         return finish('repair_limit','prd_repair_budget_exhausted')
