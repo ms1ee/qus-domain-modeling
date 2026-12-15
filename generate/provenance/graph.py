@@ -18,6 +18,7 @@ from collections import Counter, deque
 
 from .code_index import index_src
 from .text import terms
+from .locations import local_strength
 
 # names that resolve to many unrelated symbols; calls to them are not followed
 NOISE_NAMES = set(dir(builtins)) | {
@@ -60,7 +61,7 @@ def _domain_vocab(m):
 
 
 class RunGraph:
-    def __init__(self, run_dir, items, item_idf, test_nodes, params=None, *, domain=None):
+    def __init__(self, run_dir, items, item_idf, test_nodes, params=None, *, domain=None, opposed=None):
         self.p = dict(DEFAULTS, **(params or {}))
         self.items, self.idf = items, item_idf
         self.symbols, self.by_name = index_src(os.path.join(run_dir, "src"))
@@ -73,6 +74,8 @@ class RunGraph:
         self._sim_cache = {}
         self._reach_cache = {}
         self.observed = {}
+        self.executed = {}
+        self.opposed = opposed or {}
 
     # --- code side -------------------------------------------------------
     def _resolve(self, name):
@@ -100,6 +103,7 @@ class RunGraph:
             lo, hi = sym.lines
             if not any(lo <= line <= hi for line in files.get(sym.file, ())):
                 continue
+            self.executed[node, sid] = sorted(line for line in files[sym.file] if lo <= line <= hi)
             reached.add(sid)
             parent = sid.rsplit(".", 1)[0]
             if parent in self.symbols and self.symbols[parent].kind == "class":
@@ -155,14 +159,29 @@ class RunGraph:
             self._sim_cache[key] = s if s >= self.p["min_sim"] else 0.0
         return self._sim_cache[key]
 
+    def score(self, item, node, sid, distance):
+        symbol = self.symbols[sid]
+        local = local_strength(item, self.executed.get((node, sid)), symbol.statements)
+        base = self.sim(item, sid)
+        score = base
+        if (node, sid) in self.executed:
+            score = .55 * base + .45 * local
+        elif node in self.observed:
+            # A reached class/constant is an association; prefer statements
+            # actually executed to incidental comments elsewhere in a class.
+            score *= self.p['decay']
+            subject = set(terms(symbol.name))
+            if symbol.kind == 'class' and subject and subject <= self.opposed.get(item.idx, set()):
+                score = max(score, self.p['decay'])
+        return score * self.p['decay'] ** distance
+
     def reach(self, nodes):
         """{item_idx: r} for a metric made of one or more pytest nodes."""
         r = {}
         for node in nodes:
             for sid, d in self.reached(node).items():
-                w = self.p["decay"] ** d
                 for it in self.items:
-                    v = self.sim(it, sid) * w
+                    v = self.score(it, node, sid, d)
                     if v > r.get(it.idx, 0.0):
                         r[it.idx] = v
         return r
@@ -173,7 +192,7 @@ class RunGraph:
         rows = []
         for node in nodes:
             for sid, d in self.reached(node).items():
-                v = self.sim(it, sid) * self.p["decay"] ** d
+                v = self.score(it, node, sid, d)
                 if v > 0:
                     shared = sorted((set(it.terms) | set(it.ctx_terms)) & set(self.symbols[sid].vocab),
                                     key=lambda w: (-self.idf.get(w, 0), w))

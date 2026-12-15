@@ -26,6 +26,7 @@ from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEE
                         FEEDBACK_HELP, KG_POLICY,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
+import initial
 
 ROOT = Path(ROOT_DIR)
 LOCAL_MODELS = ['Qwen3-Coder-30B', 'gpt-oss-20b']
@@ -166,6 +167,13 @@ def validate_prd_inputs(plan):
             raise ValueError(f'Selected PRD is empty or whitespace-only: {path}')
 
 
+def choose_initials(plan):
+    pairs = initial.resolve(plan, ROOT / 'output', ROOT / 'benchmark', plan.get('initial_from'))
+    if plan['feedback_level'] == 3:
+        plan['initial_mode'] = 'level2' if pairs else 'fresh'
+        plan['paired_initials'] = {k: v.metadata for k, v in pairs.items()}
+
+
 def execute(plan):
     plan = {**plan, 'feedback_level': validate_feedback_level(plan.get('feedback_level', DEFAULT_FEEDBACK_LEVEL)),
             'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE),
@@ -173,6 +181,7 @@ def execute(plan):
     plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
+    choose_initials(plan)
     if plan['feedback_level'] == 3:
         from provenance.coverage_run import check_dependencies
         check_dependencies()
@@ -245,6 +254,10 @@ def execute(plan):
                                                '--seed-base', str(plan['seed_base'])]
                                     if pipeline == 'modeling':
                                         command.append('--modeling')
+                                    if plan.get('paired_initials'):
+                                        entry = plan['paired_initials'][initial.key(model, task, pipeline, seed)]
+                                        command.extend(['--initial-from', entry['initial_batch'],
+                                                        '--initial-hash', entry['initial_source_hash']])
                                     run_command(command, env, batch / 'logs' / f'{label}.log', emit)
                                 finally:
                                     if loaded is not None:
@@ -303,6 +316,9 @@ def main(argv=None):
                         help=FEEDBACK_HELP)
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
+    parser.add_argument('--initial-from', metavar='auto|fresh|BATCH[,BATCH...]',
+                        help='Level 3: reuse the first evaluated Level 2 code (auto requires matches), '
+                             'or use fresh generation. Default: pair when baselines exist for this PRD.')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')
     parser.add_argument('--dry-run', action='store_true', help='Print plan only; no files, locks or model calls')
     args = parser.parse_args(argv)
@@ -330,12 +346,15 @@ def main(argv=None):
             'iters': args.iters, 'prd': args.prd, 'max_repairs': args.max_repairs,
             'max_response_retries': args.max_response_retries,
             'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds}
+    if args.initial_from is not None:
+        plan['initial_from'] = args.initial_from
     if args.feedback_level == 3:
         plan['kg_policy'] = KG_POLICY
     if args.dry_run:
         try:
             validate_prd_inputs(plan)
-        except (ValueError, FileNotFoundError) as error:
+            choose_initials(plan)
+        except (ValueError, OSError, KeyError, RuntimeError) as error:
             parser.error(str(error))
         print(json.dumps(plan, indent=2))
         return 0

@@ -50,6 +50,8 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
               'validation_seconds', 'usage', 'repeat_of_round', 'validation_round', 'tag_cleanup',
               'budget_round', 'counts_as_repair', 'response_retry', 'evaluation_executed',
               'rollback_to_round', 'active_passed', 'active_source_hash', 'active_validation_round')}
+    if record.get('reused_initial'):
+        entry['reused_initial'] = True
     if 'kg' in record:
         entry['kg'] = record['kg']
     entry.update(passed=score, total=total, failed_items=failed)

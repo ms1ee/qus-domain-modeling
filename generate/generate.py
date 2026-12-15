@@ -8,6 +8,7 @@ from prompt import *
 from llm import LMStudio, make_llm, request_completion
 from artifacts import snapshot_hashes, write_json, ArtifactIntegrityError, source_digest
 from session import create_state
+import initial
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
@@ -50,7 +51,7 @@ def extract_files(response):
 
 
 def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name='vanilla', nth=0,
-             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES):
+             feedback_level=DEFAULT_FEEDBACK_LEVEL, seed=None, max_response_retries=DEFAULT_RESPONSE_RETRIES, paired=None):
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
     run_dir = Path(run_dir)
@@ -70,6 +71,9 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         from provenance.coverage_run import check_dependencies
         check_dependencies()
         identity['kg_policy'] = KG_POLICY
+        identity['initial_mode'] = 'level2' if paired else 'fresh'
+    elif paired:
+        raise ValueError('Paired generation requires Level 3')
     state = create_state(run_dir, identity, max_repairs=max_repairs, inputs={'benchmark': inputs},
                          settings=getattr(llm, 'settings', {}), max_response_retries=max_response_retries)
     try:
@@ -80,7 +84,15 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         else:
             (run_dir / 'src').mkdir()
         domain = ''
-        if use_modeling:
+        if paired:
+            state.update(paired.metadata)
+            domain = paired.domain
+            if use_modeling:
+                (run_dir / 'modeling.txt').write_text(domain, encoding='utf-8')
+                model = parse_json(domain)
+                if model is not None:
+                    write_json(run_dir / 'modeling.json', model)
+        elif use_modeling:
             state['phase'] = 'modeling'
             write_json(run_dir / 'run.json', state)
             modeling_prompt = MODELING_PROMPT % prd
@@ -122,7 +134,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
         return state
-    return run_trial(llm, identity=identity, fixed=fixed, run_dir=run_dir, max_repairs=max_repairs, state=state,
+    return run_trial(llm, identity=identity, fixed=fixed, run_dir=run_dir, max_repairs=max_repairs, state=state, paired=paired,
                      max_response_retries=max_response_retries)
 
 
@@ -172,6 +184,8 @@ def main():
                         help=FEEDBACK_HELP)
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
+    parser.add_argument('--initial-from', help='Level 3 Level 2 source batch name, auto or fresh')
+    parser.add_argument('--initial-hash', help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 0 <= args.max_repairs <= 30 or args.iters < 1:
         parser.error('--max-repairs must be between 0 and 30 and iters must be positive')
@@ -207,7 +221,17 @@ def main():
     # Check every existing trial before starting any missing trial or appending
     # settings. A rejected condition must leave the recorded experiment intact.
     iterations = range(args.iters) if args.iteration_index is None else [args.iteration_index]
+    if args.initial_from and not local:
+        parser.error('--initial-from requires an LM Studio model')
+    pairs = initial.resolve({'feedback_level': args.feedback_level, 'models': [args.model],
+                             'projects': [args.task], 'pipelines': [pipeline], 'prd': args.prd,
+                             'seeds': [seeds[i] for i in iterations]}, OUTDIR_BASE, BENCHMARK_DIR,
+                            args.initial_from if args.initial_from is not None else
+                            ('fresh' if args.feedback_level == 3 else None))
     for i in iterations:
+        paired = pairs.get(initial.key(args.model, args.task, pipeline, seeds[i]))
+        if args.initial_hash and (not paired or args.initial_hash != paired.metadata['initial_source_hash']):
+            parser.error('Level 2 source changed after batch preflight')
         run_dir = os.path.join(outdir, "%s-%s-%s-iter-%d" % (args.task, args.prd, pipeline, i))
         state_path = Path(run_dir) / 'run.json'
         if state_path.exists():
@@ -218,6 +242,8 @@ def main():
                     and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
                     and (args.feedback_level != 3 or previous['identity'].get('kg_policy') == KG_POLICY)
+                    and previous.get('initial_source_hash') == (paired.metadata['initial_source_hash'] if paired else None)
+                    and previous.get('initial_batch') == (paired.metadata['initial_batch'] if paired else None)
                     and previous['identity'].get('seed') == seeds[i]
                     and evaluation.managed_result(run_dir)['status'] == previous['status']):
                 print('[*] Skip %s (%s)' % (run_dir, previous['status']))
@@ -225,7 +251,7 @@ def main():
             raise RuntimeError('Existing trial is incomplete or differs from this request; use a new outdir: ' + run_dir)
         if Path(run_dir).exists() and any(Path(run_dir).iterdir()):
             raise RuntimeError('Existing trial is incomplete; use a new outdir: ' + run_dir)
-        pending.append((i, run_dir))
+        pending.append((i, run_dir, paired))
 
     if pending:
         llm = make_llm(args.model)
@@ -234,11 +260,11 @@ def main():
         os.makedirs(outdir, exist_ok=True)
         log_gen_info(outdir, args, llm)
 
-    for i, run_dir in pending:
+    for i, run_dir, paired in pending:
         print("[*] Generating %s" % run_dir)
         state = run_once(llm, args.task, prd, args.modeling, run_dir, max_repairs=args.max_repairs,
                          prd_name=args.prd, nth=i, feedback_level=args.feedback_level, seed=seeds[i],
-                         max_response_retries=args.max_response_retries)
+                         max_response_retries=args.max_response_retries, paired=paired)
         if state['status'] not in TERMINAL_RESULTS:
             raise SystemExit(1)
 

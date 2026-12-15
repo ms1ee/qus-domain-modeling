@@ -88,15 +88,15 @@ def test_restored_code_format_retries_and_unchanged_code_reuse_correct_evidence(
         pg = artifact(d / 'kg.json')
         assert pg['source_hash'] == state['rounds'][0]['source_hash'] and pg['validation_round'] == 0
         assert [b['metric'] for b in pg['failing']] == ['6.1']
-        assert artifact(d / 'context.json')['kg_limit'] == 8
+        assert artifact(d / 'context.json')['kg_limit'] == 3
         assert 'return 4' in model.prompts[n]
     assert not (run / 'rounds/000/kg.json').exists()
 
 
-@pytest.mark.parametrize('bad,static', [
-    ('import missing_hidden_module\ndef calculate_add(a,b): return 0', True),
-    ('def add(: pass', False)])
-def test_uncollectable_code_falls_back_without_leaking_error_details(tiny_benchmark, tmp_path, bad, static):
+@pytest.mark.parametrize('bad', [
+    'import missing_hidden_module\ndef calculate_add(a,b): return 0',
+    'def add(: pass'])
+def test_uncollectable_code_without_interface_skips_speculative_hints(tiny_benchmark, tmp_path, bad):
     from generate import run_once
     benchmark(tiny_benchmark)
     # The upstream static resolver suppresses common attribute names such as set.add.
@@ -106,13 +106,9 @@ def test_uncollectable_code_falls_back_without_leaking_error_details(tiny_benchm
     state = run_once(model, '44', PRD, False, tmp_path / 'trial', feedback_level=3, max_repairs=1)
     assert state['status'] == 'passed'
     assert state['kg_failed_items'] == 2 and state['kg_coverage_items'] == 0
-    assert state['kg_static_items'] == (2 if static else 0)
-    assert state['kg_feedback_rate'] == (1 if static else 0)
+    assert state['kg_static_items'] == 0 and state['kg_feedback_rate'] == 0
     prompt = model.prompts[1]
-    assert ('<Provenance>' in prompt) == static
-    if static:
-        block = prompt.split('<Provenance>')[1].split('</Provenance>')[0]
-        assert 'static' in block and '::calculate_add' in block and 'coverage' not in block
+    assert '<Provenance>' not in prompt
     assert 'test_hidden' not in prompt and 'SyntaxError' not in prompt and 'ModuleNotFoundError' not in prompt
     assert section(prompt, 'RepairHistory')[0]['failed_items'] == {'6.1': 'fail', '6.2': 'fail'}
 

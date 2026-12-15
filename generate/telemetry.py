@@ -43,7 +43,7 @@ def execution_counts(records, modeling=False):
         'response_rejection_count': sum(r.get('response_status') not in (None, 'complete') for r in requests),
         'response_retry_count': sum(r.get('response_retry', 0) > 0 for r in requests),
         'code_change_count': sum(bool(r.get('changed_paths')) for r in requests),
-        'evaluation_count': sum(bool(r.get('evaluation_executed')) for r in requests),
+        'evaluation_count': sum(bool(r.get('evaluation_executed')) for r in records),
         'rollback_count': sum(r.get('rollback_to_round') is not None for r in records),
     }
 
@@ -85,7 +85,7 @@ def failure_counts(items):
 
 
 KG_FIELDS = ('kg_build_count', 'kg_seconds', 'kg_failed_items', 'kg_linked_items', 'kg_coverage_items',
-             'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate')
+             'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate', 'kg_input_tokens', 'kg_interface_items')
 
 
 def kg_totals(records):
@@ -97,5 +97,8 @@ def kg_totals(records):
     return {'kg_build_count': len(builds),
             **{'kg_' + name: sum(row[name] for row in builds)
                for name in ('seconds', 'failed_items', 'linked_items', 'coverage_items', 'static_items')},
+            'kg_input_tokens': (sum(r['input_tokens'] for r in requests)
+                                if all(r.get('input_tokens') is not None for r in requests) else None),
+            'kg_interface_items': sum(r.get('interface_items', 0) for r in builds),
             'kg_request_count': len(requests), 'kg_feedback_count': shown,
             'kg_feedback_rate': shown / len(requests) if requests else None}

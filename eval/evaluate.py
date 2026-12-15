@@ -10,6 +10,7 @@ import hashlib
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
+from initial import INITIAL_FIELDS
 from telemetry import KG_FIELDS, COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
 
 
@@ -255,7 +256,7 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'source_hash', 'llm_seconds', 'validation_seconds', 'elapsed_seconds',
                   'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens',
                   'http_attempts', 'retries', 'error']
-SUMMARY_FIELDS += list(COUNTER_FIELDS) + USAGE_FIELDS + ['kg_policy', *KG_FIELDS,
+SUMMARY_FIELDS += INITIAL_FIELDS + list(COUNTER_FIELDS) + USAGE_FIELDS + ['kg_policy', *KG_FIELDS,
     'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
 
 
@@ -340,18 +341,20 @@ def summarize(outdir, results):
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), r.get('kg_policy'))].append(r)
+        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), r.get('kg_policy'), r.get('initial_mode'))].append(r)
     measured = {k: [r for r in v if r.get('passed') is not None and r.get('total')] for k, v in groups.items()}
     rate = {k: sum(r['passed'] / r['total'] for r in v) / len(v) for k, v in measured.items() if v}
     for key in sorted(groups, key=lambda key: (*key[:3], str(key[3:]))):
-        task, prd, pipeline, feedback_level, kg_policy = key
+        task, prd, pipeline, feedback_level, kg_policy, initial_mode = key
         runs = groups[key]
         score = f'{rate[key] * 100:.1f}%' if key in rate else 'unmeasured'
         level = feedback_level if feedback_level is not None else 'unknown'
         line = f'{task} {prd} {pipeline} feedback={level}: {score} ({len(measured[key])}/{len(runs)} measured iters)'
         if kg_policy:
             line += f' kg_policy={kg_policy}'
-        base = (task, "vanilla", pipeline, feedback_level, kg_policy)
+        if initial_mode:
+            line += f' initial={initial_mode}'
+        base = (task, "vanilla", pipeline, feedback_level, kg_policy, initial_mode)
         if prd != "vanilla" and base in rate and key in rate:
             line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
         print(line)

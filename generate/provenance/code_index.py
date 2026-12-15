@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .text import terms
+from .locations import statement_terms
 
 
 @dataclass
@@ -26,6 +27,7 @@ class Symbol:
     calls: set = field(default_factory=set)
     file: str = ""
     lines: tuple = ()          # (first body line, last line) for functions; () otherwise
+    statements: dict = field(default_factory=dict)
     loads: set = field(default_factory=set)   # simple names read in the body
 
 
@@ -150,6 +152,7 @@ def index_src(src_dir):
                         s.loads |= sv.loads
                         s.file = rel
                         if kind == "function" and child.body:
+                            s.statements = statement_terms(child)
                             s.lines = (child.body[0].lineno, child.end_lineno)
                         seg = ast.get_source_segment(source, child) or ""
                         for c in _comments(seg):

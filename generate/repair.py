@@ -12,6 +12,7 @@ from llm import request_completion
 from artifacts import (ArtifactIntegrityError, ResponseFormatError, parse_changes,
                        publish_revision, read_generated_files, snapshot_hashes,
                        source_digest, write_json, restore_revision)
+from initial import INITIAL_FIELDS
 from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report
@@ -69,12 +70,15 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
                                                    'cache_read_tokens', 'http_attempts', 'retries',
                                                    'llm_seconds', 'validation_seconds', *USAGE_FIELDS, *COUNTER_FIELDS)}}
     usage['totals'].update(kg)
+    paired_fields = {k: state[k] for k in INITIAL_FIELDS if k in state}
+    if paired_fields:
+        usage['level2_initial'] = paired_fields
     if state.get('modeling_usage') is not None:
         usage['modeling'] = state['modeling_usage']
     write_json(run_dir / 'usage.json', usage)
     result_path = run_dir / 'result.json'
     if validation:
-        result = {**validation, **kg, **{key: state[key] for key in ('status', 'repairs_used', 'first_pass_round',
+        result = {**validation, **kg, **paired_fields, **{key: state[key] for key in ('status', 'repairs_used', 'first_pass_round',
                   'initial_passed', 'best_passed', 'final_passed', 'initial_round', 'best_round', 'final_round',
                   'llm_seconds', 'validation_seconds', 'input_tokens', 'output_tokens', 'reasoning_tokens',
                   'http_attempts', 'retries', *USAGE_FIELDS, *COUNTER_FIELDS,
@@ -89,7 +93,7 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
 
 
 def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: int = 10,
-              state: dict | None = None, max_response_retries=DEFAULT_RESPONSE_RETRIES) -> dict:
+              state: dict | None = None, max_response_retries=DEFAULT_RESPONSE_RETRIES, paired=None) -> dict:
     feedback_level = validate_feedback_level(identity.get('feedback_level', DEFAULT_FEEDBACK_LEVEL))
     max_repairs = effective_max_repairs(max_repairs, feedback_level)
     validate_response_retries(max_response_retries)
@@ -143,87 +147,99 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             state.update(phase=phase, current_round=number)
             write_json(run_dir / 'run.json', state)
             guard()
-            files = read_generated_files(run_dir, protected)
-            request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs,
-                             'budget_round': budget_round, 'response_retry': response_retry}
-            kg_views = {}
-            if feedback_level == 3 and validation is not None:
-                phase = 'building_kg'
-                from provenance.evidence import request_evidence
-                if validation['source_hash'] != record['source_hash']:
-                    raise ArtifactIntegrityError('PG validation does not match active source')
-                evidence, kg_views, record['kg'] = request_evidence(
-                    kg_cache, run_dir, benchmark, fixed, validation, validation_round)
-                write_json(directory / 'kg.json', evidence)
-                guard()
-                phase = 'preparing_input'
-            if hasattr(llm, 'runtime'):
-                packed = fit_prompt(request_fixed, files, validation, state['rounds'],
-                                    preflight=llm.runtime.preflight, format_error=feedback,
-                                    feedback_level=feedback_level, kg_views=kg_views)
+            if paired and number == 0:
+                # Only source bytes enter the trial. Regrade in the current isolated
+                # evaluator before any KG construction, even when max_repairs is zero.
+                phase = 'loading_initial'
+                revision = publish_revision(run_dir, directory, paired.changes(protected), protected)
+                if revision['source_hash'] != paired.metadata['initial_source_hash']:
+                    raise ArtifactIntegrityError('Published Level 2 code differs from the initial snapshot')
+                expected_source = revision['source_hashes']
+                record.update(revision, response_status='complete', reused_initial=True)
+                print(f"  [Level 2] imported {state['initial_batch']} round {state['initial_source_round']}", flush=True)
             else:
-                packed = {'prompt': build_prompt(request_fixed, files, validation, state['rounds'],
-                                                format_error=feedback, feedback_level=feedback_level,
-                                                kg_text=next(iter(kg_views.values()), None)),
-                          'rendered_tokens': None, 'input_budget': None, 'omissions': [],
-                          'feedback_level': feedback_level,
-                          'history_mode': 'none' if feedback_level == 0 else 'full', 'error_chars': 6000}
-            if 'kg' in record:
-                limit = packed.setdefault('kg_limit', max(kg_views, default=0))
-                kg = record['kg']
-                kg['limit'] = limit
-                kg['delivery'] = ('shown' if limit else 'context_limit' if kg_views else 'no_links')
-                print(f'  [PG] evaluation={validation_round} linked={kg["linked_items"]}/{kg["failed_items"]} '
-                      f'coverage={kg["coverage_items"]} static={kg["static_items"]} '
-                      f'feedback={kg["delivery"]} limit={limit}', flush=True)
-            prompt = packed.pop('prompt')
-            (directory / 'prompt.txt').write_text(prompt, encoding='utf-8')
-            write_json(directory / 'context.json', packed)
-            phase = 'requesting'
-            state['phase'] = phase
-            record.update(phase=phase, request_started_at=now())
-            write_json(directory / 'record.json', record)
-            write_json(run_dir / 'run.json', state)
-            print(f'  [Attempt {number}; repair {budget_round}/{max_repairs}; retry {response_retry}/{max_response_retries}] requesting code', flush=True)
-            call_started = time.monotonic()
-            try:
-                response, usage = request_completion(llm, prompt, cache=identity['pipeline'] == 'direct')
-            finally:
-                record['llm_seconds'] = time.monotonic() - call_started
-            record['usage'] = usage
-            (directory / 'response.txt').write_text(response, encoding='utf-8')
-            write_json(directory / 'usage.json', usage)
-            if number == 0:
-                (run_dir / 'codegen_response.txt').write_text(response, encoding='utf-8')
-            guard()
-            phase = 'applying'
-            feedback = None
-            if not response_complete(response, usage):
-                record['response_status'] = usage.get('response_status') or ('empty_response' if not response.strip() else 'incomplete')
-                feedback = usage.get('response_feedback') or (
-                    'The last response was empty or truncated. Return complete file blocks; no partial files were applied.')
-            else:
-                normalized, audit = normalize_response(response)
-                audit['applied'] = False
-                record['tag_cleanup'] = audit
-                if audit['changed']:
-                    (directory / 'cleaned_response.txt').write_text(normalized, encoding='utf-8')
-                write_json(directory / 'tag_cleanup.json', audit)
-                (directory / 'tag_cleanup.txt').write_text(cleanup_report(audit), encoding='utf-8')
-                try:
-                    changes = parse_changes(normalized, current_files=files, protected_paths=protected)
-                except ResponseFormatError as error:
-                    record['response_status'] = 'format_error'
-                    feedback = str(error)
+                files = read_generated_files(run_dir, protected)
+                request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs,
+                                 'budget_round': budget_round, 'response_retry': response_retry}
+                kg_views = {}
+                if feedback_level == 3 and validation is not None:
+                    phase = 'building_kg'
+                    from provenance.evidence import request_evidence
+                    if validation['source_hash'] != record['source_hash']:
+                        raise ArtifactIntegrityError('PG validation does not match active source')
+                    evidence, kg_views, record['kg'] = request_evidence(
+                        kg_cache, run_dir, benchmark, fixed, validation, validation_round)
+                    write_json(directory / 'kg.json', evidence)
+                    guard()
+                    phase = 'preparing_input'
+                if hasattr(llm, 'runtime'):
+                    packed = fit_prompt(request_fixed, files, validation, state['rounds'],
+                                        preflight=llm.runtime.preflight, format_error=feedback,
+                                        feedback_level=feedback_level, kg_views=kg_views)
                 else:
-                    # Invalidate the published score before replacing the source directory.
-                    (run_dir / 'result.json').unlink(missing_ok=True)
-                    revision = publish_revision(run_dir, directory, changes, protected)
-                    expected_source = revision['source_hashes']
-                    record.update(revision, response_status='complete')
-                    audit['applied'] = True
+                    packed = {'prompt': build_prompt(request_fixed, files, validation, state['rounds'],
+                                                    format_error=feedback, feedback_level=feedback_level,
+                                                    kg_text=next(iter(kg_views.values()), None)),
+                              'rendered_tokens': None, 'input_budget': None, 'omissions': [],
+                              'feedback_level': feedback_level,
+                              'history_mode': 'none' if feedback_level == 0 else 'full', 'error_chars': 6000}
+                if 'kg' in record:
+                    limit = packed.setdefault('kg_limit', max(kg_views, default=0))
+                    kg = record['kg']
+                    kg['limit'] = limit
+                    kg['input_tokens'] = packed.get('kg_input_tokens') if limit else 0
+                    kg['delivery'] = ('shown' if limit else 'context_limit' if kg_views else 'no_links')
+                    print(f'  [PG] evaluation={validation_round} linked={kg["linked_items"]}/{kg["failed_items"]} '
+                          f'coverage={kg["coverage_items"]} static={kg["static_items"]} '
+                          f'feedback={kg["delivery"]} limit={limit}', flush=True)
+                prompt = packed.pop('prompt')
+                (directory / 'prompt.txt').write_text(prompt, encoding='utf-8')
+                write_json(directory / 'context.json', packed)
+                phase = 'requesting'
+                state['phase'] = phase
+                record.update(phase=phase, request_started_at=now())
+                write_json(directory / 'record.json', record)
+                write_json(run_dir / 'run.json', state)
+                print(f'  [Attempt {number}; repair {budget_round}/{max_repairs}; retry {response_retry}/{max_response_retries}] requesting code', flush=True)
+                call_started = time.monotonic()
+                try:
+                    response, usage = request_completion(llm, prompt, cache=identity['pipeline'] == 'direct')
+                finally:
+                    record['llm_seconds'] = time.monotonic() - call_started
+                record['usage'] = usage
+                (directory / 'response.txt').write_text(response, encoding='utf-8')
+                write_json(directory / 'usage.json', usage)
+                if number == 0:
+                    (run_dir / 'codegen_response.txt').write_text(response, encoding='utf-8')
+                guard()
+                phase = 'applying'
+                feedback = None
+                if not response_complete(response, usage):
+                    record['response_status'] = usage.get('response_status') or ('empty_response' if not response.strip() else 'incomplete')
+                    feedback = usage.get('response_feedback') or (
+                        'The last response was empty or truncated. Return complete file blocks; no partial files were applied.')
+                else:
+                    normalized, audit = normalize_response(response)
+                    audit['applied'] = False
+                    record['tag_cleanup'] = audit
+                    if audit['changed']:
+                        (directory / 'cleaned_response.txt').write_text(normalized, encoding='utf-8')
                     write_json(directory / 'tag_cleanup.json', audit)
                     (directory / 'tag_cleanup.txt').write_text(cleanup_report(audit), encoding='utf-8')
+                    try:
+                        changes = parse_changes(normalized, current_files=files, protected_paths=protected)
+                    except ResponseFormatError as error:
+                        record['response_status'] = 'format_error'
+                        feedback = str(error)
+                    else:
+                        # Invalidate the published score before replacing the source directory.
+                        (run_dir / 'result.json').unlink(missing_ok=True)
+                        revision = publish_revision(run_dir, directory, changes, protected)
+                        expected_source = revision['source_hashes']
+                        record.update(revision, response_status='complete')
+                        audit['applied'] = True
+                        write_json(directory / 'tag_cleanup.json', audit)
+                        (directory / 'tag_cleanup.txt').write_text(cleanup_report(audit), encoding='utf-8')
             if not (directory / 'src').exists():
                 shutil.copytree(run_dir / 'src', directory / 'src')
             current_hash = source_digest(expected_source)
@@ -245,6 +261,12 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     finally:
                         record['validation_seconds'] = time.monotonic() - validation_started
                     validation_round = number
+                    if paired and number == 0:
+                        state['initial_recheck_match'] = validation['passed'] == state['initial_baseline_passed']
+                        current = {k: v['status'] == 'pass' for k, v in validation['items'].items()}
+                        state['initial_item_recheck_match'] = current == paired.outcomes
+                        if not state['initial_item_recheck_match']:
+                            print('  [Level 2] initial outcomes changed on re-evaluation', flush=True)
                 else:
                     feedback = 'The code is unchanged from the previous evaluated version. Diagnose the unresolved failures before another repair.'
             guard()

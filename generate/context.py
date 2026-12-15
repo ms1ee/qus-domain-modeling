@@ -121,9 +121,15 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
             if chars < 6000:
                 label = 'failure_excerpts' if feedback_level == 4 else 'response_feedback'
                 omissions.append(f'{label}_{chars}_characters')
+            delta = 0
+            if kg_text:
+                # Tokenize an otherwise identical prompt with exactly the same history.
+                baseline = build_prompt(fixed, files, validation, history, format_error=format_error,
+                                        history_mode=mode, error_chars=chars, feedback_level=feedback_level)
+                delta = measured['tokens'] - preflight(baseline)['tokens']
             return {'prompt': prompt, 'rendered_tokens': measured['tokens'], 'input_budget': budget,
                     'feedback_level': feedback_level, 'history_mode': mode, 'error_chars': chars,
                     'omissions': omissions, 'runtime': measured['runtime'],
-                    **({'kg_limit': limit} if feedback_level == 3 else {})}
+                    **({'kg_limit': limit, 'kg_input_tokens': delta} if feedback_level == 3 else {})}
     raise ContextBudgetError(f'Mandatory input exceeds context budget: {measured["tokens"]} > {budget}/{context}. '
                              'PRD, interface, domain model and current code were preserved.')

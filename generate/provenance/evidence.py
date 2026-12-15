@@ -1,38 +1,24 @@
 """Per-revision PG links. Only explicitly projected evidence is sent to the model."""
 import json
 from pathlib import Path
-import re
 import time
 
 from .code_index import index_tests
 from .graph import RunGraph
 from .prd import idf, parse_items
+from telemetry import failure_category
+from .locations import interface_links
+from .relations import expand, opposed_subjects
 
-
-TOP_ITEMS = 8
-_NUM = re.compile(r"\d+(?:\.\d+)?")
-
-
-def _conflicts(linked, items_by_idx, I):
-    """Pairs of linked items sharing an informative term but stating different numbers."""
-    out = []
-    ids = [link["item"] for link in linked]
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            a, b = items_by_idx[ids[i]], items_by_idx[ids[j]]
-            shared = (set(a.terms) | set(a.ctx_terms)) & (set(b.terms) | set(b.ctx_terms))
-            informative = [w for w in shared if not w[0].isdigit() and I.get(w, 0) >= 1.0]
-            na, nb = set(_NUM.findall(a.text)), set(_NUM.findall(b.text))
-            if informative and na and nb and na != nb:
-                out.append({"a": a.idx, "b": b.idx, "shared_terms": sorted(informative)[:5],
-                            "numbers_a": sorted(na), "numbers_b": sorted(nb)})
-    return out[:3]
+TOP_ITEMS = 3
+BLOCKED = {'syntax_error', 'import_error', 'collection_error'}
 
 
 def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     """Build the team PG for a single active evaluation, including non-pass errors."""
-    items = parse_items(fixed['prd'])
-    by_idx = {it.idx: it for it in items}
+    all_items = parse_items(fixed['prd'], secondary=True)
+    items = [it for it in all_items if it.section.split('.')[0] == '2']
+    by_idx = {it.idx: it for it in all_items}
     weights = idf(items)
     tests = {}
     for prefix in ('evaluation/tests', 'evaluation'):
@@ -48,14 +34,19 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     # A pytest node can occur in several commands. Observation identity is
     # (metric, case index), while static resolution still uses the pytest node.
     calls = {}
-    g = RunGraph(run_dir, items, weights, calls, domain=domain)
+    g = RunGraph(run_dir, items, weights, calls, domain=domain, opposed=opposed_subjects(items, all_items))
     blocks = []
     for mid, metric in validation['items'].items():
         if metric['status'] == 'pass':
             continue
-        nodes = []
+        nodes, failures, categories = [], [], set()
         for index, case in enumerate(metric['cases']):
             if case['status'] == 'pass':
+                continue
+            category = failure_category(case)
+            failures.append(case)
+            categories.add(category)
+            if category in BLOCKED:
                 continue
             node = (mid, index)
             calls[node] = tests.get(case['node'], ())
@@ -63,57 +54,86 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             g.use_coverage(node, case.get('pg_lines', {}))
         strengths = g.reach(nodes)
         linked = []
-        for idx in sorted(strengths, key=lambda i: (-strengths[i], i))[:TOP_ITEMS]:
+        for idx in sorted(strengths, key=lambda i: (-strengths[i], i))[:5]:
             best = g.explain(nodes, idx, top=1)[0]
             _, node, via, _, shared = best
             linked.append({'item': idx, 'section': by_idx[idx].section, 'text': by_idx[idx].text,
                            'strength': round(strengths[idx], 3), 'via': via, 'shared_terms': shared,
+                           'lines': g.executed.get((node, via), []),
                            'basis': 'coverage' if node in g.observed else 'static'})
         paths = {'coverage': set(), 'static': set()}
         for node in nodes:
             path = paths['coverage' if node in g.observed else 'static']
             path.update(sid for sid in g.reached(node) if g.symbols[sid].kind == 'function')
+        symbols = {sid for n in nodes for sid in g.reached(n)}
+        contracts = interface_links(Path(run_dir) / 'src', fixed.get('interface'), categories, failures, symbols)
+        primary = [link['item'] for link in linked[:TOP_ITEMS]]
+        pairs, supplements = expand(primary, all_items, by_idx)
         blocks.append({'metric': mid, 'coverage': sorted(paths['coverage']),
                        'static': sorted(paths['static'] - paths['coverage']),
-                       'linked_items': linked, 'conflict_pairs': _conflicts(linked, by_idx, weights)})
+                       'categories': sorted(categories), 'interface_links': contracts,
+                       'linked_items': linked, 'supplements': supplements,
+                       'conflict_pairs': [p for p in pairs if p['relation'] not in ('related rule', 'parent rule')],
+                       'related_pairs': [p for p in pairs if p['relation'] in ('related rule', 'parent rule')]})
     return {'source_hash': validation['source_hash'], 'validation_round': validation_round,
             'domain_vocabulary': bool(g.domain), 'failing': blocks}
 
 
-def render(evidence, limit):
-    """Only project metric IDs, generated symbols and selected PRD content."""
-    lines, bullets, conflicts = [], {}, set()
-    for block in evidence['failing']:
-        links = block['linked_items'][:limit]
-        if not links:
-            continue
-        lines.append(f"Metric {block['metric']}")
-        for basis in ('coverage', 'static'):
-            functions = block[basis][:min(6, limit)]
-            if functions:
-                lines.append(f"  {basis} functions  " + ', '.join(functions))
-        for link in links:
-            idx = link['item']
-            bullets[idx] = f"§{link['section']} b{idx} {link['text']}"
-            lines.append(f"  b{idx} <- {link['via']} ({link['basis']}, {link['strength']:.3f}, "
-                         + ', '.join(link['shared_terms']) + ')')
-        visible = {link['item'] for link in links}
-        for pair in block['conflict_pairs']:
-            if {pair['a'], pair['b']} <= visible:
-                conflicts.add(tuple(sorted((pair['a'], pair['b']))))
+def _locations(lines):
     if not lines:
         return ''
-    header = ('Review these possible links to the fixed PRD when repairing code. '
-              'Strength measures shared terms. Static paths are estimates. '
-              'A numeric difference is only a possible conflict.')
-    pairs = [f'Possible numeric conflict between b{a} and b{b}' for a, b in sorted(conflicts)]
-    return '\n'.join([header, *lines, *bullets.values(), *pairs])
+    # Keep the input bounded even for long generated functions.
+    return ' ' + ','.join(f'L{n}' for n in lines[:12]) + ('…' if len(lines) > 12 else '')
+
+
+def render(evidence, limit):
+    """Expose only previously supplied inputs and paths into the generated source."""
+    groups, bullets, pairs = {}, {}, set()
+    for block in evidence['failing']:
+        rows = []
+        for contract in block['interface_links']:
+            rows.append('Interface ↔ ' + contract['file'] + ' | ' + ' | '.join(contract['declarations']))
+        links = block['linked_items'][:min(limit, TOP_ITEMS)]
+        by_path = {}
+        for link in links:
+            idx = link['item']
+            bullets[idx] = link
+            path = link['basis'] + ' ' + link['via'] + _locations(link['lines'])
+            by_path.setdefault(path, []).append(f"b{idx}")
+        for path, ids in by_path.items():
+            rows.append(f"{path} ↔ {', '.join(ids)}")
+        for basis in ('coverage', 'static'):
+            others = [f for f in block[basis] if all(f != link['via'] for link in links)]
+            if others and links:
+                rows.append(f"Other {basis} functions " + ', '.join(others[:limit]))
+        if not rows:
+            continue
+        if limit > 1:
+            for link in block['supplements']:
+                bullets[link['item']] = link
+            for pair in block['conflict_pairs'] + block['related_pairs']:
+                a, b = pair['a'], pair['b']
+                kind = pair['relation']
+                label = ('Related rule' if kind in ('related rule', 'parent rule') else
+                         'Possible conflict' if kind == 'opposing terms' else 'Possible numeric conflict')
+                pairs.add(f'{label} between b{a} and b{b} ({kind})')
+        groups.setdefault(tuple(rows), []).append(block['metric'])
+    if not groups:
+        return ''
+    lines = ['Check these candidate links against the fixed PRD and Interface. '
+             'Static paths are estimates. Conflicting statements are alternatives to check, not corrections.']
+    for rows, ids in groups.items():
+        lines.append('Metric ' + ', '.join(ids))
+        lines.extend(rows)
+    lines.extend(f"§{b['section']} b{i} {b['text']}" for i, b in bullets.items())
+    return '\n'.join([*lines, *sorted(pairs)])
+
 
 
 def feedback_views(evidence):
     """Fit at whole link boundaries, with at most one text copy of each PRD bullet."""
     views = {}
-    for limit in (TOP_ITEMS, 3, 1):
+    for limit in (TOP_ITEMS, 1):
         text = render(evidence, limit)
         if text and text not in views.values():
             views[limit] = text
@@ -134,6 +154,7 @@ def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_ro
     blocks = evidence['failing']
     metrics = {'built': built, 'seconds': elapsed, 'validation_round': validation_round,
                'source_hash': key[1], 'failed_items': len(blocks),
+               'interface_items': sum(bool(b['interface_links']) for b in blocks),
                'linked_items': sum(bool(b['linked_items']) for b in blocks),
                'coverage_items': sum(bool(b['coverage']) for b in blocks),
                'static_items': sum(bool(b['static']) for b in blocks)}
