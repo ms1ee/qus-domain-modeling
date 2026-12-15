@@ -3,7 +3,7 @@
 DEFAULT_SEED_BASE = 42
 DEFAULT_FEEDBACK_LEVEL = 1
 SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 3, 4)
-KG_POLICY = 'pg-3665973-code-repair-v2'
+KG_POLICY = 'pg-3665973-code-repair-v4'
 FEEDBACK_HELP = ('0: initial evaluation only, keeping output retries; 1: score (default); '
                  '2: score and item outcomes; 3: level 2 plus provenance for code repair; '
                  '4: detailed failures. Levels 1-4 include filtered repair history.')

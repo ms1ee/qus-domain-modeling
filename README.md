@@ -50,6 +50,8 @@ python eval/evaluate.py Claude-Haiku-5.5 vanilla10-1124
 네 수준 모두 회차별 점수·변경 파일·동일 코드 반복 이력을 전달하며, 이력에도 선택한 피드백 수준을 적용한다.
 `--feedback-level 0`은 수정 없이 최초 유효 코드만 평가하며 빈 응답·형식 오류 재요청은 유지한다.
 Level 3은 현재 미통과 항목을 생성 코드와 PRD 문장에 연결해 **코드만 수정**한다.
+현재 버전은 공개 인터페이스, PRD와 구현의 차이, 같은 실험에서 반복된 실패를 하나의 출처 그래프로
+전달한다. 근거가 충분하면 먼저 검토할 위치와 다른 해석을 제시한다. `--feedback-level 3`으로 실행한다.
 `--feedback-level 3 --initial-from auto --dry-run`으로 같은 모델·프로젝트·PRD·방식·seed의 Level 2 최초 코드가 준비됐는지 확인한다.
 `--initial-from fresh`는 새로 생성한다. 재사용한 Level 2 코드는 독립적으로 재채점하고 이전 수정 이력은 가져오지 않는다.
 기존 Level 3의 상세 오류 조건은 4로 옮겼다. 새 결과는 `kg_policy`로 구분한다.

@@ -48,7 +48,8 @@ def score(trial, benchmark):
         raise ValueError(f'Expected a finished Level 3 trial: {trial}')
     gold, deleted = targets(benchmark, trial, identity)
     row = {**identity, **{f'{name}@{k}': None for name in ('hit', 'precision', 'recall') for k in (1, 3, 5)},
-           'mrr': None, 'ranked': 0, 'flagged_targets': 0,
+           **{f'linked_hit@{k}': None for k in (1, 3, 5)},
+           'mrr': None, 'ranked': 0, 'linked_ranked': 0, 'flagged_targets': 0,
            'deleted_only': 0, 'no_target': 0, 'conflict_candidates': 0,
            'kg_input_tokens': state.get('kg_input_tokens')}
     scores = defaultdict(list)
@@ -80,9 +81,12 @@ def score(trial, benchmark):
                 continue
             ranked = [v['item'] for v in block['linked_items']]
             row['ranked'] += 1
+            row['linked_ranked'] += int(bool(ranked))
             for k in (1, 3, 5):
                 hits = len(expected.intersection(ranked[:k]))
                 scores[f'hit@{k}'].append(int(hits > 0))
+                if ranked:
+                    scores[f'linked_hit@{k}'].append(int(hits > 0))
                 scores[f'precision@{k}'].append(hits / k)
                 scores[f'recall@{k}'].append(hits / len(expected))
             # This proxy measures overlap with an edit, not whether the pair contradicts.

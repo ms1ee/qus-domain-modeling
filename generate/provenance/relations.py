@@ -36,6 +36,10 @@ def has_rate(text):
     return bool(_RATE.search(text))
 
 
+def rate_quantity(text):
+    return _signature(text)[1]
+
+
 def _first(pattern, text):
     match = pattern.search(text)
     return quantity(*match.groups()) if match else None
@@ -107,6 +111,71 @@ def opposed_subjects(items, all_items):
     return result
 
 
+def _example_rate(text):
+    """Require consecutive equal-width example bands, starting at the stated threshold."""
+    body = re.split(r'\be\.g\.|\bfor example\b', text, maxsplit=1, flags=re.I)
+    if len(body) < 2:
+        return None
+    bounds = [(quantity(a, u), quantity(b, u)) for a, b, u in _INTERVAL.findall(body[1])]
+    if len(bounds) < 2 or bounds[0][0] != _first(_THRESHOLD, body[0]):
+        return None
+    if any(hi != lo for (_, hi), (lo, _) in zip(bounds, bounds[1:])):
+        return None
+    widths = {(lo[0], hi[1] - lo[1]) for lo, hi in bounds}
+    return widths.pop() if len(widths) == 1 else None
+
+
+_POLARITIES = (('directed', 'unidirectional'), ('undirected', 'bidirectional'))
+
+
+def _direction(words):
+    if words & {'not', 'never', 'cannot', 'no'}:
+        return None
+    found = [i for i, aliases in enumerate(_POLARITIES) if words.intersection(aliases)]
+    return found[0] if len(found) == 1 else None
+
+
+def _comparisons(a, b, kind, all_items):
+    """One contextual observation per side. No votes from duplicate rules."""
+    aw, ar, at, ai, _, av = _signature(a.text)
+    bw, br, _, bi, _, bv = _signature(b.text)
+    observations = {}
+    def observe(source, side, reason):
+        if side is None:
+            return
+        match, other = ((a, b), (b, a))[side]
+        observations.setdefault(match.idx, {'source': source.idx, 'supports': match.idx,
+                                            'against': other.idx, 'reason': reason})
+
+    if kind == 'different rates':
+        for source in (a, b):
+            rate = _example_rate(source.text)
+            if rate in (ar, br):
+                observe(source, (ar, br).index(rate), 'example range widths')
+    directions = (_direction(aw), _direction(bw))
+    for candidate in all_items:
+        if candidate.idx in (a.idx, b.idx) or len(observations) == 2:
+            continue
+        cw, cr, ct, ci, cn, cv = _signature(candidate.text)
+        if cw & {'not', 'never', 'cannot', 'no'}:
+            continue
+        if kind == 'opposing terms' and set(directions) == {0, 1}:
+            direction = _direction(cw)
+            shared = cv & (av | bv) - {'direct', 'directed', 'undirect', 'undirected',
+                                      'bidirectional', 'unidirectional', 'only', 'each'}
+            if direction is not None and shared and any(not w[0].isdigit() for w in shared):
+                observe(candidate, directions.index(direction), 'direction terminology')
+        elif kind == 'different rates' and at and ct == at and cr in (ar, br):
+            if (cv & av & bv) - {'additional', 'increment', 'every', 'over', 'above'} - cn:
+                if cw != aw and cw != bw:
+                    observe(candidate, (ar, br).index(cr), 'same threshold and rate')
+        elif kind == 'different bounds' and ci and (cv & (av | bv)) - cn:
+            matching = [bool(set(ci) & (set(own) - set(other))) for own, other in ((ai, bi), (bi, ai))]
+            if sum(matching) == 1 and cw != aw and cw != bw:
+                observe(candidate, matching.index(True), 'matching interval')
+    return list(observations.values())
+
+
 def expand(primary, all_items, by_idx, limit=2):
     """Rank chapter 2 first. Attach up to two contextual links per metric from anywhere."""
     pairs, secondary = [], {}
@@ -119,7 +188,7 @@ def expand(primary, all_items, by_idx, limit=2):
                 pairs.append({'a': idx, 'b': a.parent, 'relation': 'parent rule'})
         for b in all_items:
             key = tuple(sorted((idx, b.idx)))
-            if idx == b.idx or key in seen:
+            if idx == b.idx or key in seen or a.text.casefold() == b.text.casefold():
                 continue
             seen.add(key)
             kind = relation(a, b)
@@ -137,7 +206,10 @@ def expand(primary, all_items, by_idx, limit=2):
         if len(selected) == limit:
             break
     for p in selected:
-        if p['b'] not in primary:
-            b = by_idx[p['b']]
-            secondary[b.idx] = {'item': b.idx, 'section': b.section, 'text': b.text}
+        if p['relation'] in ('different rates', 'opposing terms', 'different bounds'):
+            p['context'] = _comparisons(by_idx[p['a']], by_idx[p['b']], p['relation'], all_items)
+        for idx in [p['b'], *(entry['source'] for entry in p.get('context', []))]:
+            if idx not in primary:
+                b = by_idx[idx]
+                secondary[b.idx] = {'item': b.idx, 'section': b.section, 'text': b.text}
     return selected, list(secondary.values())

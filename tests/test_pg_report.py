@@ -44,3 +44,28 @@ def test_offline_ranking_separates_deletions_and_only_counts_new_graphs(tmp_path
     assert row['item_repair_rate'] == .5
     assert row['precision@1'] == 0 and row['recall@5'] == 1
     assert row['flagged_targets'] == 0
+
+
+def test_linked_only_hits_have_a_separate_denominator(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parents[1] / 'eval'))
+    from provenance_report import score
+    directory = tmp_path / '44'
+    directory.mkdir()
+    text = '## 2. Functions\n- Changed\n'
+    (directory / 'consistent_defect_PRD.md').write_text(text)
+    (directory / 'consistent_defect_log.json').write_text(json.dumps({'edits': [
+        {'section': '2', 'bullet': 1, 'modified': '- Changed', 'target_metrics':['a','b']}]}))
+    (tmp_path / 'inputs.json').write_text(json.dumps({'prd': text}))
+    d = tmp_path / 'rounds/001'
+    d.mkdir(parents=True)
+    meta = {'validation_round':0, 'source_hash':'initial', 'built':True}
+    (tmp_path / 'run.json').write_text(json.dumps({'identity': {'task':'44', 'prd':'consistent_defect',
+        'feedback_level':3}, 'status':'repair_limit', 'rounds':[{'active_source_hash':'initial'},
+        {'round':1, 'kg':meta, 'evaluation_executed':False}]}))
+    (d/'kg.json').write_text(json.dumps({**meta, 'failing':[
+        {'metric':'a', 'conflict_pairs':[], 'linked_items':[{'item':1}]},
+        {'metric':'b', 'conflict_pairs':[], 'linked_items':[]}]}))
+    stats = score(tmp_path, tmp_path)
+    assert stats['ranked'] == 2 and stats['linked_ranked'] == 1
+    for k in (1, 3, 5):
+        assert stats[f'hit@{k}'] == .5 and stats[f'linked_hit@{k}'] == 1

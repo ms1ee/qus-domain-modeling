@@ -6,12 +6,12 @@ import time
 from .code_index import index_tests
 from .graph import RunGraph
 from .prd import idf, parse_items
-from telemetry import failure_category
+from telemetry import BLOCKED, failure_category
 from .locations import interface_links
+from .patterns import attach_history, history_lines
 from .relations import expand, opposed_subjects
-
-TOP_ITEMS = 3
-BLOCKED = {'syntax_error', 'import_error', 'collection_error'}
+from .implementation import SourceIndex
+from .review import TOP_ITEMS, displayed, grouped, inspect, review_lines, set_streaks
 
 
 def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
@@ -35,12 +35,14 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     # (metric, case index), while static resolution still uses the pytest node.
     calls = {}
     g = RunGraph(run_dir, items, weights, calls, domain=domain, opposed=opposed_subjects(items, all_items))
+    index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'))
     blocks = []
+    review_items = {}
     for mid, metric in validation['items'].items():
         if metric['status'] == 'pass':
             continue
         nodes, failures, categories = [], [], set()
-        for index, case in enumerate(metric['cases']):
+        for case_number, case in enumerate(metric['cases']):
             if case['status'] == 'pass':
                 continue
             category = failure_category(case)
@@ -48,7 +50,7 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             categories.add(category)
             if category in BLOCKED:
                 continue
-            node = (mid, index)
+            node = (mid, case_number)
             calls[node] = tests.get(case['node'], ())
             nodes.append(node)
             g.use_coverage(node, case.get('pg_lines', {}))
@@ -75,7 +77,16 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
                        'linked_items': linked, 'supplements': supplements,
                        'conflict_pairs': [p for p in pairs if p['relation'] not in ('related rule', 'parent rule')],
                        'related_pairs': [p for p in pairs if p['relation'] in ('related rule', 'parent rule')]})
+        hits = {sid: {line for node in nodes for line in g.executed.get((node, sid), ())}
+                for sid in paths['coverage']}
+        block = blocks[-1]
+        block['reviews'] = inspect(block, index, hits, by_idx, fixed.get('interface'))
+        for check in block['reviews']:
+            for idx in check['refs']:
+                it = by_idx[idx]
+                review_items[idx] = {'item': idx, 'section': it.section, 'text': it.text}
     return {'source_hash': validation['source_hash'], 'validation_round': validation_round,
+            'function_hashes': index.hashes, 'review_items': list(review_items.values()),
             'domain_vocabulary': bool(g.domain), 'failing': blocks}
 
 
@@ -86,14 +97,45 @@ def _locations(lines):
     return ' ' + ','.join(f'L{n}' for n in lines[:12]) + ('…' if len(lines) > 12 else '')
 
 
+def _priority(block):
+    if BLOCKED.intersection(block['categories']):
+        return 1
+    if any(c.get('findings') for c in block['interface_links']):
+        return 2
+    if 'runtime_error' in block['categories']:
+        return 3
+    return 4 if block['conflict_pairs'] else 5
+
+
+def exposure(evidence, limit):
+    """Count what fits in the actual prompt, including interface-only cases."""
+    count, files = 0, set()
+    if limit:
+        for block in evidence['failing']:
+            links, others = displayed(block, limit)
+            if links or block['interface_links']:
+                count += 1
+            files.update(c['file'] for c in block['interface_links'])
+            files.update(link['via'].partition('::')[0] for link in links)
+            files.update(f.partition('::')[0] for group in others.values() for f in group)
+            if limit > 1:
+                files.update(c['via'].partition('::')[0] for c in block.get('reviews', []))
+    return count, sorted('src/' + name for name in files)
+
+
 def render(evidence, limit):
     """Expose only previously supplied inputs and paths into the generated source."""
     groups, bullets, pairs = {}, {}, set()
+    checks = {}
     for block in evidence['failing']:
         rows = []
+        priority = _priority(block)
         for contract in block['interface_links']:
             rows.append('Interface ↔ ' + contract['file'] + ' | ' + ' | '.join(contract['declarations']))
-        links = block['linked_items'][:min(limit, TOP_ITEMS)]
+            for finding in contract.get('findings', []):
+                check = f"{contract['file']} L{finding['line']} — {finding['detail']}"
+                checks.setdefault((priority, check), []).append(block['metric'])
+        links, others = displayed(block, limit)
         by_path = {}
         for link in links:
             idx = link['item']
@@ -102,31 +144,50 @@ def render(evidence, limit):
             by_path.setdefault(path, []).append(f"b{idx}")
         for path, ids in by_path.items():
             rows.append(f"{path} ↔ {', '.join(ids)}")
-        for basis in ('coverage', 'static'):
-            others = [f for f in block[basis] if all(f != link['via'] for link in links)]
-            if others and links:
-                rows.append(f"Other {basis} functions " + ', '.join(others[:limit]))
+        for basis, extra in others.items():
+            rows.append(f"Other {basis} functions " + ', '.join(extra))
         if not rows:
             continue
         if limit > 1:
             for link in block['supplements']:
                 bullets[link['item']] = link
             for pair in block['conflict_pairs'] + block['related_pairs']:
-                a, b = pair['a'], pair['b']
+                a, b = sorted((pair['a'], pair['b']))
                 kind = pair['relation']
                 label = ('Related rule' if kind in ('related rule', 'parent rule') else
                          'Possible conflict' if kind == 'opposing terms' else 'Possible numeric conflict')
                 pairs.add(f'{label} between b{a} and b{b} ({kind})')
-        groups.setdefault(tuple(rows), []).append(block['metric'])
+                for clue in pair.get('context', []):
+                    pairs.add(f"Context from {clue['reason']} in b{clue['source']} supports b{clue['supports']} "
+                              f"against b{clue['against']}'s stated rule (check consistency)")
+        groups.setdefault((priority, tuple(rows)), []).append(block['metric'])
     if not groups:
         return ''
     lines = ['Check these candidate links against the fixed PRD and Interface. '
              'Static paths are estimates. Conflicting statements are alternatives to check, not corrections.']
-    for rows, ids in groups.items():
-        lines.append('Metric ' + ', '.join(ids))
+    def order(entry):
+        return entry[0][0], -len(entry[1])
+
+    if checks:
+        lines.append('Check shared implementation issues first. Preserve passing behavior. '
+                     'The associations below are candidates, not proven causes.')
+    for i, ((priority, check), ids) in enumerate(sorted(checks.items(), key=order)):
+        prefix = 'Review first | ' if not i and limit > 1 else ''
+        lines.append(f"{prefix}Priority {priority} | {len(ids)} metric{'s' if len(ids) > 1 else ''} "
+                     f"({', '.join(ids)}) | {check}")
+    implementation = []
+    if limit > 1:
+        for row in evidence.get('review_items', []):
+            bullets.setdefault(row['item'], row)
+        implementation = review_lines(evidence, focus=not checks)
+        lines.extend(implementation)
+    for i, ((priority, rows), ids) in enumerate(sorted(groups.items(), key=order)):
+        prefix = 'Review first | ' if limit > 1 and not (i or checks or implementation) else ''
+        lines.append(f'{prefix}Priority {priority} | Metric ' + ', '.join(ids))
         lines.extend(rows)
     lines.extend(f"§{b['section']} b{i} {b['text']}" for i, b in bullets.items())
-    return '\n'.join([*lines, *sorted(pairs)])
+    prior = history_lines(evidence['failing']) if limit > 1 else []
+    return '\n'.join([*lines, *sorted(pairs), *prior])
 
 
 
@@ -148,12 +209,24 @@ def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_ro
     if built:
         start = time.monotonic()
         evidence = build_evidence(run_dir, benchmark, fixed, validation, validation_round)
+        set_streaks(evidence, next(reversed(cache.values()))[0] if cache else None)
+        attach_history(evidence, Path(run_dir) / 'src', (graph for graph, _ in cache.values()))
         cache[key] = evidence, feedback_views(evidence)
         elapsed = time.monotonic() - start
+    elif key != next(reversed(cache)):
+        # A rollback reactivates an older graph. Only that graph should extend
+        # the next consecutive streak. Reuse it without counting a new event.
+        cache[key] = cache.pop(key)
     evidence, views = cache[key]
     blocks = evidence['failing']
+    mismatches = {(c['file'], f['line'], f['detail']) for block in blocks
+                  for c in block['interface_links'] for f in c.get('findings', []) if f['kind'] != 'syntax'}
     metrics = {'built': built, 'seconds': elapsed, 'validation_round': validation_round,
                'source_hash': key[1], 'failed_items': len(blocks),
+               'interface_mismatches': len(mismatches),
+               'behavior_candidates': len(grouped(evidence)),
+               'comparable_items': sum(b['comparable'] for b in blocks),
+               'repeated_items': sum(bool(b['history']) for b in blocks),
                'interface_items': sum(bool(b['interface_links']) for b in blocks),
                'linked_items': sum(bool(b['linked_items']) for b in blocks),
                'coverage_items': sum(bool(b['coverage']) for b in blocks),

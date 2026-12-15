@@ -84,8 +84,56 @@ def failure_counts(items):
     return dict(counts)
 
 
+BLOCKED = frozenset({'syntax_error', 'import_error', 'collection_error'})
+
+
+def kg_evaluation(previous, current, record):
+    """Measure an actual candidate evaluation against its active parent, before rollback."""
+    cases = [c for v in current['items'].values() for c in v['cases']]
+    counts = {'test_commands': len(cases),
+              'blocked_tests': sum(failure_category(c) in BLOCKED for c in cases)}
+    if previous is None:
+        return counts
+    files = set(record['kg']['shown_files'])
+    counts.update(guided_evaluations=int(bool(files)),
+                  evidence_changes=int(bool(files.intersection(record['changed_paths']))))
+    counts = Counter(counts)
+    for metric, old in previous['items'].items():
+        new = current['items'][metric]
+        if old['status'] == 'pass':
+            counts['previous_passes'] += 1
+            counts['regressions'] += int(new['status'] != 'pass')
+        else:
+            counts['previous_failures'] += 1
+            counts['item_repairs'] += int(new['status'] == 'pass')
+            counts['persistent_failures'] += int(new['status'] != 'pass')
+        if any(failure_category(c) in BLOCKED for c in old['cases']):
+            counts['previous_blockers'] += 1
+            counts['resolved_blockers'] += int(all(c['status'] in ('pass', 'fail') and
+                failure_category(c) not in BLOCKED for c in new['cases']))
+    return dict(counts)
+
+
+_KG_RATES = {
+    'blocked_test_rate': ('blocked_tests', 'test_commands'),
+    'blocker_resolution_rate': ('resolved_blockers', 'previous_blockers'),
+    'evidence_coverage': ('shown_items', 'requested_items'),
+    'evidence_change_rate': ('evidence_changes', 'guided_evaluations'),
+    'repeated_failure_rate': ('repeated_items', 'comparable_items'),
+    'item_repair_rate': ('item_repairs', 'previous_failures'),
+    'regression_rate': ('regressions', 'previous_passes'),
+    'function_change_rate': ('function_changes', 'function_comparisons'),
+    'pattern_change_rate': ('pattern_changes', 'pattern_comparisons'),
+    'mismatch_resolution_rate': ('mismatch_resolutions', 'mismatch_comparisons'),
+    'alternative_adoption_rate': ('alternative_adoptions', 'alternative_offers'),
+    'persistent_failure_rate': ('persistent_failures', 'previous_failures'),
+}
+_KG_COUNTS = tuple(dict.fromkeys(field for pair in _KG_RATES.values() for field in pair)) + (
+    'pattern_unknowns', 'behavior_candidates')
 KG_FIELDS = ('kg_build_count', 'kg_seconds', 'kg_failed_items', 'kg_linked_items', 'kg_coverage_items',
-             'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate', 'kg_input_tokens', 'kg_interface_items')
+             'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate', 'kg_input_tokens',
+             'kg_interface_items', 'kg_interface_mismatch_count') + tuple(
+                 'kg_' + key for key in (*_KG_COUNTS, *_KG_RATES))
 
 
 def kg_totals(records):
@@ -94,7 +142,19 @@ def kg_totals(records):
     builds = [r['kg'] for r in entries if r['kg']['built']]
     requests = [r['kg'] for r in entries if r.get('request_started_at')]
     shown = sum(bool(row.get('limit')) for row in requests)
+    counts = Counter()
+    for record in records:
+        counts.update(record.get('kg_evaluation', {}))
+    counts.update(behavior_candidates=sum(row.get('behavior_candidates', 0) for row in builds),
+                  shown_items=sum(row.get('shown_items', 0) for row in requests),
+                  requested_items=sum(row['failed_items'] for row in requests),
+                  repeated_items=sum(row.get('repeated_items', 0) for row in builds),
+                  comparable_items=sum(row.get('comparable_items', 0) for row in builds))
     return {'kg_build_count': len(builds),
+            'kg_interface_mismatch_count': sum(row.get('interface_mismatches', 0) for row in builds),
+            **{'kg_' + key: counts[key] for key in _KG_COUNTS},
+            **{'kg_' + key: counts[n] / counts[d] if counts[d] else None
+               for key, (n, d) in _KG_RATES.items()},
             **{'kg_' + name: sum(row[name] for row in builds)
                for name in ('seconds', 'failed_items', 'linked_items', 'coverage_items', 'static_items')},
             'kg_input_tokens': (sum(r['input_tokens'] for r in requests)

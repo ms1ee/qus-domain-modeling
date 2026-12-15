@@ -17,7 +17,7 @@ from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report
 from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level, effective_max_repairs
-from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, kg_totals, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
+from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, kg_totals, kg_evaluation, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
                        validate_response_retries, usage_totals, execution_counts)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
@@ -164,7 +164,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 kg_views = {}
                 if feedback_level == 3 and validation is not None:
                     phase = 'building_kg'
-                    from provenance.evidence import request_evidence
+                    from provenance.evidence import exposure, request_evidence
                     if validation['source_hash'] != record['source_hash']:
                         raise ArtifactIntegrityError('PG validation does not match active source')
                     evidence, kg_views, record['kg'] = request_evidence(
@@ -187,6 +187,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     limit = packed.setdefault('kg_limit', max(kg_views, default=0))
                     kg = record['kg']
                     kg['limit'] = limit
+                    kg['shown_items'], kg['shown_files'] = exposure(evidence, limit)
                     kg['input_tokens'] = packed.get('kg_input_tokens') if limit else 0
                     kg['delivery'] = ('shown' if limit else 'context_limit' if kg_views else 'no_links')
                     print(f'  [PG] evaluation={validation_round} linked={kg["linked_items"]}/{kg["failed_items"]} '
@@ -249,6 +250,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             if record['response_status'] == 'complete':
                 if validation is None or validation['source_hash'] != current_hash:
                     # A new revision cannot inherit the previous revision's test score.
+                    previous = validation
                     validation, validation_round = None, None
                     record.update(validation=None, validation_round=None)
                     phase = 'evaluating'
@@ -261,6 +263,18 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     finally:
                         record['validation_seconds'] = time.monotonic() - validation_started
                     validation_round = number
+                    if feedback_level == 3:
+                        record['kg_evaluation'] = kg_evaluation(previous, validation, record)
+                        if previous is not None:
+                            from provenance.review import compare_revision
+                            counts, effect = compare_revision(evidence, limit, run_dir / 'src', fixed.get('interface'))
+                            record['kg_evaluation'].update(counts)
+                            for name, prior, new in (('improved', False, True), ('regressed', True, False),
+                                                     ('persistent', False, False)):
+                                effect[name] = [mid for mid, item in previous['items'].items()
+                                                if (item['status'] == 'pass') == prior
+                                                and (validation['items'][mid]['status'] == 'pass') == new]
+                            record['kg_effect'] = effect
                     if paired and number == 0:
                         state['initial_recheck_match'] = validation['passed'] == state['initial_baseline_passed']
                         current = {k: v['status'] == 'pass' for k, v in validation['items'].items()}
