@@ -10,7 +10,7 @@ import hashlib
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.insert(0, os.path.join(ROOT_DIR, 'generate'))
 from artifacts import ArtifactIntegrityError, snapshot_hashes, source_digest, write_json
-from telemetry import COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
+from telemetry import KG_FIELDS, COUNTER_FIELDS, USAGE_FIELDS, TERMINAL_RESULTS, failure_counts
 
 
 class EvaluationInfrastructureError(RuntimeError):
@@ -108,7 +108,7 @@ def ensure_test_runner():
     _check_pytest(sys.executable)
 
 
-def run_case(workspace, test_command, report_dir):
+def run_case(workspace, test_command, report_dir, *, trace=False):
     ensure_test_runner()
     try:
         args = shlex.split(test_command)
@@ -124,6 +124,15 @@ def run_case(workspace, test_command, report_dir):
     cmd = [sys.executable, '-m', 'pytest'] + args[1:] + [
         '-q', '-rs', '-p', 'no:cacheprovider', '--junitxml', str(junit)]
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    if trace:
+        # Same isolated command and JUnit verdict. No second execution for PG.
+        from provenance.coverage_run import read_lines
+        database = report_dir / '.coverage'
+        database.unlink(missing_ok=True)
+        env['COVERAGE_FILE'] = str(database)
+        if env.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD'):
+            cmd.extend(['-p', 'pytest_cov.plugin'])
+        cmd.extend(['--cov=src', '--cov-context=test', '--cov-report='])
     start = time.monotonic()
     timed_out = False
     try:
@@ -147,6 +156,14 @@ def run_case(workspace, test_command, report_dir):
     case = {'node': shlex.join(args[1:]), 'command': test_command, 'status': status,
             'duration': duration, 'returncode': child.returncode,
             'stdout_path': str(stdout), 'stderr_path': str(stderr), 'junit_path': str(junit)}
+    if trace:
+        try:
+            # Pytest also uses exit 4 for collection errors in generated modules.
+            if child.returncode == 4 and b'unrecognized arguments: --cov' in stderr.read_bytes()[:4096]:
+                raise EvaluationInfrastructureError(f'pytest argument error during PG tracing. See {stderr}')
+            case['pg_lines'], case['pg_trace'] = read_lines(database, Path(workspace).resolve() / 'src')
+        finally:
+            database.unlink(missing_ok=True)
     if status != 'pass':
         # Full output stays on disk; failure feedback retains the useful tail.
         def tail(path):
@@ -208,7 +225,8 @@ def evaluate_snapshot(run_dir: Path, identity: dict, report_dir: Path) -> dict:
                     cases = []
                     for number, test_command in enumerate(commands):
                         cases.append(run_case(workspace, test_command,
-                                              report_dir / f'{index:03d}-{number:02d}'))
+                                              report_dir / f'{index:03d}-{number:02d}',
+                                              trace=identity.get('feedback_level') == 3))
                         check_integrity()
                     failed = [c['status'] for c in cases if c['status'] != 'pass']
                     result['items'][metric] = {'status': failed[0] if failed else 'pass', 'cases': cases}
@@ -237,7 +255,7 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'source_hash', 'llm_seconds', 'validation_seconds', 'elapsed_seconds',
                   'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens',
                   'http_attempts', 'retries', 'error']
-SUMMARY_FIELDS += list(COUNTER_FIELDS) + USAGE_FIELDS + [
+SUMMARY_FIELDS += list(COUNTER_FIELDS) + USAGE_FIELDS + ['kg_policy', *KG_FIELDS,
     'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
 
 
@@ -322,16 +340,18 @@ def summarize(outdir, results):
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'))].append(r)
+        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), r.get('kg_policy'))].append(r)
     measured = {k: [r for r in v if r.get('passed') is not None and r.get('total')] for k, v in groups.items()}
     rate = {k: sum(r['passed'] / r['total'] for r in v) / len(v) for k, v in measured.items() if v}
-    for key in sorted(groups, key=lambda key: (*key[:3], str(key[3]))):
-        task, prd, pipeline, feedback_level = key
+    for key in sorted(groups, key=lambda key: (*key[:3], str(key[3:]))):
+        task, prd, pipeline, feedback_level, kg_policy = key
         runs = groups[key]
         score = f'{rate[key] * 100:.1f}%' if key in rate else 'unmeasured'
         level = feedback_level if feedback_level is not None else 'unknown'
         line = f'{task} {prd} {pipeline} feedback={level}: {score} ({len(measured[key])}/{len(runs)} measured iters)'
-        base = (task, "vanilla", pipeline, feedback_level)
+        if kg_policy:
+            line += f' kg_policy={kg_policy}'
+        base = (task, "vanilla", pipeline, feedback_level, kg_policy)
         if prd != "vanilla" and base in rate and key in rate:
             line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
         print(line)

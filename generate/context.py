@@ -1,5 +1,6 @@
 """Reconstruct a single request from authoritative current artifacts."""
 import json
+from itertools import product
 
 from prompt import STATE_CODE_RULES
 from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level
@@ -26,7 +27,7 @@ def _validation_view(validation, limit, level):
     view = {key: validation.get(key) for key in ('passed', 'total')}
     if level == 1:
         return view
-    if level == 2:
+    if level in (2, 3):
         view['items'] = {metric: {'status': 'pass' if item['status'] == 'pass' else 'fail'}
                          for metric, item in validation.get('items', {}).items()}
         return view
@@ -56,7 +57,7 @@ def _history_view(history, mode, feedback_level):
                 'repeat_of_round', 'validation_round', 'budget_round', 'counts_as_repair',
                 'response_retry', 'rollback_to_round', 'active_passed', 'active_validation_round')
         row = {key: item.get(key) for key in keys}
-        if feedback_level == 2:
+        if feedback_level in (2, 3):
             # History must not reveal error/skip/timeout details hidden by level 2.
             row['failed_items'] = {metric: 'fail' for metric in (item.get('failed_items') or {})}
         elif feedback_level == 4:
@@ -69,7 +70,7 @@ def _history_view(history, mode, feedback_level):
 
 def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, history: list[dict], *,
                  format_error: str | None = None, history_mode='full', error_chars=6000,
-                 feedback_level=DEFAULT_FEEDBACK_LEVEL) -> str:
+                 feedback_level=DEFAULT_FEEDBACK_LEVEL, kg_text=None) -> str:
     validate_feedback_level(feedback_level)
     sections = [STATE_CODE_RULES,
                 f'Code request round {fixed.get("round", 0)}; repair limit {fixed.get("max_repairs", 10)}.',
@@ -85,6 +86,8 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
         f'<file path="{path}">\n{files[path]}\n</file>' for path in sorted(files)) + '\n</CurrentCode>')
     sections.append('<LatestValidation>\n' + json.dumps(_validation_view(validation, error_chars, feedback_level),
                                                        ensure_ascii=False, indent=2) + '\n</LatestValidation>')
+    if feedback_level == 3 and validation and kg_text:
+        sections.append('<Provenance>\n' + kg_text + '\n</Provenance>')
     if format_error:
         sections.append('<ResponseFeedback>\n' + _excerpt(format_error, error_chars) + '\n</ResponseFeedback>')
     sections.append('<RepairHistory>\n' + json.dumps(_history_view(history, history_mode, feedback_level),
@@ -93,19 +96,24 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
 
 
 def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[dict], *, preflight,
-               format_error: str | None = None, feedback_level=DEFAULT_FEEDBACK_LEVEL) -> dict:
+               format_error: str | None = None, feedback_level=DEFAULT_FEEDBACK_LEVEL, kg_views=None) -> dict:
     validate_feedback_level(feedback_level)
     policies = [('none', 6000)] if feedback_level == 0 else [('full', 6000), ('recent', 6000), ('none', 6000)]
     if feedback_level == 4 or format_error:
         policies.extend([('none', 1500), ('none', 400)])
-    for mode, chars in policies:
+    # Preserve the level-2 history and code budget. Reduce optional evidence first.
+    views = kg_views if feedback_level == 3 and validation and kg_views else {}
+    options = [*views.items(), (0, '')]
+    for (mode, chars), (limit, kg_text) in product(policies, options):
         prompt = build_prompt(fixed, files, validation, history, format_error=format_error,
-                              history_mode=mode, error_chars=chars, feedback_level=feedback_level)
+                              history_mode=mode, error_chars=chars, feedback_level=feedback_level, kg_text=kg_text)
         measured = preflight(prompt)
         context = measured['runtime']['context_length']
         budget = context - fixed.get('output_reserve_tokens', 8192) - fixed.get('template_margin_tokens', 1024)
         if measured['tokens'] <= budget:
             omissions = []
+            if views and limit < max(views):
+                omissions.append('kg_reduced' if limit else 'kg_omitted')
             if feedback_level != 0 and mode != 'full':
                 omissions.append('older_history')
             if feedback_level != 0 and mode == 'none':
@@ -115,6 +123,7 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
                 omissions.append(f'{label}_{chars}_characters')
             return {'prompt': prompt, 'rendered_tokens': measured['tokens'], 'input_budget': budget,
                     'feedback_level': feedback_level, 'history_mode': mode, 'error_chars': chars,
-                    'omissions': omissions, 'runtime': measured['runtime']}
+                    'omissions': omissions, 'runtime': measured['runtime'],
+                    **({'kg_limit': limit} if feedback_level == 3 else {})}
     raise ContextBudgetError(f'Mandatory input exceeds context budget: {measured["tokens"]} > {budget}/{context}. '
                              'PRD, interface, domain model and current code were preserved.')

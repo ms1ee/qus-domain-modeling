@@ -16,7 +16,7 @@ from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report
 from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level, effective_max_repairs
-from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
+from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, kg_totals, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
                        validate_response_retries, usage_totals, execution_counts)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
@@ -51,6 +51,8 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
         usages.insert(0, state.get('modeling_usage') or {})
     state.update(usage_totals(usages))
     state.update(execution_counts(entries, 'modeling_seconds' in state))
+    kg = kg_totals(entries) if state['identity'].get('feedback_level') == 3 else {}
+    state.update(kg)
     state['failure_counts'] = validation.get('failure_counts', {}) if validation else None
     failures = Counter()
     for entry in entries:
@@ -66,12 +68,13 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
              'totals': {key: state[key] for key in ('input_tokens', 'output_tokens', 'reasoning_tokens',
                                                    'cache_read_tokens', 'http_attempts', 'retries',
                                                    'llm_seconds', 'validation_seconds', *USAGE_FIELDS, *COUNTER_FIELDS)}}
+    usage['totals'].update(kg)
     if state.get('modeling_usage') is not None:
         usage['modeling'] = state['modeling_usage']
     write_json(run_dir / 'usage.json', usage)
     result_path = run_dir / 'result.json'
     if validation:
-        result = {**validation, **{key: state[key] for key in ('status', 'repairs_used', 'first_pass_round',
+        result = {**validation, **kg, **{key: state[key] for key in ('status', 'repairs_used', 'first_pass_round',
                   'initial_passed', 'best_passed', 'final_passed', 'initial_round', 'best_round', 'final_round',
                   'llm_seconds', 'validation_seconds', 'input_tokens', 'output_tokens', 'reasoning_tokens',
                   'http_attempts', 'retries', *USAGE_FIELDS, *COUNTER_FIELDS,
@@ -97,6 +100,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
         settings=getattr(llm, 'settings', {}), max_response_retries=max_response_retries)
     protected = set(fixed.get('provided_files', {}))
     validation, validation_round, feedback = None, None, None
+    kg_cache = {}
     expected_source = {}
     expected_inputs = state['input_hashes']['benchmark']
     record = None
@@ -142,16 +146,36 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             files = read_generated_files(run_dir, protected)
             request_fixed = {**fixed, 'round': number, 'max_repairs': max_repairs,
                              'budget_round': budget_round, 'response_retry': response_retry}
+            kg_views = {}
+            if feedback_level == 3 and validation is not None:
+                phase = 'building_kg'
+                from provenance.evidence import request_evidence
+                if validation['source_hash'] != record['source_hash']:
+                    raise ArtifactIntegrityError('PG validation does not match active source')
+                evidence, kg_views, record['kg'] = request_evidence(
+                    kg_cache, run_dir, benchmark, fixed, validation, validation_round)
+                write_json(directory / 'kg.json', evidence)
+                guard()
+                phase = 'preparing_input'
             if hasattr(llm, 'runtime'):
                 packed = fit_prompt(request_fixed, files, validation, state['rounds'],
                                     preflight=llm.runtime.preflight, format_error=feedback,
-                                    feedback_level=feedback_level)
+                                    feedback_level=feedback_level, kg_views=kg_views)
             else:
                 packed = {'prompt': build_prompt(request_fixed, files, validation, state['rounds'],
-                                                format_error=feedback, feedback_level=feedback_level),
+                                                format_error=feedback, feedback_level=feedback_level,
+                                                kg_text=next(iter(kg_views.values()), None)),
                           'rendered_tokens': None, 'input_budget': None, 'omissions': [],
                           'feedback_level': feedback_level,
                           'history_mode': 'none' if feedback_level == 0 else 'full', 'error_chars': 6000}
+            if 'kg' in record:
+                limit = packed.setdefault('kg_limit', max(kg_views, default=0))
+                kg = record['kg']
+                kg['limit'] = limit
+                kg['delivery'] = ('shown' if limit else 'context_limit' if kg_views else 'no_links')
+                print(f'  [PG] evaluation={validation_round} linked={kg["linked_items"]}/{kg["failed_items"]} '
+                      f'coverage={kg["coverage_items"]} static={kg["static_items"]} '
+                      f'feedback={kg["delivery"]} limit={limit}', flush=True)
             prompt = packed.pop('prompt')
             (directory / 'prompt.txt').write_text(prompt, encoding='utf-8')
             write_json(directory / 'context.json', packed)

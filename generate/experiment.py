@@ -2,17 +2,18 @@
 
 DEFAULT_SEED_BASE = 42
 DEFAULT_FEEDBACK_LEVEL = 1
-SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 4)
+SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 3, 4)
+KG_POLICY = 'pg-3665973-code-repair-v1'
+FEEDBACK_HELP = ('0: initial evaluation only, keeping output retries; 1: score (default); '
+                 '2: score and item outcomes; 3: level 2 plus provenance for code repair; '
+                 '4: detailed failures. Levels 1-4 include filtered repair history.')
 # llama.cpp reserves UINT32_MAX for a fresh random seed, not a fixed seed.
 MAX_SEED = 2**32 - 2
 
 
 def validate_feedback_level(level):
-    if type(level) is int and level == 3:
-        raise ValueError('feedback_level 3 is reserved for Level 2 + KG and is not implemented yet; '
-                         'use 4 for detailed failures')
     if type(level) is not int or level not in SUPPORTED_FEEDBACK_LEVELS:
-        raise ValueError('feedback_level must be 0, 1, 2, or 4 (3 is reserved for Level 2 + KG)')
+        raise ValueError('feedback_level must be 0, 1, 2, 3, or 4')
     return level
 
 

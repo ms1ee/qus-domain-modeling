@@ -82,3 +82,20 @@ def failure_counts(items):
         category = next((x for x in priority if x in categories), 'other_failure')
         counts[category] += 1
     return dict(counts)
+
+
+KG_FIELDS = ('kg_build_count', 'kg_seconds', 'kg_failed_items', 'kg_linked_items', 'kg_coverage_items',
+             'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate')
+
+
+def kg_totals(records):
+    """Compute item counts per graph build and exposure per submitted repair request."""
+    entries = [r for r in records if r.get('kg')]
+    builds = [r['kg'] for r in entries if r['kg']['built']]
+    requests = [r['kg'] for r in entries if r.get('request_started_at')]
+    shown = sum(bool(row.get('limit')) for row in requests)
+    return {'kg_build_count': len(builds),
+            **{'kg_' + name: sum(row[name] for row in builds)
+               for name in ('seconds', 'failed_items', 'linked_items', 'coverage_items', 'static_items')},
+            'kg_request_count': len(requests), 'kg_feedback_count': shown,
+            'kg_feedback_rate': shown / len(requests) if requests else None}

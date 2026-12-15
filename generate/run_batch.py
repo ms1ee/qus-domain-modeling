@@ -23,6 +23,7 @@ from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
+                        FEEDBACK_HELP, KG_POLICY,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 
@@ -172,6 +173,10 @@ def execute(plan):
     plan['max_repairs'] = effective_max_repairs(plan.get('max_repairs', 10), plan['feedback_level'])
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     validate_prd_inputs(plan)
+    if plan['feedback_level'] == 3:
+        from provenance.coverage_run import check_dependencies
+        check_dependencies()
+        plan['kg_policy'] = KG_POLICY
     batch = ROOT / 'output/batches' / plan['run_name']
     destinations = [batch] + [ROOT / 'output' / model / plan['run_name'] for model in plan['models']]
     for path in destinations:
@@ -295,10 +300,7 @@ def main(argv=None):
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format retries per budget step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
-                        help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 4: detailed failures (previously 3); '
-                             'levels 1, 2, 4 include filtered repair history; '
-                             '3 is reserved for Level 2 + KG (not implemented)')
+                        help=FEEDBACK_HELP)
     parser.add_argument('--seed-base', type=int, default=DEFAULT_SEED_BASE,
                         help='Independent repetition i uses base+i for both models (default: 42)')
     parser.add_argument('--run-name', help='Fresh output directory name; generated automatically by default')
@@ -328,6 +330,8 @@ def main(argv=None):
             'iters': args.iters, 'prd': args.prd, 'max_repairs': args.max_repairs,
             'max_response_retries': args.max_response_retries,
             'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds}
+    if args.feedback_level == 3:
+        plan['kg_policy'] = KG_POLICY
     if args.dry_run:
         try:
             validate_prd_inputs(plan)

@@ -11,6 +11,7 @@ from session import create_state
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
+                        FEEDBACK_HELP, KG_POLICY,
                         iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
@@ -65,6 +66,10 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
     identity = {'task': task, 'prd': prd_name, 'pipeline': 'modeling' if use_modeling else 'direct',
                 'iter': nth, 'feedback_level': feedback_level, 'seed': seed,
                 'model': getattr(llm, 'model_name', getattr(llm, 'model_id', type(llm).__name__))}
+    if feedback_level == 3:
+        from provenance.coverage_run import check_dependencies
+        check_dependencies()
+        identity['kg_policy'] = KG_POLICY
     state = create_state(run_dir, identity, max_repairs=max_repairs, inputs={'benchmark': inputs},
                          settings=getattr(llm, 'settings', {}), max_response_retries=max_response_retries)
     try:
@@ -164,10 +169,7 @@ def main():
     parser.add_argument('--max-response-retries', type=int, default=DEFAULT_RESPONSE_RETRIES,
                         help='Additional empty/format response retries per repair step (default: 3; 0..10)')
     parser.add_argument('--feedback-level', type=int, choices=SUPPORTED_FEEDBACK_LEVELS, default=DEFAULT_FEEDBACK_LEVEL,
-                        help='0: initial evaluation only, keeping output retries; 1: score (default); '
-                             '2: score and item outcomes; 4: detailed failures (previously 3); '
-                             'levels 1, 2, 4 include filtered repair history; '
-                             '3 is reserved for Level 2 + KG (not implemented)')
+                        help=FEEDBACK_HELP)
     parser.add_argument('--seed-base', type=int,
                         help='LM Studio only: repetition i uses base+i (default: 42)')
     args = parser.parse_args()
@@ -215,6 +217,7 @@ def main():
                     and previous.get('repair_policy') == POLICY
                     and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
+                    and (args.feedback_level != 3 or previous['identity'].get('kg_policy') == KG_POLICY)
                     and previous['identity'].get('seed') == seeds[i]
                     and evaluation.managed_result(run_dir)['status'] == previous['status']):
                 print('[*] Skip %s (%s)' % (run_dir, previous['status']))

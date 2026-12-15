@@ -50,6 +50,8 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
               'validation_seconds', 'usage', 'repeat_of_round', 'validation_round', 'tag_cleanup',
               'budget_round', 'counts_as_repair', 'response_retry', 'evaluation_executed',
               'rollback_to_round', 'active_passed', 'active_source_hash', 'active_validation_round')}
+    if 'kg' in record:
+        entry['kg'] = record['kg']
     entry.update(passed=score, total=total, failed_items=failed)
     entry['failure_counts'] = validation.get('failure_counts', {}) if validation else {}
     state['rounds'] = [r for r in state['rounds'] if r['round'] != number] + [entry]
