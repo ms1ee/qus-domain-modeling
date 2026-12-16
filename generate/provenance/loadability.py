@@ -95,6 +95,13 @@ def _public_modules(public):
     return modules
 
 
+def public_module_paths(interface):
+    """Return src-relative module stems, excluding package namespaces with children."""
+    modules = _public_modules(_package_declarations(interface.splitlines()))
+    return sorted('src/' + name.replace('.', '/') for name in modules
+                  if not any(other.startswith(name + '.') for other in modules))
+
+
 class Loadability:
     """Compile once per revision. Only report findings selected by observed public locations."""
     def __init__(self, files, public):

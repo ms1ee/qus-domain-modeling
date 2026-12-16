@@ -53,6 +53,9 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
               'rollback_to_round', 'active_passed', 'active_source_hash', 'active_validation_round')}
     if record.get('reused_initial'):
         entry['reused_initial'] = True
+    if 'rejection_occurrence' in record:
+        entry['rejection_occurrence'] = record['rejection_occurrence']
+        entry['rejected_sha256'] = record['rejected_sha256']
     if 'item_changes' in record:
         entry['item_changes'] = record['item_changes']
     if 'kg' in record:

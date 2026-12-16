@@ -16,6 +16,9 @@ STRAY_TAGS = {'</parameter>', '</invoke>'}
 OPEN_FILE = re.compile(r'<file[ \t]+path="([^"\n]+)">')
 FILE_MARKER = re.compile(r'</?(?:file|delete)\b')
 TRAILING_CLOSES = re.compile(r'(?:[ \t\r]*\n[ \t\r\n]*</file>)+[ \t\r\n]*')
+PYTHON_FENCE = re.compile(r'```(?:python|py)', re.I)
+PATH_COMMENT = re.compile(r'#[ \t]*(src/(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py)')
+MARKUP = re.compile(r'<!--|-->|<!\[CDATA\[|\]\]>|</?(?:content|source|html|body|code|pre)(?:[ \t][^>]*)?>', re.I)
 
 
 def _string_spans(source):
@@ -52,7 +55,64 @@ def _unambiguous_python_block(match, text):
             and _string_spans(body) is not None and not FILE_MARKER.search(body))
 
 
-def normalize_response(response: str) -> tuple[str, dict]:
+def _markdown_files(response):
+    """Recover only a whole answer made of separately labelled Python blocks."""
+    if FILE_MARKER.search(response):
+        return []
+    lines = iter(io.StringIO(response))
+    blocks = []
+    for line in lines:
+        if not line.strip():
+            continue
+        if not PYTHON_FENCE.fullmatch(line.strip()):
+            return []
+        header = next(lines, '')
+        match = PATH_COMMENT.fullmatch(header.strip())
+        if not match:
+            return []
+        body = [header]  # The path is a Python comment. Keep it and every newline.
+        for line in lines:
+            if line.strip() == '```':
+                break
+            if line.strip().startswith('```') or re.match(r'#[ \t]*src/', line.strip()):
+                return []
+            body.append(line)
+        else:
+            return []
+        source = ''.join(body)
+        if _string_spans(source) is None:
+            return []  # A fence may belong to an unfinished string literal.
+        blocks.append((match[1], source))
+    return blocks
+
+
+def has_unclaimed_fence(text):
+    """A fence around tagged files is harmless. Do not ignore a separate source block."""
+    if '```' not in text:
+        return False
+    inside = False
+    for line in BLOCK.sub('', text).splitlines():
+        line = line.strip()
+        if line.startswith('```'):
+            if inside and line != '```':
+                return True
+            inside = not inside
+        elif inside and line and not re.fullmatch(r'<!--[^<>]*-->', line):
+            return True
+    return inside
+
+
+def has_python_markup(source):
+    """Only reject obvious wrappers outside Python strings, never normal syntax errors."""
+    markers = [(row, len(line) - len(line.lstrip())) for row, line in enumerate(io.StringIO(source), 1)
+               if MARKUP.match(line.lstrip())]
+    if not markers:
+        return False
+    spans = _string_spans(source)
+    return spans is not None and any(not any(start <= pos < end for start, end in spans) for pos in markers)
+
+
+def normalize_response(response: str, *, recover_markdown=False) -> tuple[str, dict]:
     files = []
 
     def clean(match):
@@ -100,7 +160,11 @@ def normalize_response(response: str) -> tuple[str, dict]:
         opening = response[match.start():match.start(2)]
         return opening + ''.join(kept) + '</file>'
 
-    cleaned = BLOCK.sub(clean, response)
+    markdown = _markdown_files(response) if recover_markdown else []
+    if markdown:
+        cleaned = '\n'.join(f'<file path="{path}">\n{body}</file>' for path, body in markdown)
+    else:
+        cleaned = BLOCK.sub(clean, response)
     removed_trailing = []
     matches = list(BLOCK.finditer(cleaned))
     if matches:
@@ -120,6 +184,7 @@ def normalize_response(response: str) -> tuple[str, dict]:
             cleaned = cleaned[:last.end()]
     return cleaned, {
         'policy': POLICY, 'changed': cleaned != response, 'files': files,
+        **({'markdown_paths': [path for path, _ in markdown]} if recover_markdown else {}),
         'removed_trailing_file_tags': removed_trailing,
         'raw_sha256': hashlib.sha256(response.encode('utf-8')).hexdigest(),
         'cleaned_sha256': hashlib.sha256(cleaned.encode('utf-8')).hexdigest(),
@@ -130,6 +195,8 @@ def cleanup_report(audit):
     lines = [f'Policy: {audit["policy"]}', f'Changed: {audit["changed"]}',
              f'Applied to source: {audit["applied"]}',
              f'Raw SHA256: {audit["raw_sha256"]}', f'Cleaned SHA256: {audit["cleaned_sha256"]}']
+    for path in audit.get('markdown_paths', []):
+        lines.append(f'{path}: recovered labelled Python fence with body unchanged')
     for entry in audit['files']:
         lines.append(f'{entry["path"]}: removed {len(entry["removed_tag_lines"])} tag line(s); '
                      f'reopened blocks replaced: {entry["reopened_blocks"]}')

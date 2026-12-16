@@ -42,6 +42,8 @@ def test_six_project_schedule_finishes_each_project_before_next():
 
 def test_project_reports_are_available_if_a_later_project_fails(batch_repo, endpoint):
     repo, env = batch_repo
+    with (repo/'generate/config.py').open('a') as config:
+        config.write('\nBENCHMARKS["44"]["interface"] = "calculator\\n  add(a,b)"\n')
     with endpoint([(200, completion(CODE)), (400, {'error': {'message': 'stop second project'}})]) as (url, _):
         env['LMSTUDIO_API_BASE'] = url
         p = execute(repo, env, '--study', '--project-first', '--models', 'Qwen3-Coder-30B',
@@ -84,6 +86,7 @@ def test_project_allowlist_is_frozen_through_retry_and_repairs(task, packages, t
     import generate
     import initial
     assert task in BENCHMARKS
+    monkeypatch.setitem(BENCHMARKS[task], 'interface', 'calculator\n  add(a,b)')
     source = tiny_benchmark/task
     shutil.copytree(tiny_benchmark/'37', source)
     prd = (source/'vanilla_PRD.md').read_text()

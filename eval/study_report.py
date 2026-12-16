@@ -122,7 +122,8 @@ def _check_initial(folder, state, baseline, original, inputs):
     if (state['status'] not in TERMINAL_RESULTS or state['test_timezone'] != TEST_TIMEZONE
             or any(state['settings'].get(k) != original['settings'].get(k)
                    for k in ('sampling', 'api', 'output_contract'))
-            or identity['initial_policy'] != SHARED_POLICY or read(folder / 'inputs.json') != inputs
+            or identity['initial_policy'] != original['identity']['initial_policy']
+            or read(folder / 'inputs.json') != inputs
             or state['initial_passed'] != original['initial_passed'] or state['total'] != original['total']):
         raise ValueError(f'Incompatible result: {folder}')
     if identity['feedback_level']:
@@ -154,6 +155,7 @@ def _trial(folder, stage, key):
     if (tuple(identity[k] for k in KEYS) != key or identity['iter'] != 0
             or identity['feedback_level'] != stage['feedback_level'] or state['max_repairs'] != stage['max_repairs']
             or state['max_response_retries'] != stage['max_response_retries']
+            or identity['initial_policy'] != stage['initial_policy']
             or identity.get('kg_policy') != stage.get('kg_policy')):
         raise ValueError(f'Unexpected settings: {folder}')
     result = managed_result(folder)
@@ -175,6 +177,9 @@ def _first_prompt_match(paths):
 
 
 def _groups(plan, output):
+    # Older studies can still be reported, but versions cannot mix within one study.
+    if plan['initial_policy'] not in ('neutral-initial-v1', SHARED_POLICY):
+        raise ValueError('Unknown initial generation policy')
     groups = defaultdict(dict)
     for stage in plan['stages']:
         name = stage['run_name']
@@ -206,6 +211,8 @@ def summarize(rows):
               for k in rows[0] if k.startswith(('actual_', 'equivalent_'))
               or k in ('repair_seconds', 'recheck_seconds', 'repairs_used')}
     summary = dict(trials=len(rows), scored=len(measured), unscored=len(rows)-len(measured),
+                   unscored_rate=(len(rows) - len(measured)) / len(rows),
+                   mean_pass_rate_zero_filled=sum(measured) / len(rows),
                    mean_pass_rate=mean(measured) if measured else None, **totals, **rates(totals), **counts)
     if rows[0]['feedback_level'] == 3:
         for name in ('hit@1', 'hit@3', 'hit@5', 'linked_hit@3', 'mrr', 'kg_feedback_rate'):

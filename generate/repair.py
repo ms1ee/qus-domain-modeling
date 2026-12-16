@@ -15,8 +15,9 @@ from artifacts import (ArtifactIntegrityError, ResponseFormatError, parse_change
 from initial import INITIAL_FIELDS, replay_history
 from context import ContextBudgetError, build_prompt, fit_prompt
 from session import create_state, now, record_round
-from tag_cleanup import normalize_response, cleanup_report
-from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level, effective_max_repairs
+from tag_cleanup import normalize_response, cleanup_report, has_python_markup, has_unclaimed_fence
+from experiment import DEFAULT_FEEDBACK_LEVEL, SHARED_POLICY, validate_feedback_level, effective_max_repairs
+from provenance.loadability import public_module_paths
 from telemetry import (COUNTER_FIELDS, USAGE_FIELDS, kg_totals, kg_evaluation, DEFAULT_RESPONSE_RETRIES, EXEMPT_RESPONSES,
                        validate_response_retries, usage_totals, execution_counts)
 
@@ -27,6 +28,43 @@ import evaluate as evaluation
 def response_complete(text, usage):
     return bool(text.strip()) and usage.get('response_complete', usage.get('stop_reason') in
                                             (None, 'stop', 'end_turn', 'stop_sequence'))
+
+
+def validate_study_submission(text, changes, fixed, *, initial):
+    """Check the public submission contract only, before publishing any files."""
+    if has_unclaimed_fence(text):
+        raise ResponseFormatError('Do not mix Markdown source blocks and file tags.')
+    updates = changes['updates']
+    errors = []
+    if initial:
+        paths = set(updates) | set(fixed.get('provided_files', {}))
+        missing = [stem + '.py' for stem in public_module_paths(fixed['interface'])
+                   if stem + '.py' not in paths and stem + '/__init__.py' not in paths]
+        if missing:
+            errors.append('Missing public interface modules: ' + ', '.join(missing) + '.')
+    markup = [path for path, body in updates.items() if path.endswith('.py') and has_python_markup(body)]
+    if markup:
+        errors.append('HTML/XML markup inside Python: ' + ', '.join(markup) +
+                      '. Use plain Python, # comments or an empty package initializer.')
+    if errors:
+        raise ResponseFormatError(' '.join(errors))
+
+
+def retry_feedback(record, limit):
+    """Explain rejection without exposing evaluation data or changing the seed."""
+    retry = record['response_retry'] + 1
+    reason = ('The final answer was empty. Put the files in your final answer.'
+              if record['response_status'] == 'empty_response' else record['format_error'])
+    repeat = record['rejection_occurrence']
+    parts = [f'Response retry {retry}/{limit}. No files from the rejected response were applied.', reason]
+    if repeat > 1:
+        parts.append(f'The identical response was rejected {repeat} times in this step. '
+                     'Change the submission to address the reported issue before sending it again.')
+    parts.append('Resubmit the entire project including every public module in one answer.'
+                 if record['budget_round'] == 0 else 'Resubmit only changed or new files with full contents.')
+    parts.append('Use <file path="src/path/to/file.py">complete contents</file> per file. '
+                 'Use real paths. Do not use Markdown, explanations or diffs.')
+    return ' '.join(parts)
 
 
 def finish_trial(run_dir, state, status, validation=None, error=None):
@@ -113,6 +151,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
     frozen = {}
     best_validation, best_round = None, None
     budget_round, response_retry = 0, 0
+    study = identity.get('initial_policy') == SHARED_POLICY
+    rejected = Counter()
 
     def guard():
         if snapshot_hashes(benchmark) != expected_inputs or snapshot_hashes(run_dir / 'src') != expected_source:
@@ -231,7 +271,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     feedback = usage.get('response_feedback') or (
                         'The last response was empty or truncated. Return complete file blocks; no partial files were applied.')
                 else:
-                    normalized, audit = normalize_response(response)
+                    normalized, audit = normalize_response(response, recover_markdown=study)
                     audit['applied'] = False
                     record['tag_cleanup'] = audit
                     if audit['changed']:
@@ -240,6 +280,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     (directory / 'tag_cleanup.txt').write_text(cleanup_report(audit), encoding='utf-8')
                     try:
                         changes = parse_changes(normalized, current_files=files, protected_paths=protected)
+                        if study:
+                            validate_study_submission(normalized, changes, fixed, initial=budget_round == 0)
                     except ResponseFormatError as error:
                         record['response_status'] = 'format_error'
                         feedback = str(error)
@@ -328,6 +370,12 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                           active_source_hash=source_digest(expected_source), active_validation_round=validation_round,
                           counts_as_repair=budget_round > 0 and record['response_status'] not in EXEMPT_RESPONSES,
                           format_error=feedback, elapsed_seconds=time.monotonic() - started)
+            if study and record['response_status'] in EXEMPT_RESPONSES:
+                digest = hashlib.sha256(response.encode('utf-8')).hexdigest()
+                rejected[digest] += 1
+                record.update(rejected_sha256=digest, rejection_occurrence=rejected[digest])
+                if response_retry < max_response_retries:
+                    feedback = retry_feedback(record, max_response_retries)
             if validation is not None:
                 write_json(directory / 'validation.json', candidate_validation)
                 write_json(run_dir / 'result.json', validation)
@@ -344,6 +392,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             else:
                 budget_round += 1
                 response_retry = 0
+                rejected.clear()
                 if budget_round > max_repairs:
                     break
         return finish_trial(run_dir, state, 'repair_limit', validation)

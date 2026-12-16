@@ -12,7 +12,7 @@ from test_provenance import benchmark, artifact
 from test_repair import BAD, GOOD
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'eval'))
-from study_report import transitions, candidate_changes
+from study_report import transitions, candidate_changes, summarize, COUNTS
 
 
 def test_full_study_dry_run_has_fixed_dimensions_and_no_writes():
@@ -35,6 +35,8 @@ def test_full_study_dry_run_has_fixed_dimensions_and_no_writes():
 
 def run(batch_repo, endpoint, texts, *args):
     repo, env = batch_repo
+    with (repo/'generate/config.py').open('a') as config:
+        config.write('\nBENCHMARKS["44"]["interface"] = "calculator\\n  add(a,b)"\n')
     with endpoint([(200, completion(v) if isinstance(v, str) else v) for v in texts]) as (url, requests):
         env['LMSTUDIO_API_BASE'] = url
         p = execute(repo, env, '--study', '--models', 'Qwen3-Coder-30B', '--projects', '44',
@@ -94,7 +96,16 @@ def test_unscored_is_propagated_without_more_inference(batch_repo, endpoint, res
     assert [r['status'] for r in report['trials']] == [status] + ['unscored_initial']*3
     assert all(r['final_passed'] is None for r in report['trials'])
     assert all(r['unscored'] == 1 and r['mean_pass_rate'] is None for r in report['summary'])
+    assert all(r['unscored_rate'] == 1 and r['mean_pass_rate_zero_filled'] == 0 for r in report['summary'])
     assert not report['items'] and report['comparison'][0]['l3_minus_l2_pp'] is None
+
+
+def test_summary_keeps_true_zero_and_missing_separate():
+    row = dict.fromkeys(COUNTS, 0)
+    result = summarize([dict(row, feedback_level=0, pass_rate=rate) for rate in [0, 0.6, None]])
+    assert result['scored'] == 2 and result['mean_pass_rate'] == pytest.approx(0.3)
+    assert result['unscored_rate'] == pytest.approx(1/3)
+    assert result['mean_pass_rate_zero_filled'] == pytest.approx(0.2)
 
 
 def test_transitions_blockage_ties_and_non_target_regressions():
@@ -113,11 +124,12 @@ def test_transitions_blockage_ties_and_non_target_regressions():
     assert candidate_changes(records)['equal_score_regressions'] == 1
 
 
-def test_recheck_rejects_equal_score_with_changed_items(tiny_benchmark, tmp_path):
+def test_recheck_rejects_equal_score_with_changed_items(tiny_benchmark, tmp_path, monkeypatch):
     import generate
     import initial
     from test_repair import FakeLLM, code
     benchmark(tiny_benchmark)
+    monkeypatch.setitem(generate.BENCHMARKS['44'], 'interface', 'calculator\n  add(a,b)')
     prd = (tiny_benchmark/'44/vanilla_PRD.md').read_text()
     base = tmp_path/'source'/'trial'
     original = generate.run_once(FakeLLM([code('4')]), '44', prd, False, base,
