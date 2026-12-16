@@ -11,7 +11,7 @@ USAGE_FIELDS = (['usage_request_count', 'token_usage_missing_requests', 'token_u
 POLICY = 'best-rollback-response-retries-v1'
 DEFAULT_RESPONSE_RETRIES = 3
 EXEMPT_RESPONSES = frozenset(('empty_response', 'format_error'))
-TERMINAL_RESULTS = ('passed', 'repair_limit', 'response_retry_limit')
+TERMINAL_RESULTS = ('passed', 'repair_limit', 'response_retry_limit', 'unscored_initial')
 
 
 def validate_response_retries(value):
@@ -130,7 +130,7 @@ _KG_RATES = {
     'persistent_failure_rate': ('persistent_failures', 'previous_failures'),
 }
 _KG_COUNTS = tuple(dict.fromkeys(field for pair in _KG_RATES.values() for field in pair)) + (
-    'pattern_unknowns', 'behavior_candidates')
+    'pattern_unknowns', 'behavior_candidates', 'gap_candidates')
 KG_FIELDS = ('kg_build_count', 'kg_seconds', 'kg_failed_items', 'kg_linked_items', 'kg_coverage_items',
              'kg_static_items', 'kg_request_count', 'kg_feedback_count', 'kg_feedback_rate', 'kg_input_tokens',
              'kg_interface_items', 'kg_interface_mismatch_count') + tuple(
@@ -146,7 +146,8 @@ def kg_totals(records):
     counts = Counter()
     for record in records:
         counts.update(record.get('kg_evaluation', {}))
-    counts.update(behavior_candidates=sum(row.get('behavior_candidates', 0) for row in builds),
+    counts.update(gap_candidates=sum(row.get('gap_candidates', 0) for row in builds),
+                  behavior_candidates=sum(row.get('behavior_candidates', 0) for row in builds),
                   shown_items=sum(row.get('shown_items', 0) for row in requests),
                   requested_items=sum(row['failed_items'] for row in requests),
                   repeated_items=sum(row.get('repeated_items', 0) for row in builds),

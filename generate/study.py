@@ -1,0 +1,112 @@
+"""Fixed-budget, matched Level 0-3 project study using the normal LM Studio runner."""
+import argparse
+from datetime import datetime
+import json
+import re
+import signal
+import sys
+import uuid
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+import run_batch as batch
+from experiment import KG_POLICY, SHARED_POLICY, TEST_TIMEZONE
+from provenance.coverage_run import check_dependencies
+
+
+def plan_study(name, models, projects, pipelines, variants):
+    stages = []
+    for index, prd in enumerate(variants):
+        source = f'{name}_p{index}_l0'
+        for level in range(4):
+            plan = dict(run_name=f'{name}_p{index}_l{level}', models=models, projects=projects,
+                        pipelines=pipelines, prd=prd, feedback_level=level,
+                        test_timezone=TEST_TIMEZONE, iters=1, seed_base=42, seeds=[42],
+                        max_repairs=5 if level else 0, max_response_retries=3,
+                        initial_policy=SHARED_POLICY)
+            if level:
+                plan['shared_initial'] = source
+            else:
+                plan['neutral_initial'] = True
+            if level == 3:
+                plan['kg_policy'] = KG_POLICY
+            stages.append(plan)
+    count = len(models) * len(projects) * len(pipelines) * len(variants)
+    return {'study': name, 'initial_policy': SHARED_POLICY, 'kg_policy': KG_POLICY,
+            'initials': count, 'trials': count * 4, 'max_charged_repairs': count * 15,
+            'stages': stages}
+
+
+def run(plan, directory):
+    with batch.experiment_lock():
+        directory.mkdir(parents=True)
+        batch.save_json(directory / 'study.json', plan)
+        print(f'STUDY_DIR={directory}', flush=True)
+        status = {'started_at': batch.timestamp(), 'status': 'running', 'completed': []}
+        try:
+            for stage in plan['stages']:
+                status.update(current=stage['run_name'], updated_at=batch.timestamp())
+                batch.save_json(directory / 'status.json', status)
+                batch.execute(stage, lock_held=True)
+                status['completed'].append(stage['run_name'])
+            status.update(current='report', updated_at=batch.timestamp())
+            batch.save_json(directory / 'status.json', status)
+            # Defect annotations are opened only after all generation has finished.
+            sys.path.insert(0, str(batch.ROOT / 'eval'))
+            from study_report import write_report
+            write_report(directory)
+            status.update(current=None, status='completed')
+        except BaseException as error:
+            status.update(status='interrupted' if isinstance(error, KeyboardInterrupt) else 'failed',
+                          error=str(error) or type(error).__name__)
+            raise
+        finally:
+            status['finished_at'] = batch.timestamp()
+            batch.save_json(directory / 'status.json', status)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--study', action='store_true', required=True,
+                        help='Shared initial code, seed 42, one iteration, 5 repairs per arm, 3 response retries')
+    parser.add_argument('--models', nargs='+', choices=batch.LOCAL_MODELS, default=batch.LOCAL_MODELS)
+    parser.add_argument('--projects', nargs='+', choices=batch.PROJECTS, default=batch.PROJECTS)
+    parser.add_argument('--pipeline', choices=['direct', 'modeling', 'both'], default='both')
+    parser.add_argument('--prd', nargs='+', choices=batch.PRD_VARIANTS, default=batch.PRD_VARIANTS)
+    parser.add_argument('--run-name', help='New unique study name')
+    parser.add_argument('--dry-run', action='store_true', help='Validate inputs and print the plan only')
+    args = parser.parse_args(argv)
+    if any(len(set(v)) != len(v) for v in [args.models, args.projects, args.prd]):
+        parser.error('Duplicate selections are not allowed')
+    name = args.run_name or ('study_' + datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y%m%d-%H%M%S')
+                             + '_' + uuid.uuid4().hex[:8])
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,89}', name):
+        parser.error('Use a simple study name of up to 90 characters')
+    plan = plan_study(name, args.models, args.projects,
+                      ['direct', 'modeling'] if args.pipeline == 'both' else [args.pipeline], args.prd)
+    directory = batch.ROOT / 'output/studies' / name
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+    try:
+        for stage in plan['stages']:
+            batch.validate_prd_inputs(stage)
+            for parent in ('batches', *args.models):
+                path = batch.ROOT / 'output' / parent / stage['run_name']
+                if path.exists():
+                    parser.error(f'Stage already exists: {path}')
+        if directory.exists():
+            parser.error(f'Study already exists: {directory}')
+        if args.dry_run:
+            print(json.dumps(plan, indent=2))
+            return 0
+        load_dotenv(batch.ROOT / '.env')
+        check_dependencies()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
+        run(plan, directory)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as error:
+        print(f'ERROR: {error}', file=sys.stderr)
+        return 1

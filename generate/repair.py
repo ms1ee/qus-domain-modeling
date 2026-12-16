@@ -72,7 +72,7 @@ def finish_trial(run_dir, state, status, validation=None, error=None):
     usage['totals'].update(kg)
     paired_fields = {k: state[k] for k in INITIAL_FIELDS if k in state}
     if paired_fields:
-        usage['level2_initial'] = paired_fields
+        usage['shared_initial' if state['identity'].get('initial_policy') else 'level2_initial'] = paired_fields
     if state.get('modeling_usage') is not None:
         usage['modeling'] = state['modeling_usage']
     write_json(run_dir / 'usage.json', usage)
@@ -134,6 +134,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                   for name in ('inputs.json', 'modeling.txt', 'modeling.json') if (run_dir / name).exists()}
         state['input_hashes']['fixed_artifacts'] = frozen
         write_json(run_dir / 'run.json', state)
+        if paired and paired.metadata.get('initial_mode') == 'shared_l0' and not paired.outcomes:
+            return finish_trial(run_dir, state, 'unscored_initial', error='No evaluated Level 0 revision')
         for number in range((max_repairs + 1) * (max_response_retries + 1)):
             started = time.monotonic()
             directory = run_dir / 'rounds' / f'{number:03d}'
@@ -154,10 +156,10 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 phase = 'loading_initial'
                 revision = publish_revision(run_dir, directory, paired.changes(protected), protected)
                 if revision['source_hash'] != paired.metadata['initial_source_hash']:
-                    raise ArtifactIntegrityError('Published Level 2 code differs from the initial snapshot')
+                    raise ArtifactIntegrityError('Published code differs from the initial snapshot')
                 expected_source = revision['source_hashes']
                 record.update(revision, response_status='complete', reused_initial=True)
-                print(f"  [Level 2] imported {state['initial_batch']} round {state['initial_source_round']}", flush=True)
+                print(f"  [Initial] imported {state['initial_batch']} round {state['initial_source_round']}", flush=True)
             else:
                 files = read_generated_files(run_dir, protected)
                 history = state['rounds']
@@ -173,7 +175,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                         raise ArtifactIntegrityError('PG validation does not match active source')
                     evidence, kg_views, record['kg'] = request_evidence(
                         kg_cache, run_dir, benchmark, fixed, validation, validation_round,
-                        records=state['rounds'], offset=offset)
+                        records=state['rounds'], offset=offset, max_repairs=max_repairs)
                     write_json(directory / 'kg.json', evidence)
                     guard()
                     phase = 'preparing_input'
@@ -270,23 +272,32 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     finally:
                         record['validation_seconds'] = time.monotonic() - validation_started
                     validation_round = number
+                    if previous is not None:
+                        record['item_changes'] = {
+                            key: [mid for mid, item in previous['items'].items()
+                                  if (item['status'] == 'pass') == before
+                                  and (validation['items'][mid]['status'] == 'pass') == after]
+                            for key, before, after in (('improved', False, True), ('regressed', True, False),
+                                                       ('persistent', False, False))}
                     if feedback_level == 3:
                         record['kg_evaluation'] = kg_evaluation(previous, validation, record)
                         if previous is not None:
                             from provenance.review import compare_revision
                             counts, effect = compare_revision(evidence, limit, run_dir / 'src', fixed.get('interface'))
                             record['kg_evaluation'].update(counts)
-                            for name, prior, new in (('improved', False, True), ('regressed', True, False),
-                                                     ('persistent', False, False)):
-                                effect[name] = [mid for mid, item in previous['items'].items()
-                                                if (item['status'] == 'pass') == prior
-                                                and (validation['items'][mid]['status'] == 'pass') == new]
+                            effect.update(record['item_changes'])
                             record['kg_effect'] = effect
                     if paired and number == 0:
                         state['initial_recheck_match'] = validation['passed'] == state['initial_baseline_passed']
                         current = {k: v['status'] == 'pass' for k, v in validation['items'].items()}
                         state['initial_item_recheck_match'] = current == paired.outcomes
                         if not state['initial_item_recheck_match']:
+                            if identity.get('initial_policy'):
+                                state['initial_recheck_differences'] = sorted(
+                                    m for m in current.keys() | paired.outcomes.keys()
+                                    if current.get(m) != paired.outcomes.get(m))
+                                write_json(directory / 'recheck-mismatch.json', validation)
+                                raise ArtifactIntegrityError('Shared initial item results differ on re-evaluation')
                             print('  [Level 2] initial outcomes changed on re-evaluation', flush=True)
                 else:
                     feedback = 'The code is unchanged from the previous evaluated version. Diagnose the unresolved failures before another repair.'

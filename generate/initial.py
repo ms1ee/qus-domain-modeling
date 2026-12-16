@@ -1,4 +1,4 @@
-"""Pair a new Level 3 trial with the FIRST evaluated revision of a Level 2 trial."""
+"""Validate and import a neutral Level 0 source or a legacy Level 2 initial revision."""
 from dataclasses import dataclass
 import hashlib
 import json
@@ -7,10 +7,12 @@ import re
 
 from artifacts import snapshot_hashes, source_digest, read_generated_files
 from config import BENCHMARKS
+from experiment import SHARED_POLICY, TEST_TIMEZONE
 from telemetry import EXEMPT_RESPONSES, POLICY, TERMINAL_RESULTS, usage_totals
 
-INITIAL_FIELDS = ['initial_mode', 'initial_batch', 'initial_source_round', 'initial_source_hash',
+INITIAL_FIELDS = ['initial_policy', 'initial_mode', 'initial_state_hash', 'initial_batch', 'initial_source_round', 'initial_source_hash',
                   'initial_baseline_passed', 'initial_recheck_match', 'initial_item_recheck_match',
+                  'initial_recheck_differences',
                   'reused_llm_seconds',
                   'reused_input_tokens', 'reused_output_tokens', 'reused_reasoning_tokens']
 
@@ -37,7 +39,7 @@ class Initial:
 def replay_history(rejected, provided_hash, records):
     """Project only pre-evaluation rejections into the prompt's numbering space.
 
-    No baseline model output or repairs are copied into L3 storage or accounting.
+    Baseline responses and repairs stay out of a new arm's storage and accounting.
     """
     offset = len(rejected)
     if not offset:
@@ -63,51 +65,80 @@ def _validate(path, state, benchmark):
     task = identity['task']
     saved = state['input_hashes']
     if snapshot_hashes(benchmark) != saved['benchmark']:
-        raise ValueError(f'Level 2 benchmark hash mismatch: {path}')
+        raise ValueError(f'baseline benchmark hash mismatch: {path}')
     for name, digest in saved['fixed_artifacts'].items():
         file = path / name
         if (name not in ('inputs.json', 'modeling.txt', 'modeling.json') or file.is_symlink()
                 or hashlib.sha256(file.read_bytes()).hexdigest() != digest):
-            raise ValueError(f'Level 2 fixed input hash mismatch: {file}')
+            raise ValueError(f'baseline fixed input hash mismatch: {file}')
     fixed = _load(path / 'inputs.json')
     provided = {'src/' + name: h for name, h in snapshot_hashes(benchmark / 'src').items()}
     if ('inputs.json' not in saved['fixed_artifacts'] or fixed['provided_files'] != provided
             or fixed['prd'] != (benchmark / f"{identity['prd']}_PRD.md").read_text(encoding='utf-8')
             or fixed['interface'] != BENCHMARKS[task]['interface']
             or bool(fixed['domain_model']) != (identity['pipeline'] == 'modeling')):
-        raise ValueError(f'Incompatible Level 2 inputs: {path}')
+        raise ValueError(f'Incompatible baseline inputs: {path}')
+    shared = identity.get('feedback_level') == 0
+    provided_hash = source_digest({k[4:]: v for k, v in provided.items()})
+    if shared:
+        if (identity.get('initial_policy') != SHARED_POLICY or state['max_repairs'] != 0
+                or state['test_timezone'] != TEST_TIMEZONE or state['repairs_used']
+                or any(r['budget_round'] for r in state['rounds'])):
+            raise ValueError(f'Incompatible shared baseline: {path}')
+        if state['initial_round'] is None:
+            attempts = state['rounds']
+            size = len(attempts)
+            limit = state['max_response_retries'] + 1
+            last = attempts[-1]['response_status'] if attempts else None
+            exhausted = (state['status'] == 'response_retry_limit' and size == limit
+                         and last in EXEMPT_RESPONSES)
+            rejected = (state['status'] == 'repair_limit'
+                        and last in ('incomplete', 'unsupported_tool_call', 'protocol_error'))
+            if (not (exhausted or rejected) or size > limit or state['final_passed'] is not None
+                    or state['initial_passed'] is not None or state['source_hash'] != provided_hash
+                    or any(r['response_status'] not in EXEMPT_RESPONSES for r in attempts[:-1])
+                    or any(r['evaluation_executed'] or r['source_hash'] != provided_hash
+                           or r['response_retry'] != i or r['round'] != i or r['changed_paths']
+                           for i, r in enumerate(attempts))):
+                raise ValueError(f'Invalid unscored initial: {path}')
+            meta = {'initial_mode': 'shared_l0', 'initial_batch': path.parent.name,
+                    'initial_source_round': None, 'initial_source_hash': None}
+            return Initial(path, meta, fixed['domain_model'], {}, (), provided_hash)
     # Earlier attempts can be empty or malformed. Do not use final, best or last src/.
     first = next((r for r in state['rounds'] if r['evaluation_executed']), None)
     if (not first or first['round'] != state['initial_round'] or first['budget_round'] != 0
             or first['response_status'] != 'complete' or first['passed'] != state['initial_passed']):
-        raise ValueError(f'No verified initial Level 2 evaluation: {path}')
+        raise ValueError(f'No verified initial baseline evaluation: {path}')
     folder = path / 'rounds' / f"{first['round']:03d}"
     hashes = snapshot_hashes(folder / 'src')
     digest = source_digest(hashes)
     if (folder.is_symlink() or first['source_hash'] != digest or not hashes
             or any(hashes.get(k[4:]) != v for k, v in provided.items())):
-        raise ValueError(f'Level 2 initial source hash mismatch: {folder}')
+        raise ValueError(f'baseline initial source hash mismatch: {folder}')
     validation = _load(folder / 'validation.json')
     outcomes = {k: v['status'] == 'pass' for k, v in validation['items'].items()}
     if (any(validation.get(k) != v for k, v in identity.items())
             or validation.get('source_hash') != digest or validation['input_hashes'] != saved['benchmark']
             or validation.get('passed') != first['passed'] or sum(outcomes.values()) != first['passed']
             or {k for k, ok in outcomes.items() if not ok} != set(first['failed_items'])):
-        raise ValueError(f'Inconsistent initial Level 2 evaluation: {folder}')
+        raise ValueError(f'Inconsistent initial baseline evaluation: {folder}')
     previous = state['rounds'][:first['round'] + 1]
-    provided_hash = source_digest({k[4:]: v for k, v in provided.items()})
+    if shared and (len(previous) != len(state['rounds']) or len(previous) > state['max_response_retries'] + 1
+                   or state['source_hash'] != digest or source_digest(snapshot_hashes(path / 'src')) != digest
+                   or state['final_passed'] != first['passed'] or validation.get('test_timezone') != TEST_TIMEZONE):
+        raise ValueError(f'Inconsistent shared baseline: {path}')
     if (not previous or previous[-1] is not first or first['response_retry'] != first['round']
             or any(row['round'] != i or row['budget_round'] or row['response_retry'] != i
                    or row['response_status'] not in EXEMPT_RESPONSES or row['evaluation_executed']
                    or row['source_hash'] != provided_hash or row['changed_paths']
                    for i, row in enumerate(previous[:-1]))):
-        raise ValueError(f'Inconsistent Level 2 initial attempts: {path}')
+        raise ValueError(f'Inconsistent baseline initial attempts: {path}')
     rejected = tuple(row['response_status'] for row in previous[:-1])
     usages = [r['usage'] or {} for r in previous]
     if 'modeling_seconds' in state:
         usages.append(state.get('modeling_usage') or {})
     totals = usage_totals(usages)
-    metadata = {'initial_mode': 'level2', 'initial_batch': path.parent.name,
+    metadata = {'initial_mode': 'shared_l0' if shared else 'level2', 'initial_batch': path.parent.name,
                 'initial_source_round': first['round'], 'initial_source_hash': digest,
                 'initial_baseline_passed': first['passed'],
                 'reused_llm_seconds': state.get('modeling_seconds', 0) + sum(r['llm_seconds'] for r in previous),
@@ -121,6 +152,8 @@ def key(model, task, pipeline, seed):
 
 def resolve(plan, output, benchmark, selection=None):
     """Resolve all pairs before loading a model. Never combine fresh and paired trials."""
+    if plan.get('shared_initial'):
+        return resolve_shared(plan, Path(output), Path(benchmark))
     if plan['feedback_level'] != 3:
         if selection is not None:
             raise ValueError('--initial-from requires --feedback-level 3')
@@ -140,7 +173,8 @@ def resolve(plan, output, benchmark, selection=None):
                 continue
             state = _load(f)
             trial = state.get('identity', {})
-            if (trial.get('feedback_level') != 2 or trial.get('model') != model
+            if (trial.get('feedback_level') != 2 or trial.get('initial_policy')
+                    or trial.get('model') != model
                     or trial.get('prd') != plan['prd'] or state.get('repair_policy') != POLICY):
                 continue
             found = True
@@ -157,3 +191,30 @@ def resolve(plan, output, benchmark, selection=None):
         path, state = matches[0]
         selected[k] = _validate(path, state, Path(benchmark) / state['identity']['task'])
     return selected
+
+
+def resolve_shared(plan, output, benchmark):
+    # Exact source only. No search over past studies and no fallback to a fresh draw.
+    batch = plan['shared_initial']
+    if (plan['feedback_level'] not in (1, 2, 3) or plan.get('initial_from')
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,139}', batch)
+            or len(plan['seeds']) != 1):
+        raise ValueError('Expected one neutral Level 0 batch for this study')
+    pairs = {}
+    for model in plan['models']:
+        for task in plan['projects']:
+            for pipeline in plan['pipelines']:
+                seed = plan['seeds'][0]
+                path = output / model / batch / f"{task}-{plan['prd']}-{pipeline}-iter-0"
+                data = (path / 'run.json').read_bytes()
+                state = json.loads(data)
+                identity = {'model': model, 'task': task, 'prd': plan['prd'], 'pipeline': pipeline,
+                            'iter': 0, 'seed': seed, 'feedback_level': 0, 'initial_policy': SHARED_POLICY}
+                if (any(state['identity'].get(k) != v for k, v in identity.items())
+                        or state['status'] not in TERMINAL_RESULTS or state['repair_policy'] != POLICY
+                        or state['max_response_retries'] != plan['max_response_retries']):
+                    raise ValueError(f'Wrong or incomplete shared initial: {path}')
+                pair = _validate(path, state, benchmark / task)
+                pair.metadata['initial_state_hash'] = hashlib.sha256(data).hexdigest()
+                pairs[key(model, task, pipeline, seed)] = pair
+    return pairs

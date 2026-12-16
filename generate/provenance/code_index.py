@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .text import terms
 from .locations import statement_terms
+from .spectrum import dependencies
 
 
 @dataclass
@@ -27,6 +28,8 @@ class Symbol:
     calls: set = field(default_factory=set)
     file: str = ""
     lines: tuple = ()          # (first body line, last line) for functions; () otherwise
+    assignments: dict = field(default_factory=dict)
+    dependencies: list = field(default_factory=list)
     statements: dict = field(default_factory=dict)
     loads: set = field(default_factory=set)   # simple names read in the body
 
@@ -153,6 +156,12 @@ def index_src(src_dir):
                         s.file = rel
                         if kind == "function" and child.body:
                             s.statements = statement_terms(child)
+                            s.dependencies = dependencies(child)
+                            if child.name == '__init__':
+                                for target in ast.walk(child):
+                                    if (isinstance(target, ast.Attribute) and isinstance(target.ctx, ast.Store)
+                                            and isinstance(target.value, ast.Name) and target.value.id == 'self'):
+                                        s.assignments.setdefault(target.lineno, []).append(target.attr)
                             s.lines = (child.body[0].lineno, child.end_lineno)
                         seg = ast.get_source_segment(source, child) or ""
                         for c in _comments(seg):

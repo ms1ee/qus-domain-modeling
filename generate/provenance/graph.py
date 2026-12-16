@@ -7,18 +7,21 @@ reach PRD item s?  r(m, s) in [0, 1].
   reached symbol --shares terms--> PRD item       (weighted by item-term idf)
   path B only: code class --same name--> domain-model class --terms--> item
 
-r(m, s) = max over reached symbols x of  sim(s, x) * decay ** dist(x)
-sim(s, x) = sum(idf(w) for w in terms(s) & vocab(x)) / sum(idf(w) for w in terms(s))
+The static fallback weights term overlap by IDF and call depth. Observed
+functions also use statement matches, possible data dependencies and Ochiai
+coverage. The strongest path per item determines its position.
 
 No LLM is used and the defect log is never read here.
 """
 import builtins
 import os
+import re
 from collections import Counter, deque
 
 from .code_index import index_src
 from .text import terms
 from .locations import local_strength
+from .spectrum import slices
 
 # names that resolve to many unrelated symbols; calls to them are not followed
 NOISE_NAMES = set(dir(builtins)) | {
@@ -74,6 +77,8 @@ class RunGraph:
         self._sim_cache = {}
         self._reach_cache = {}
         self.observed = {}
+        self.spectrum = {}
+        self.flows = {}
         self.executed = {}
         self.opposed = opposed or {}
 
@@ -104,6 +109,7 @@ class RunGraph:
             if not any(lo <= line <= hi for line in files.get(sym.file, ())):
                 continue
             self.executed[node, sid] = sorted(line for line in files[sym.file] if lo <= line <= hi)
+            self.flows[node, sid] = slices(sym.dependencies, set(self.executed[node, sid]))
             reached.add(sid)
             parent = sid.rsplit(".", 1)[0]
             if parent in self.symbols and self.symbols[parent].kind == "class":
@@ -166,6 +172,21 @@ class RunGraph:
         score = base
         if (node, sid) in self.executed:
             score = .55 * base + .45 * local
+            if (symbol.name == '__init__' and '.' in sid.partition('::')[2]
+                    and re.search(r'\b(initial|default|starting)\b', item.text, re.I)):
+                owner = sid.rsplit('.', 1)[0].partition('::')[2].split('.')[-1]
+                subject = set(terms(owner))
+                if subject and subject <= set(item.terms) and re.search(r'\battributes?\b', item.text, re.I):
+                    score = max(score, .72)
+            paths = self.flows[node, sid]
+            if paths:
+                flow = max(local_strength(item, lines, symbol.statements) for lines in paths)
+                score += .12 * (1 - score) * flow
+            # A passing path can still be relevant. Limit the penalty for shared helpers.
+            if spec := self.spectrum.get(sid):
+                line_score = max((spec['lines'].get(n, {}).get('ochiai', 0)
+                                  for n in self.executed[node, sid]), default=0)
+                score *= .75 + .15 * spec['ochiai'] + .10 * line_score
         elif node in self.observed:
             # A reached class/constant is an association; prefer statements
             # actually executed to incidental comments elsewhere in a class.

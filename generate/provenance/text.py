@@ -24,6 +24,14 @@ get set value values data info information result results item items type types 
 """.split())
 
 
+# Canonical forms for common code / documentation abbreviations.
+_ALIASES = {'qty': 'quantity', 'qtys': 'quantity', 'dist': 'distance', 'dept': 'department',
+            'src': 'source', 'dest': 'destination', 'pos': 'position', 'coord': 'coordinate',
+            'coords': 'coordinate', 'loc': 'location', 'min': 'minimum', 'max': 'maximum',
+            'num': 'number', 'idx': 'index', 'cfg': 'configuration', 'calc': 'calculate',
+            'km': 'kilometer', 'kms': 'kilometer', 'kilometre': 'kilometer', 'metre': 'meter'}
+
+
 def stem(w):
     for suf in ("ations", "ation", "ings", "ing", "ies", "es", "s", "ed"):
         if len(w) > len(suf) + 3 and w.endswith(suf):
@@ -50,7 +58,7 @@ def terms(text):
                 out.append(tok)
             continue
         for part in split_identifier(tok):
-            w = part.lower()
+            w = _ALIASES.get(part.lower(), part.lower())
             if len(w) < 3 or w in STOPWORDS:
                 continue
             w = stem(w)

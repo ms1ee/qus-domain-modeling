@@ -53,6 +53,8 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
               'rollback_to_round', 'active_passed', 'active_source_hash', 'active_validation_round')}
     if record.get('reused_initial'):
         entry['reused_initial'] = True
+    if 'item_changes' in record:
+        entry['item_changes'] = record['item_changes']
     if 'kg' in record:
         entry['kg'] = record['kg']
     if 'kg_evaluation' in record:
@@ -72,7 +74,7 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
                  phase=record.get('phase', 'recorded'), updated_at=now())
     if total is not None:
         state['total'] = total
-    if budget_round == 0 and charged:
+    if budget_round == 0 and charged and (validation or not state['identity'].get('initial_policy')):
         state.update(initial_round=number, initial_passed=score)
     if score is not None and (state['best_passed'] is None or score > state['best_passed']):
         state.update(best_round=number, best_passed=score)

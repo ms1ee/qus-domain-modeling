@@ -44,12 +44,20 @@ def targets(benchmark, trial, identity):
 def score(trial, benchmark):
     state = read(trial / 'run.json')
     identity = state['identity']
-    if identity.get('feedback_level') != 3 or state['status'] not in ('passed', 'repair_limit', 'response_retry_limit'):
+    if identity.get('feedback_level') != 3 or state['status'] not in ('passed', 'repair_limit', 'response_retry_limit', 'unscored_initial'):
         raise ValueError(f'Expected a finished Level 3 trial: {trial}')
     gold, deleted = targets(benchmark, trial, identity)
+    sections = defaultdict(set)
+    if deleted:
+        for edit in read(benchmark / identity['task'] / (identity['prd'] + '_log.json'))['edits']:
+            if not edit['modified']:
+                for metric in edit['target_metrics']:
+                    sections[metric].add(edit['section'])
     row = {**identity, **{f'{name}@{k}': None for name in ('hit', 'precision', 'recall') for k in (1, 3, 5)},
            **{f'linked_hit@{k}': None for k in (1, 3, 5)},
            'mrr': None, 'ranked': 0, 'linked_ranked': 0, 'flagged_targets': 0,
+           'gap_alerts': 0, 'deleted_alerts': 0, 'deleted_section_matches': 0,
+           'non_deleted_observations': 0, 'non_deleted_alerts': 0,
            'deleted_only': 0, 'no_target': 0, 'conflict_candidates': 0,
            'kg_input_tokens': state.get('kg_input_tokens')}
     scores = defaultdict(list)
@@ -76,6 +84,17 @@ def score(trial, benchmark):
             metric = block['metric']
             candidates.update(tuple(sorted((p['a'], p['b']))) for p in block['conflict_pairs'])
             expected = gold.get(metric)
+            gaps = block.get('possible_gaps', [])
+            row['gap_alerts'] += int(bool(gaps))
+            if not expected and metric in deleted:
+                row['deleted_alerts'] += int(bool(gaps))
+                refs = {idx for gap in gaps for idx in gap['refs']}
+                row['deleted_section_matches'] += int(any(
+                    item['item'] in refs and item['section'] in sections[metric]
+                    for item in graph.get('review_items', [])))
+            elif metric not in deleted:
+                row['non_deleted_observations'] += 1
+                row['non_deleted_alerts'] += int(bool(gaps))
             if not expected:
                 row['deleted_only' if metric in deleted else 'no_target'] += 1
                 continue
@@ -95,6 +114,9 @@ def score(trial, benchmark):
             scores['mrr'].append(next((1 / i for i, v in enumerate(ranked, 1) if v in expected), 0))
         row['conflict_candidates'] += len(candidates)
     row.update({key: mean(values) for key, values in scores.items()})
+    for field, denominator in [('deleted_alerts', 'deleted_only'), ('deleted_section_matches', 'deleted_only'),
+                               ('non_deleted_alerts', 'non_deleted_observations')]:
+        row[field + '_rate'] = row[field] / row[denominator] if row[denominator] else None
     row.update(item_repairs=fixed, item_opportunities=attempts,
                item_repair_rate=(fixed / attempts if attempts else None))
     return row

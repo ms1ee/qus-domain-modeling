@@ -2,7 +2,7 @@
 import json
 from itertools import product
 
-from prompt import STATE_CODE_RULES
+from prompt import INITIAL_CODE_RULES, STATE_CODE_RULES
 from experiment import DEFAULT_FEEDBACK_LEVEL, validate_feedback_level
 
 
@@ -72,16 +72,23 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
                  format_error: str | None = None, history_mode='full', error_chars=6000,
                  feedback_level=DEFAULT_FEEDBACK_LEVEL, kg_text=None) -> str:
     validate_feedback_level(feedback_level)
-    sections = [STATE_CODE_RULES,
+    neutral = fixed.get('neutral_initial') and fixed.get('budget_round', 0) == 0
+    if neutral and (validation is not None or files):
+        raise ValueError('Neutral generation cannot use earlier code or test results')
+    sections = [INITIAL_CODE_RULES] if neutral else [STATE_CODE_RULES,
                 f'Code request round {fixed.get("round", 0)}; repair limit {fixed.get("max_repairs", 10)}.',
                 f'Repair budget step {fixed.get("budget_round", fixed.get("round", 0))}; '
-                f'response retry {fixed.get("response_retry", 0)}. Step 0 is initial generation.',
-                '<PRD>\n' + fixed['prd'] + '\n</PRD>',
+                f'response retry {fixed.get("response_retry", 0)}. Step 0 is initial generation.']
+    sections += ['<PRD>\n' + fixed['prd'] + '\n</PRD>',
                 '<Interface>\n' + fixed['interface'] + '\n</Interface>']
     if fixed.get('domain_model'):
         sections.append('<DomainModel>\n' + fixed['domain_model'] + '\n</DomainModel>')
     sections.append('<ProvidedFiles>\n' + json.dumps(fixed.get('provided_files', {}), sort_keys=True,
                                                     ensure_ascii=False) + '\n</ProvidedFiles>')
+    if neutral:
+        if format_error:
+            sections.append('<ResponseFeedback>\n' + _excerpt(format_error, error_chars) + '\n</ResponseFeedback>')
+        return '\n\n'.join(sections)
     sections.append('<CurrentCode>\n' + '\n'.join(
         f'<file path="{path}">\n{files[path]}\n</file>' for path in sorted(files)) + '\n</CurrentCode>')
     sections.append('<LatestValidation>\n' + json.dumps(_validation_view(validation, error_chars, feedback_level),

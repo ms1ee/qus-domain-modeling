@@ -1,6 +1,6 @@
 """Use observed generator code only. Never project raw test diagnostics."""
 import ast
-import hashlib
+from .loadability import Loadability
 import re
 
 from .relations import quantities, has_rate
@@ -114,7 +114,7 @@ def _attribute_finding(path, owner, name):
                       + (f' (observed assignments: {attrs})' if attrs else '')}
 
 
-def interface_links(root, interface, categories, cases, reached):
+def interface_links(root, interface, categories, cases, reached, *, loader=None):
     """Select public declarations by generated identifiers. Never emit the selector message."""
     if not interface:
         return []
@@ -122,49 +122,7 @@ def interface_links(root, interface, categories, cases, reached):
     files = {p.relative_to(root).as_posix(): p for p in root.rglob('*.py') if p.is_file()}
     links = []
     if categories & {'syntax_error', 'import_error', 'collection_error'}:
-        # A collection failure has no observed application function. The call
-        # graph inferred from the test would point at unrelated business logic.
-        locations = {file for file in files if any(
-            re.search(r'(?:^|[/"])src/' + re.escape(file) + r'(?::|", line |\))',
-                      case.get('message') or '', re.M) for case in cases)}
-        for file in sorted(locations):
-            package = file.endswith('/__init__.py')
-            stem = file.removesuffix('/__init__.py') if package else file[:-3]
-            module = stem.replace('/', '.')
-            findings = []
-            try:
-                tree = ast.parse(files[file].read_text(encoding='utf-8'))
-            except SyntaxError as error:
-                tree = None
-                if error.lineno:
-                    findings.append({'kind': 'syntax', 'line': error.lineno,
-                                     'statement': hashlib.sha256((error.text or str(error.lineno)).strip().encode()).hexdigest(),
-                                     'detail': 'generated module cannot be parsed at this location'})
-            except (ValueError, RecursionError):
-                tree = None
-            if (package and 'import_error' in categories and stem + '.py' in files
-                    and any(line == module or line.startswith(module + '.') for line in public)):
-                findings.append({'kind': 'module_collision', 'line': 1,
-                                 'detail': f'{stem}.py and this package share the same import name '
-                                           f'{module}. Check which public symbols the package exports.'})
-            imports = set()
-            for node in ast.walk(tree) if tree else ():
-                if isinstance(node, ast.ImportFrom):
-                    imports.add(node.module or '')
-                    if (node.level and not package and '.' not in module and module in public
-                            and any(s.startswith('Top-level modules') for s in public)):
-                        findings.append({'kind': 'relative_import', 'line': node.lineno,
-                                         'detail': f'{ast.unparse(node)[:160]} is a relative import '
-                                                   'inside a declared top-level module. '
-                                                   'Relative imports require a parent package.'})
-                if isinstance(node, ast.Import):
-                    imports.update(a.name for a in node.names)
-            modules = {module, *imports} - {''}
-            declarations = [line.strip() for line in public if line.strip() in modules
-                            or any(line.startswith(name + '.') for name in modules)]
-            if declarations:
-                declarations = [line.strip() for line in public if line.startswith('Top-level modules')] + declarations
-                links.append({'file': file, 'declarations': declarations[:4], 'findings': findings})
+        links.extend((loader or Loadability(files, public)).links(cases, categories))
     if 'runtime_error' in categories or 'test_error' in categories:
         # Select a class from the source, never interpolate arbitrary error text.
         missing = {(m[1], m[2]) for c in cases for m in re.finditer(

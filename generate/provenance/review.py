@@ -339,3 +339,47 @@ def compare_revision(graph, limit, root, interface=''):
                  pattern_unknowns=len(changes) - len(known)),
             dict(functions=comparable, changed_functions=changed, patterns=changes,
                  passing_functions=passing, changed_passing_functions=changed_passing))
+
+
+def repair_focus(evidence, records, offset=0, max_repairs=None):
+    """Describe observed changes, including discarded edits. Do not count format retries as attempts."""
+    charged = [r for r in records if r.get('counts_as_repair')]
+    lines = []
+    if charged:
+        last = charged[-1]
+        n = last['round'] + offset
+        effect = last.get('kg_effect', {})
+        failed = {block['metric'] for block in evidence['failing']}
+        if last.get('repeat_of_round') is not None:
+            earlier = last['repeat_of_round'] + offset
+            lines.append(f'Request {n} repeated the full source of request {earlier}. '
+                         'Try a materially different change to a supported cause.')
+        if last.get('rollback_to_round') is not None:
+            lost = ', '.join(effect.get('regressed', []))
+            lines.append(f'Request {n} was rolled back' + (f' after losing {lost}' if lost else '') +
+                         '. Work from the restored code and isolate the change.')
+        if changed := effect.get('changed_passing_functions'):
+            if effect.get('regressed'):
+                lines.append('Previously passing paths changed in the same candidate that lost metrics. '
+                             'Recheck ' + ', '.join(changed[:3]) + '.')
+        relevant = {link['via'] for block in evidence['failing'] for link in block['linked_items'][:3]}
+        comparable = relevant.intersection(effect.get('functions', []))
+        if comparable and not comparable.intersection(effect.get('changed_functions', [])):
+            lines.append(f'Request {n} changed files but left these candidate definitions unchanged: '
+                         + ', '.join(sorted(comparable)[:3]) + '. Check the actual operation and its inputs.')
+        unchanged = {op['via'] for op in effect.get('patterns', [])
+                     if op['after'] is not None and op['after'] == op['before']
+                     and failed.intersection(op.get('metrics', ()))}
+        if unchanged:
+            lines.append('The observed operation stayed the same in ' + ', '.join(sorted(unchanged)[:3])
+                         + '. Changing unrelated statements did not address it.')
+        if len(charged) >= 2:
+            prior = [r.get('kg_effect', {}) for r in charged[-2:]]
+            persistent = failed.intersection(*(set(row.get('persistent', [])) for row in prior))
+            if persistent:
+                lines.append('Still failing in the last two candidates: ' + ', '.join(sorted(persistent))
+                             + '. Reconsider the underlying assumption and check an untried alternative.')
+    if max_repairs and len(charged) + 1 == max_repairs:
+        lines.append('Last repair step. Prioritize the strongest supported shared issue. '
+                     'Avoid unrelated rewrites and preserve working paths.')
+    return lines

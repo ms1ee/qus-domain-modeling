@@ -5,13 +5,16 @@ import time
 
 from .code_index import index_tests
 from .graph import RunGraph
+from .spectrum import spectra
+from .gaps import candidates
 from .prd import idf, parse_items
 from telemetry import BLOCKED, failure_category
 from .locations import interface_links
+from .loadability import Loadability
 from .patterns import attach_history, history_lines
 from .relations import expand, opposed_subjects
 from .implementation import SourceIndex
-from .review import TOP_ITEMS, displayed, grouped, inspect, review_lines, set_streaks
+from .review import TOP_ITEMS, displayed, grouped, inspect, review_lines, set_streaks, repair_focus
 
 
 def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
@@ -35,7 +38,10 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     # (metric, case index), while static resolution still uses the pytest node.
     calls = {}
     g = RunGraph(run_dir, items, weights, calls, domain=domain, opposed=opposed_subjects(items, all_items))
+    spectrum = spectra(validation['items'], g)
+    g.spectrum = spectrum['functions']
     index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'))
+    loader = None
     blocks = []
     review_items = {}
     passing = {}
@@ -45,7 +51,8 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             executed = set()
             for case_number, case in enumerate(metric['cases']):
                 node = (mid, case_number)
-                g.use_coverage(node, case.get('pg_lines', {}))
+                if node not in g.observed:
+                    g.use_coverage(node, case.get('pg_lines', {}))
                 executed.update(sid for sid in g.observed.get(node, ())
                                 if g.symbols[sid].kind == 'function')
             for sid in sorted(executed):
@@ -63,14 +70,24 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             node = (mid, case_number)
             calls[node] = tests.get(case['node'], ())
             nodes.append(node)
-            g.use_coverage(node, case.get('pg_lines', {}))
+            if node not in g.observed:
+                g.use_coverage(node, case.get('pg_lines', {}))
         strengths = g.reach(nodes)
         linked = []
-        for idx in sorted(strengths, key=lambda i: (-strengths[i], i))[:5]:
+        unique = set()
+        for idx in sorted(strengths, key=lambda i: (-strengths[i], i)):
+            fingerprint = (by_idx[idx].section, by_idx[idx].parent, ' '.join(by_idx[idx].text.lower().split()))
+            if fingerprint in unique:
+                continue
+            unique.add(fingerprint)
+            if len(unique) > 5:
+                break
             best = g.explain(nodes, idx, top=1)[0]
             _, node, via, _, shared = best
             linked.append({'item': idx, 'section': by_idx[idx].section, 'text': by_idx[idx].text,
                            'strength': round(strengths[idx], 3), 'via': via, 'shared_terms': shared,
+                           'ochiai': g.spectrum.get(via, {}).get('ochiai'),
+                           'flow_candidates': g.flows.get((node, via), [])[:3],
                            'lines': g.executed.get((node, via), []),
                            'basis': 'coverage' if node in g.observed else 'static'})
         paths = {'coverage': set(), 'static': set()}
@@ -78,7 +95,12 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             path = paths['coverage' if node in g.observed else 'static']
             path.update(sid for sid in g.reached(node) if g.symbols[sid].kind == 'function')
         symbols = {sid for n in nodes for sid in g.reached(n)}
-        contracts = interface_links(Path(run_dir) / 'src', fixed.get('interface'), categories, failures, symbols)
+        root = Path(run_dir) / 'src'
+        if loader is None and categories & BLOCKED and fixed.get('interface'):
+            files = {p.relative_to(root).as_posix(): p for p in root.rglob('*.py') if p.is_file()
+                     and 'src/' + p.relative_to(root).as_posix() not in fixed.get('provided_files', {})}
+            loader = Loadability(files, fixed['interface'].splitlines())
+        contracts = interface_links(root, fixed.get('interface'), categories, failures, symbols, loader=loader)
         primary = [link['item'] for link in linked[:TOP_ITEMS]]
         pairs, supplements = expand(primary, all_items, by_idx)
         blocks.append({'metric': mid, 'coverage': sorted(paths['coverage']),
@@ -90,13 +112,18 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
         hits = {sid: {line for node in nodes for line in g.executed.get((node, sid), ())}
                 for sid in paths['coverage']}
         block = blocks[-1]
+        block['possible_gaps'] = candidates(g, nodes, linked, all_items, fixed.get('interface'))
+        for suggestion in block['possible_gaps']:
+            for idx in suggestion['refs']:
+                it = by_idx[idx]
+                review_items[idx] = {'item': idx, 'section': it.section, 'text': it.text}
         block['reviews'] = inspect(block, index, hits, by_idx, fixed.get('interface'))
         for check in block['reviews']:
             for idx in check['refs']:
                 it = by_idx[idx]
                 review_items[idx] = {'item': idx, 'section': it.section, 'text': it.text}
     return {'source_hash': validation['source_hash'], 'validation_round': validation_round,
-            'passing_functions': passing,
+            'passing_functions': passing, 'coverage_spectrum': spectrum,
             'function_hashes': index.hashes, 'review_items': list(review_items.values()),
             'domain_vocabulary': bool(g.domain), 'failing': blocks}
 
@@ -124,12 +151,15 @@ def exposure(evidence, limit):
     if limit:
         for block in evidence['failing']:
             links, others = displayed(block, limit)
-            if links or block['interface_links']:
+            if links or block['interface_links'] or limit > 1 and block.get('possible_gaps'):
                 count += 1
             files.update(c['file'] for c in block['interface_links'])
+            files.update(path for c in block['interface_links'] for f in c.get('findings', [])
+                         for path in f.get('affected_files', []))
             files.update(link['via'].partition('::')[0] for link in links)
             files.update(f.partition('::')[0] for group in others.values() for f in group)
             if limit > 1:
+                files.update(c['via'].partition('::')[0] for c in block.get('possible_gaps', []))
                 files.update(c['via'].partition('::')[0] for c in block.get('reviews', []))
     return count, sorted('src/' + name for name in files)
 
@@ -147,7 +177,7 @@ def _issue_guidance(findings, blocked, first):
                   'module_collision': 'Check for a package shadowing a sibling module before changing callers.',
                   'syntax': 'Check the statement and its preceding delimiters and indentation.',
                   'attribute': 'Compare constructor assignments and reads with the public attribute names.'}
-        text += (' Resolve this first. ' if first else ' ') + action[findings[0]['kind']]
+        text += (' Resolve this first. ' if first else ' ') + action.get(findings[0]['kind'], 'Recheck module initialization and public exports.')
     return text
 
 
@@ -170,7 +200,7 @@ def _preserve(evidence, records):
     return lines
 
 
-def render(evidence, limit, *, records=(), offset=0):
+def render(evidence, limit, *, records=(), offset=0, max_repairs=None):
     """Expose only previously supplied inputs and paths into the generated source."""
     groups, bullets, pairs = {}, {}, set()
     checks = {}
@@ -191,11 +221,19 @@ def render(evidence, limit, *, records=(), offset=0):
             idx = link['item']
             bullets[idx] = link
             path = link['basis'] + ' ' + link['via'] + _locations(link['lines'])
+            if limit > 1 and link.get('ochiai') is not None:
+                path += f" (Ochiai {link['ochiai']:.2f})"
+                if link.get('flow_candidates'):
+                    path += ' | possible dependency ' + ' → '.join(f'L{n}' for n in link['flow_candidates'][0][:8])
             by_path.setdefault(path, []).append(f"b{idx}")
         for path, ids in by_path.items():
             rows.append(f"{path} ↔ {', '.join(ids)}")
         for basis, extra in others.items():
             rows.append(f"Other {basis} functions " + ', '.join(extra))
+        if limit > 1:
+            for gap in block.get('possible_gaps', []):
+                refs = ', '.join(f'b{i}' for i in gap['refs'])
+                rows.append(f"Possible specification gap | {gap['via']} | {refs} | {gap['detail']}")
         if not rows:
             continue
         if limit > 1:
@@ -218,6 +256,7 @@ def render(evidence, limit, *, records=(), offset=0):
     def order(entry):
         return entry[0][0], -len(entry[1])
 
+    lines.extend(repair_focus(evidence, records, offset, max_repairs))
     if checks:
         lines.append('Check shared implementation issues first. Preserve passing behavior. '
                      'The associations below are candidates, not proven causes.')
@@ -227,6 +266,9 @@ def render(evidence, limit, *, records=(), offset=0):
         guidance = _issue_guidance(list(findings.values()), len(blocked.intersection(ids)), i == 0) if limit > 1 else ''
         lines.append(f"{prefix}Priority {priority} | {len(ids)} metric{'s' if len(ids) > 1 else ''} "
                      f"({', '.join(ids)}) | {check}{guidance}")
+    if limit > 1 and any(b.get('possible_gaps') for b in evidence['failing']):
+        lines.append('Gaps are hypotheses. Do not invent missing values. Use only the supplied requirements '
+                     'and public interface as evidence.')
     implementation = []
     if limit > 1:
         for row in evidence.get('review_items', []):
@@ -245,17 +287,17 @@ def render(evidence, limit, *, records=(), offset=0):
 
 
 
-def feedback_views(evidence, *, records=(), offset=0):
+def feedback_views(evidence, *, records=(), offset=0, max_repairs=None):
     """Fit at whole link boundaries, with at most one text copy of each PRD bullet."""
     views = {}
     for limit in (TOP_ITEMS, 1):
-        text = render(evidence, limit, records=records, offset=offset)
+        text = render(evidence, limit, records=records, offset=offset, max_repairs=max_repairs)
         if text and text not in views.values():
             views[limit] = text
     return views
 
 
-def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_round, *, records=(), offset=0):
+def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_round, *, records=(), offset=0, max_repairs=None):
     """The cache belongs to run_trial. A retried response can reuse the active revision."""
     key = (validation_round, validation['source_hash'])
     built = key not in cache
@@ -272,7 +314,7 @@ def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_ro
         cache[key] = cache.pop(key)
     evidence = cache[key]
     # Rollback reuses the active source but can change which alternatives were already tried.
-    views = feedback_views(evidence, records=records, offset=offset)
+    views = feedback_views(evidence, records=records, offset=offset, max_repairs=max_repairs)
     if built:
         elapsed = time.monotonic() - start
     blocks = evidence['failing']
@@ -281,6 +323,7 @@ def request_evidence(cache, run_dir, benchmark, fixed, validation, validation_ro
     metrics = {'built': built, 'seconds': elapsed, 'validation_round': validation_round,
                'source_hash': key[1], 'failed_items': len(blocks),
                'interface_mismatches': len(mismatches),
+               'gap_candidates': sum(len(b.get('possible_gaps', [])) for b in blocks),
                'behavior_candidates': len(grouped(evidence)),
                'comparable_items': sum(b['comparable'] for b in blocks),
                'repeated_items': sum(bool(b['history']) for b in blocks),

@@ -68,3 +68,12 @@ To remove an existing generated file, use <delete path="src/path/to/file.py"/>. 
 Preserve every file that is not explicitly updated or deleted. Never return a patch/diff as file content.
 Do not ask questions; implement the requested changes in this response.
 """
+
+
+# Identical baseline instruction for all four arms, including response-format retries.
+INITIAL_CODE_RULES = """Implement the complete Python 3.10 program specified by the PRD and Interface using only the standard library.
+No tools are available. Do not emit tool calls. Return source code in your final answer.
+Follow the specified module paths, class/function names, signatures and return values exactly.
+The requirements, domain model, tests and provided files are immutable. Do not write or weaken tests.
+For each generated file return <file path="src/path/to/file.py">file content</file>.
+Include complete file contents with plain Python inside Python file blocks. Do not return a patch."""

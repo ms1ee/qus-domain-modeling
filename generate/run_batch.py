@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the existing generation/evaluation pipeline sequentially on both local models."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from datetime import datetime
 import fcntl
@@ -169,12 +169,12 @@ def validate_prd_inputs(plan):
 
 def choose_initials(plan):
     pairs = initial.resolve(plan, ROOT / 'output', ROOT / 'benchmark', plan.get('initial_from'))
-    if plan['feedback_level'] == 3:
-        plan['initial_mode'] = 'level2' if pairs else 'fresh'
+    if plan.get('shared_initial') or plan['feedback_level'] == 3:
+        plan['initial_mode'] = 'shared_l0' if plan.get('shared_initial') else 'level2' if pairs else 'fresh'
         plan['paired_initials'] = {k: v.metadata for k, v in pairs.items()}
 
 
-def execute(plan):
+def execute(plan, *, lock_held=False):
     plan = {**plan, 'feedback_level': validate_feedback_level(plan.get('feedback_level', DEFAULT_FEEDBACK_LEVEL)),
             'seed_base': plan.get('seed_base', DEFAULT_SEED_BASE),
             'max_response_retries': validate_response_retries(plan.get('max_response_retries', DEFAULT_RESPONSE_RETRIES))}
@@ -192,7 +192,7 @@ def execute(plan):
     for path in destinations:
         if path.exists():
             raise RuntimeError(f'Result directory already exists; choose a new --run-name: {path}')
-    with experiment_lock():
+    with nullcontext() if lock_held else experiment_lock():
         batch.mkdir(parents=True)
         (batch / 'logs').mkdir()
         profiles = {name: load_profile(MODELS[name][1]) for name in plan['models']}
@@ -255,7 +255,13 @@ def execute(plan):
                                                '--seed-base', str(plan['seed_base'])]
                                     if pipeline == 'modeling':
                                         command.append('--modeling')
-                                    if plan.get('paired_initials'):
+                                    if plan.get('neutral_initial'):
+                                        command.append('--neutral-initial')
+                                    if plan.get('shared_initial'):
+                                        entry = plan['paired_initials'][initial.key(model, task, pipeline, seed)]
+                                        command.extend(['--shared-initial', plan['shared_initial'],
+                                                        '--initial-state-hash', entry['initial_state_hash']])
+                                    elif plan.get('paired_initials'):
                                         entry = plan['paired_initials'][initial.key(model, task, pipeline, seed)]
                                         command.extend(['--initial-from', entry['initial_batch'],
                                                         '--initial-hash', entry['initial_source_hash']])
@@ -299,7 +305,11 @@ def execute(plan):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    if '--study' in (sys.argv[1:] if argv is None else argv):
+        from study import main as run_study
+        return run_study(argv)
+    parser = argparse.ArgumentParser(description=__doc__,
+        epilog='Use --study --help for the shared Level 0-3 comparison (seed 42, 5 repairs).')
     parser.add_argument('--models', nargs='+', choices=LOCAL_MODELS, default=LOCAL_MODELS,
                         help='Models to run in the supplied order (default: both models)')
     parser.add_argument('--projects', nargs='+', choices=PROJECTS, default=PROJECTS,
