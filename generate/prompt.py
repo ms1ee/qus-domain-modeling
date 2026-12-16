@@ -84,3 +84,15 @@ Trace from each failed item to the PRD, derived automatically from the code its 
 
 ## Level 3 when the trace could not be computed for a round (recorded in rounds/NN/kg/meta.json)
 KG_UNAVAILABLE = "(not available for this round)"
+
+## Repair step with the clarification channel (--clarify). DRAFT wording (clarify-draft-v1), not yet agreed.
+## Differs from REPAIR_PROMPT only by the clarification paragraph; "Do not ask questions." is removed.
+REPAIR_PROMPT_CLARIFY = """The program was run against hidden unit tests.
+%s
+You will not get more information about the tests than this.
+If you conclude that a failure comes from the PRD itself (a missing, contradictory, or ambiguous requirement) rather than from your code, you may ask the product owner about that requirement instead of guessing:
+<clarify section="2.3">your question about the requirement</clarify>
+Use the PRD section number. One question per round is answered, together with the next test results. You may change files in the same response.
+Otherwise, decide on the most likely cause and fix the program in this response.
+Output only the files you change, each with its complete content, in the same <file path="src/..."> format. Files you do not output are kept as they are.
+"""

@@ -11,6 +11,7 @@ import evaluate
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
+CLARIFY_EDITS = []  # defect log edits for the simulated product owner (--clarify)
 FILE_BLOCK = re.compile(r'<file path="([^"]+)">\n?(.*?)</file>', re.DOTALL)
 FENCE = re.compile(r"^```[\w-]*\n(.*?)\n?```\s*$", re.DOTALL)
 
@@ -115,6 +116,14 @@ def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usag
         else:
             usage["repairs"].append(u)
         print("  [*] Round %d: passed %d/%d" % (n, score["passed"], score["total"]))
+        answers = None
+        if meta.get("clarify") and n > 0:  # questions are allowed in repair turns only
+            from clarify import clarify_round
+            answers, rec = clarify_round(response, CLARIFY_EDITS, round_dir)
+            u["clarify"] = {"oracle_rule": rec["oracle_rule"], "asked": rec["asked"],
+                            "matched": [a["matched_edit"] for a in rec["answered"]]}
+            if rec["asked"]:
+                print("  [*] Clarification: %d asked, matched %s" % (rec["asked"], u["clarify"]["matched"]))
         if score["passed"] == score["total"] or n == max_repairs:
             break
         kg_block = None
@@ -126,8 +135,13 @@ def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usag
                                                   "block_chars", "block_sha256", "used_coverage")}
             if not kg_meta.get("ok"):
                 print("  [Warning] KG evidence failed: %s" % kg_meta.get("error"))
-        messages.append({"role": "user",
-                         "content": REPAIR_PROMPT % feedback_text(score, meta["feedback"], kg_block)})
+        fb_text = feedback_text(score, meta["feedback"], kg_block)
+        if meta.get("clarify"):
+            if answers:
+                fb_text += "\n\n" + answers
+            messages.append({"role": "user", "content": REPAIR_PROMPT_CLARIFY % fb_text})
+        else:
+            messages.append({"role": "user", "content": REPAIR_PROMPT % fb_text})
 
     shutil.copytree(src, os.path.join(run_dir, "src"))
     evaluate.finalize_run(run_dir, meta, scores)
@@ -189,6 +203,10 @@ def log_gen_info(outdir, args):
             f.write("KG policy: %s\n" % KG_POLICY)
             f.write("KG params: %s, render: linked %d, code %d, consts %d, conflicts %s\n"
                     % (json.dumps(PARAMS, sort_keys=True), MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS))
+        if args.clarify:
+            from clarify import ORACLE_RULE, MAX_QUESTIONS, MIN_SHARED, MIN_SHARED_NOSEC
+            f.write("Clarify: %s, max questions %d, min shared %d/%d\n"
+                    % (ORACLE_RULE, MAX_QUESTIONS, MIN_SHARED, MIN_SHARED_NOSEC))
         f.write("Start Time: %d\n" % int(time.time()))
         f.write("Commit Hash: %s\n\n" % commit)
 
@@ -205,6 +223,8 @@ def main():
                         help="test feedback: 0 none, 1 passed count, 2 + failed item titles, "
                              "3 = 2 + KG evidence (provenance/loop.py)")
     parser.add_argument("--max-repairs", type=int, default=5, help="repair rounds (feedback 1, 2, 3)")
+    parser.add_argument("--clarify", action="store_true",
+                        help="repair turns may ask the product owner (generate/clarify.py); feedback 2 or 3")
     args = parser.parse_args()
 
     prd_path = os.path.join(BENCHMARK_DIR, args.task, "%s_PRD.md" % args.prd)
@@ -219,8 +239,16 @@ def main():
     os.makedirs(outdir, exist_ok=True)
     log_gen_info(outdir, args)
 
+    if args.clarify and args.feedback not in (2, 3):
+        print("--clarify needs --feedback 2 or 3")
+        exit(1)
+    global CLARIFY_EDITS
+    if args.clarify:
+        from clarify import load_edits
+        # the simulated product owner only; kept out of meta so it never reaches result.json or prompts
+        CLARIFY_EDITS = load_edits(BENCHMARK_DIR, args.task, args.prd)
     pipeline = "modeling" if args.modeling else "direct"
-    fb = "-fb%d" % args.feedback if args.feedback else ""
+    fb = "-fb%d%s" % (args.feedback, "c" if args.clarify else "") if args.feedback else ""
     for i in range(args.iters):
         run_dir = os.path.join(outdir, "%s-%s-%s%s-iter-%d" % (args.task, args.prd, pipeline, fb, i))
         if os.path.isfile(os.path.join(run_dir, "usage.json")):
@@ -232,7 +260,7 @@ def main():
             shutil.rmtree(run_dir)
         print("[*] Generating %s" % run_dir)
         meta = {"task": args.task, "prd": args.prd, "pipeline": pipeline,
-                "feedback": args.feedback, "iter": i}
+                "feedback": args.feedback, "iter": i, "clarify": args.clarify}
         run_once(llm, meta, prd, args.modeling, run_dir, args.max_repairs)
 
     print("All generations done!")

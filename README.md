@@ -32,6 +32,8 @@ python eval/evaluate.py Claude-Haiku-5.5 vanilla10-1124
   - 3: 2 + KG 근거만 더한 ablation (`provenance/loop.py`, `kg_policy=kgonly-v1`, 보고서 표기 **L3-kgonly**). 채은 학생 LM Studio 실행기의 Level 3(`pg-3665973-code-repair-v5`: KG + 인터페이스 점검·이력·회귀 안내)과는 다른 정의이므로 결과를 섞지 않는다. 채점이 끝난 회차마다 그 회차의 `src/`를 coverage로 다시 실행해, 실패 항목의 테스트가 실행한 함수·상수와 그 코드와 단어를 공유하는 PRD 문장을 실패 항목 제목 아래에 붙인다. 항목 ID, pytest 노드 이름, 오류 메시지는 주지 않아 2와의 차이는 KG 근거뿐이다. 결함 로그는 읽지 않는다. `pip install pytest-cov coverage` 필요.
     - 회차별 `rounds/NN/kg/`에 `coverage.json`, `evidence.json`, `block.txt`(붙인 텍스트), `meta.json`(소요 시간, block sha256, 설정, 실패 시 오류)을 남기고, `usage.json`의 각 repair에 `kg` 요약을 둔다. 근거 계산이 실패한 회차는 `(not available for this round)`를 보내고 `kg.ok: false`로 따로 센다.
     - `generate/run_kg.sh <outdir> [iters] [jobs]`: 29(결함 3종) + 44 complete, direct·modeling에서 2와 3을 같은 코드 버전으로 함께 실행한다.
+  - `--clarify` (2 또는 3과 함께): 수정 회차에서 모델이 `<clarify section="2.3">질문</clarify>`으로 제품 책임자에게 요구사항을 물을 수 있다 (`generate/clarify.py`, `oracle_rule=clarify-draft-v1`, **DRAFT**). 시뮬레이션된 제품 책임자는 결함 로그를 보고, 질문과 겹치는 편집이 있으면 원래 문장을, 없으면 "stands as written"을 다음 피드백에 붙인다. 결함 로그를 채점 밖에서 읽는 유일한 곳이며 `result.json`에는 남기지 않는다. 회차별 `rounds/NN/clarify.json`, `usage.json`의 `clarify` 요약. run 폴더 이름은 `-fb2c`, `-fb3c`.
+    - `generate/run_clarify.sh <outdir> [iters] [jobs] [vanilla_iters]`: 29(결함 3종) + 44 complete와 두 과제의 vanilla(오탐 측정)에서 2c, 3c 실행.
   - 수정 응답은 바뀐 파일만 받고, 나머지 파일은 이전 회차 것을 유지한다.
   - run 폴더는 `<task>-<prd>-<pipeline>-fb<N>-iter-<i>/`. `rounds/NN/`에 회차별 `feedback.txt`(받은 피드백), `response.txt`, `src/`, `result.json`을 두고, 최종 `src/`와 `result.json`(`rounds`: 회차별 통과 수, `initial_passed`, `final_passed`, `gain`)을 run 폴더에 둔다. 주 지표는 마지막 회차 점수.
 - 태그 정리(`eval/README.md`)는 생성 단계에서 자동으로 하고, 정리한 파일은 `tag_cleanup.txt`에 남긴다.
