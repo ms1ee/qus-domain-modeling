@@ -56,7 +56,7 @@ The following domain model was derived from the PRD. Use it as a reference for t
 </DomainModel>
 """
 
-## Repair step (feedback level 1, 2): user turn after each scored round. %s: FEEDBACK_L1 or FEEDBACK_L2
+## Repair step (feedback level 1, 2, 3): user turn after each scored round. %s: FEEDBACK_L1, _L2 or _L3
 REPAIR_PROMPT = """The program was run against hidden unit tests.
 %s
 You will not get more information about the tests than this. Do not ask questions.
@@ -71,3 +71,16 @@ FEEDBACK_L1 = "%d of %d test items passed."
 FEEDBACK_L2 = """%d of %d test items passed.
 Failed test items:
 %s"""
+
+## Level 3: level 2 + KG evidence (provenance/loop.py). Same failed item titles as level 2, then the
+## trace from each failed item to the code its tests executed and the PRD statements that code links to.
+## No metric ids, pytest node names or failure messages, so level 3 adds only the KG evidence.
+## [Decision needed] wording below is a draft; changing it changes the prompt hash of the batch.
+FEEDBACK_L3 = FEEDBACK_L2 + """
+
+Trace from each failed item to the PRD, derived automatically from the code its tests executed
+(it links by shared words and may be incomplete or wrong):
+%s"""
+
+## Level 3 when the trace could not be computed for a round (recorded in rounds/NN/kg/meta.json)
+KG_UNAVAILABLE = "(not available for this round)"

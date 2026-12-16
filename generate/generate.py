@@ -6,6 +6,7 @@ from prompt import *
 from llm import make_llm
 
 sys.path.insert(0, os.path.join(ROOT_DIR, "eval"))
+sys.path.insert(0, ROOT_DIR)  # provenance/ (feedback level 3)
 import evaluate
 
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
@@ -72,10 +73,13 @@ def write_src(src, files, rejected, cleanup, task, log_dir):
              ", tag cleanup in %d file(s)" % len(cleanup) if cleanup else ""))
 
 
-def feedback_text(score, level):
+def feedback_text(score, level, kg_block=None):
     if level == 1:
         return FEEDBACK_L1 % (score["passed"], score["total"])
     failed = ["- " + item["title"] for item in score["items"].values() if item["status"] != "pass"]
+    if level == 3:
+        return FEEDBACK_L3 % (score["passed"], score["total"], "\n".join(failed),
+                              (kg_block or KG_UNAVAILABLE).rstrip())
     return FEEDBACK_L2 % (score["passed"], score["total"], "\n".join(failed))
 
 
@@ -113,8 +117,17 @@ def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usag
         print("  [*] Round %d: passed %d/%d" % (n, score["passed"], score["total"]))
         if score["passed"] == score["total"] or n == max_repairs:
             break
+        kg_block = None
+        if meta["feedback"] == 3:
+            from provenance.loop import kg_round  # level 3 only: needs pytest-cov
+            print("  [*] KG evidence (round %d)" % n)
+            kg_block, kg_meta = kg_round(round_dir, run_dir, meta["task"], meta["prd"], BENCHMARK_DIR)
+            u["kg"] = {k: kg_meta.get(k) for k in ("ok", "error", "seconds", "failing_items",
+                                                  "block_chars", "block_sha256", "used_coverage")}
+            if not kg_meta.get("ok"):
+                print("  [Warning] KG evidence failed: %s" % kg_meta.get("error"))
         messages.append({"role": "user",
-                         "content": REPAIR_PROMPT % feedback_text(score, meta["feedback"])})
+                         "content": REPAIR_PROMPT % feedback_text(score, meta["feedback"], kg_block)})
 
     shutil.copytree(src, os.path.join(run_dir, "src"))
     evaluate.finalize_run(run_dir, meta, scores)
@@ -171,6 +184,10 @@ def log_gen_info(outdir, args):
                 % (args.task, args.prd, "modeling" if args.modeling else "direct", args.iters))
         f.write("Feedback: %d, Max repairs: %d\n"
                 % (args.feedback, args.max_repairs if args.feedback else 0))
+        if args.feedback == 3:
+            from provenance.loop import PARAMS, MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS
+            f.write("KG params: %s, render: linked %d, code %d, consts %d, conflicts %s\n"
+                    % (json.dumps(PARAMS, sort_keys=True), MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS))
         f.write("Start Time: %d\n" % int(time.time()))
         f.write("Commit Hash: %s\n\n" % commit)
 
@@ -183,9 +200,10 @@ def main():
     parser.add_argument("iters", type=int)
     parser.add_argument("outdir", help="output/<model>/<outdir>")
     parser.add_argument("--modeling", action="store_true", help="PRD -> Modeling -> Code")
-    parser.add_argument("--feedback", type=int, choices=[0, 1, 2], default=0,
-                        help="test feedback: 0 none, 1 passed count, 2 + failed item titles")
-    parser.add_argument("--max-repairs", type=int, default=5, help="repair rounds (feedback 1, 2)")
+    parser.add_argument("--feedback", type=int, choices=[0, 1, 2, 3], default=0,
+                        help="test feedback: 0 none, 1 passed count, 2 + failed item titles, "
+                             "3 = 2 + KG evidence (provenance/loop.py)")
+    parser.add_argument("--max-repairs", type=int, default=5, help="repair rounds (feedback 1, 2, 3)")
     args = parser.parse_args()
 
     prd_path = os.path.join(BENCHMARK_DIR, args.task, "%s_PRD.md" % args.prd)
