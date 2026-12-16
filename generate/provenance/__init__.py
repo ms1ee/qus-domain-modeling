@@ -1,8 +1,5 @@
-"""Online, single-trial subset of feat/provenance at 3665973.
+"""Trial-local provenance search based on feat/provenance at 3665973.
 
-The team PG provides the chapter-2 index and function vocabulary. V6 combines
-public contract checks and related rules with execution spectra, possible data
-dependencies and specification gaps. Passing paths and discarded alternatives
-are tracked within this trial only. No defect labels enter generation.
-See README_LMSTUDIO.md.
+The online v8 projection lives in retrieval.py. Levels 1–3 use the same
+code diagnostics outside this projection. No defect labels enter generation.
 """

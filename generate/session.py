@@ -58,6 +58,8 @@ def record_round(run_dir: Path, state: dict, record: dict) -> None:
         entry['rejected_sha256'] = record['rejected_sha256']
     if 'item_changes' in record:
         entry['item_changes'] = record['item_changes']
+    if 'edit_effect' in record:
+        entry['edit_effect'] = record['edit_effect']
     if 'kg' in record:
         entry['kg'] = record['kg']
     if 'kg_evaluation' in record:

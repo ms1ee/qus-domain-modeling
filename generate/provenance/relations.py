@@ -12,6 +12,8 @@ _RATE = re.compile(rf'\b(?:per|every|each)\s+(?:additional\s+)?({_NUMBER})\s*({_
 _THRESHOLD = re.compile(rf'\b(?:over|above|beyond|after|exceeding)\s+({_NUMBER})\s*({_UNIT})\b', re.I)
 _OPPOSITES = (('directed', 'undirected'), ('bidirectional', 'unidirectional'),
               ('ascending', 'descending'), ('enabled', 'disabled'), ('allowed', 'forbidden'))
+_EXCEPTION = re.compile(r'\b(?:fallback|except\w*|instead|unless|otherwise|even if|only if)\b', re.I)
+_NEGATED = {'not', 'never', 'cannot'}
 
 
 def quantity(number, unit):
@@ -55,6 +57,42 @@ def _signature(text):
             set(re.findall(_NUMBER, body)), set(terms(body)) - {'per', 'meter', 'kilometer', 'yuan'})
 
 
+def _opposite(a, b, aw, bw):
+    """Treat a reversed predicate as a candidate only within a comparable scope."""
+    if (aw | bw) & _NEGATED:
+        if bool(aw & _NEGATED) == bool(bw & _NEGATED):
+            return False
+        def predicate(text):
+            return re.sub(r'\b(?:do|does|can|not|never|cannot|must|shall|should)\b', ' ', text.casefold())
+        left, right = [re.findall(r'\w+', predicate(t)) for t in (a.text, b.text)]
+        return left == right and len(left) >= 2
+    for left, right in _OPPOSITES:
+        if (left in aw and right in bw) or (right in aw and left in bw):
+            if {left, right} <= aw or {left, right} <= bw:
+                continue
+            if left in ('directed', 'bidirectional'):
+                # Architecture and functional descriptions of a graph often differ in length.
+                return True
+            def subject(text):
+                return re.findall(r'\w+', re.sub(rf'\b(?:{left}|{right})\b', '', text.casefold()))
+            if subject(a.text) == subject(b.text):
+                return True
+    return False
+
+
+def _local_subject(a, b, common, shorter):
+    """Weak context edge for nearby rules, never a conflict or a ranking boost."""
+    if a.section != b.section or a.parent != b.parent or len(common) < 2:
+        return False
+    if len(common) >= 3 and 3 * len(common) >= shorter:
+        return True
+    if len(common) == 2 and not a.parent and 2 * len(common) < shorter:
+        return False
+    def phrases(words):
+        return {(x, y) for x, y in zip(words, words[1:]) if x != y and x in common and y in common}
+    return bool(phrases(a.terms) & phrases(b.terms))
+
+
 def relation(a, b):
     """Return a candidate relationship, not a verdict on which rule is correct."""
     aw, ar, at, ai, an, av = _signature(a.text)
@@ -62,10 +100,7 @@ def relation(a, b):
     common = {w for w in (av & bv) if not w[0].isdigit()}
     if not common - {'additional', 'increment', 'every', 'over', 'above'}:
         return None
-    for left, right in _OPPOSITES:
-        if (left in aw and right in bw) or (right in aw and left in bw):
-            return 'opposing terms'
-    if len(common) >= 2 and bool({'not', 'never', 'cannot'} & aw) != bool({'not', 'never', 'cannot'} & bw):
+    if _opposite(a, b, aw, bw):
         return 'opposing terms'
     if ar or br:
         if not (ar and br and ar[0] == br[0] and at == bt):
@@ -96,6 +131,11 @@ def relation(a, b):
             return 'different values'
         if {u for u, _ in quantities(a.text)} == {u for u, _ in quantities(b.text)} and len(quantities(a.text)) == 1:
             return 'different values'
+    if (a.section == b.section and len(common) >= 2 and
+            (_EXCEPTION.search(b.text) or _EXCEPTION.search(a.text))):
+        return 'related rule'
+    if _local_subject(a, b, common, min(len(av), len(bv))):
+        return 'related rule'
     if len(common) >= 3 and len(common) >= .45 * max(len(av), len(bv)):
         return 'related rule'
     return None
@@ -117,7 +157,7 @@ def _class_context(primary, all_items, owners):
             if a.section == b.section or b.idx in primary or not any(s <= set(b.terms) for s in matched):
                 continue
             bw = _signature(b.text)[0]
-            if any((x in aw and y in bw) or (y in aw and x in bw) for x, y in _OPPOSITES):
+            if _opposite(a, b, aw, bw):
                 return [{'a': a.idx, 'b': b.idx, 'relation': 'opposing terms'}]
     return []
 
@@ -187,7 +227,7 @@ def _comparisons(a, b, kind, all_items):
     return list(observations.values())
 
 
-def expand(primary, all_items, by_idx, limit=2, *, owners=()):
+def expand(primary, all_items, by_idx, limit=2, *, owners=(), compare=True):
     """Rank chapter 2 first. Attach up to two contextual links per metric from anywhere."""
     pairs, secondary = [], {}
     seen = set()
@@ -203,11 +243,14 @@ def expand(primary, all_items, by_idx, limit=2, *, owners=()):
                 continue
             seen.add(key)
             kind = relation(a, b)
-            if not kind or (kind == 'related rule' and b.section.split('.')[0] == '2'):
+            if not kind or (kind == 'related rule' and b.section.split('.')[0] == '2'
+                            and (a.section != b.section or b.idx in primary)):
                 continue
             pairs.append({'a': idx, 'b': b.idx, 'relation': kind})
     pairs.sort(key=lambda p: (p['relation'] in ('parent rule', 'related rule'),
                               p['relation'] == 'related rule', p['b'] in primary,
+                              by_idx[p['b']].section != by_idx[p['a']].section,
+                              not _EXCEPTION.search(by_idx[p['b']].text),
                               primary.index(p['a']), p['b']))
     if len(pairs) < limit:
         pairs.extend(_class_context(primary, all_items, owners))
@@ -219,7 +262,7 @@ def expand(primary, all_items, by_idx, limit=2, *, owners=()):
         if len(selected) == limit:
             break
     for p in selected:
-        if p['relation'] in ('different rates', 'opposing terms', 'different bounds'):
+        if compare and p['relation'] in ('different rates', 'opposing terms', 'different bounds'):
             p['context'] = _comparisons(by_idx[p['a']], by_idx[p['b']], p['relation'], all_items)
         for idx in [p['a'], p['b'], *(entry['source'] for entry in p.get('context', []))]:
             if idx not in primary:

@@ -32,6 +32,7 @@ class Symbol:
     dependencies: list = field(default_factory=list)
     statements: dict = field(default_factory=dict)
     loads: set = field(default_factory=set)   # simple names read in the body
+    self_calls: set = field(default_factory=set)  # direct self/cls calls, for static context only
 
 
 def _comments(source):
@@ -48,6 +49,7 @@ def _comments(source):
 class _Visitor(ast.NodeVisitor):
     def __init__(self):
         self.vocab, self.calls, self.loads = Counter(), set(), set()
+        self.self_calls = set()
 
     def visit_Name(self, n):
         self.vocab.update(terms(n.id))
@@ -73,6 +75,8 @@ class _Visitor(ast.NodeVisitor):
             self.calls.add(f.id)
         elif isinstance(f, ast.Attribute):
             self.calls.add(f.attr)
+            if isinstance(f.value, ast.Name) and f.value.id in ('self', 'cls'):
+                self.self_calls.add(f.attr)
         self.generic_visit(n)
 
 
@@ -152,6 +156,7 @@ def index_src(src_dir):
                         sv = _scan(child)
                         s.vocab.update(sv.vocab)
                         s.calls |= sv.calls
+                        s.self_calls |= sv.self_calls
                         s.loads |= sv.loads
                         s.file = rel
                         if kind == "function" and child.body:

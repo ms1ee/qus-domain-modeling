@@ -11,12 +11,12 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 import run_batch as batch
-from experiment import KG_POLICY, SHARED_POLICY, TEST_TIMEZONE
+from experiment import DIAGNOSTIC_POLICY, KG_POLICY, SHARED_POLICY, TEST_TIMEZONE
 from provenance.coverage_run import check_dependencies
 
 
-def reuse_baselines(plan, source):
-    """Point matching completed L0–L2 stages at immutable originals. Always schedule a new L3."""
+def reuse_baselines(plan, source, *, only_l0=False):
+    """Reference either L0 alone or all compatible controls. L3 is always fresh."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,89}', source) or source == plan['study']:
         raise ValueError('Select an existing study with a different name')
     output = batch.ROOT / 'output'
@@ -32,7 +32,7 @@ def reuse_baselines(plan, source):
 
     controls = {}
     for stage in old['stages']:
-        if stage['feedback_level'] == 3 or stage['run_name'] not in completed:
+        if stage['feedback_level'] > (0 if only_l0 else 2) or stage['run_name'] not in completed:
             continue
         if key(stage) in controls:
             raise ValueError('Duplicate source control')
@@ -52,7 +52,7 @@ def reuse_baselines(plan, source):
             reused.append(name)
     if not reused or len({s['run_name'] for s in plan['stages']}) != len(plan['stages']):
         raise ValueError('No matching controls or duplicate batch names')
-    plan.update(reused_from=source, reused_batches=reused)
+    plan.update(reused_from=source, reused_batches=reused, reuse_scope='l0' if only_l0 else 'l0-l2')
     sys.path.insert(0, str(batch.ROOT / 'eval'))
     from study_report import validate_baselines
     validate_baselines(plan, output)
@@ -76,6 +76,7 @@ def plan_study(name, models, projects, pipelines, variants, *, project_first=Fal
                         initial_policy=SHARED_POLICY)
             if level:
                 plan['shared_initial'] = source
+                plan['diagnostic_policy'] = DIAGNOSTIC_POLICY
             else:
                 plan['neutral_initial'] = True
             if level == 3:
@@ -83,6 +84,7 @@ def plan_study(name, models, projects, pipelines, variants, *, project_first=Fal
             stages.append(plan)
     count = len(models) * len(projects) * len(pipelines) * len(variants)
     return {'study': name, 'initial_policy': SHARED_POLICY, 'kg_policy': KG_POLICY,
+            'diagnostic_policy': DIAGNOSTIC_POLICY,
             'initials': count, 'trials': count * 4, 'max_charged_repairs': count * 15,
             'project_first': project_first, 'stages': stages}
 
@@ -139,8 +141,11 @@ def main(argv=None):
     parser.add_argument('--pipeline', choices=['direct', 'modeling', 'both'], default='both')
     parser.add_argument('--prd', nargs='+', choices=batch.PRD_VARIANTS, default=batch.PRD_VARIANTS)
     parser.add_argument('--run-name', help='New unique study name')
-    parser.add_argument('--reuse-baselines-from', metavar='STUDY',
-                        help='Reference completed matching L0–L2 batches and run missing stages plus all L3')
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument('--reuse-baselines-from', metavar='STUDY',
+                       help='Reference completed matching L0–L2 batches and run missing stages plus all L3')
+    reuse.add_argument('--reuse-l0-from', metavar='STUDY',
+                       help='Reuse compatible completed neutral L0 batches only. Run all L1–L3 from L0')
     parser.add_argument('--dry-run', action='store_true', help='Validate inputs and print the plan only')
     args = parser.parse_args(argv)
     if any(len(set(v)) != len(v) for v in [args.models, args.projects, args.prd]):
@@ -158,6 +163,8 @@ def main(argv=None):
     try:
         if args.reuse_baselines_from is not None:
             reuse_baselines(plan, args.reuse_baselines_from)
+        elif args.reuse_l0_from is not None:
+            reuse_baselines(plan, args.reuse_l0_from, only_l0=True)
         for stage in plan['stages']:
             batch.validate_prd_inputs(stage)
             if stage['run_name'] in plan.get('reused_batches', []):

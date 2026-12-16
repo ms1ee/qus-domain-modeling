@@ -1,4 +1,4 @@
-"""Per-revision PG links. Only explicitly projected evidence is sent to the model."""
+"""Shared graph builder and historical v7 diagnostic views. Online v8 uses retrieval.py."""
 import json
 from pathlib import Path
 import time
@@ -10,6 +10,7 @@ from .gaps import candidates
 from .prd import idf, parse_items
 from telemetry import BLOCKED, failure_category
 from .locations import interface_links
+from .neighbors import static_helpers
 from .loadability import Loadability, public_callables
 from .patterns import attach_history, history_lines
 from .relations import expand
@@ -17,7 +18,7 @@ from .implementation import SourceIndex
 from .review import TOP_ITEMS, displayed, grouped, inspect, review_lines, set_streaks, repair_focus
 
 
-def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
+def build_evidence(run_dir, benchmark, fixed, validation, validation_round, *, paths_only=False):
     """Build the team PG for a single active evaluation, including non-pass errors."""
     all_items = parse_items(fixed['prd'], secondary=True)
     items = [it for it in all_items if it.section.split('.')[0] == '2']
@@ -47,7 +48,7 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
                 entries.add(sid)
     spectrum = spectra(validation['items'], g)
     g.spectrum = spectrum['functions']
-    index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'))
+    index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'), hashes_only=paths_only)
     loader = None
     blocks = []
     review_items = {}
@@ -101,22 +102,15 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
         for node in nodes:
             path = paths['coverage' if node in g.observed else 'static']
             path.update(sid for sid in g.reached(node) if g.symbols[sid].kind == 'function')
-        symbols = {sid for n in nodes for sid in g.reached(n)}
-        root = Path(run_dir) / 'src'
-        if loader is None and categories & BLOCKED and fixed.get('interface'):
-            files = {p.relative_to(root).as_posix(): p for p in root.rglob('*.py') if p.is_file()
-                     and 'src/' + p.relative_to(root).as_posix() not in fixed.get('provided_files', {})}
-            loader = Loadability(files, fixed['interface'].splitlines())
-        contracts = interface_links(root, fixed.get('interface'), categories, failures, symbols, loader=loader)
         primary = [link['item'] for link in linked[:TOP_ITEMS]]
         owners = {sid.partition('::')[2].split('.')[0] for sid in paths['coverage']
                   if '.' in sid.partition('::')[2] and not sid.endswith('.__init__')}
-        pairs, supplements = expand(primary, all_items, by_idx, owners=owners)
+        pairs, supplements = expand(primary, all_items, by_idx, owners=() if paths_only else owners,
+                                    compare=not paths_only)
         coverage = sorted(paths['coverage'], key=lambda sid: (
             sid not in entries, sid.endswith('.__init__'), -g.spectrum.get(sid, {}).get('ochiai', 0), sid))
         blocks.append({'metric': mid, 'coverage': coverage,
                        'static': sorted(paths['static'] - paths['coverage']),
-                       'categories': sorted(categories), 'interface_links': contracts,
                        'linked_items': linked, 'supplements': supplements,
                        'conflict_pairs': [p for p in pairs if p['relation'] not in ('related rule', 'parent rule')],
                        'related_pairs': [p for p in pairs if p['relation'] in ('related rule', 'parent rule')]})
@@ -124,6 +118,21 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
                 for sid in paths['coverage']}
         block = blocks[-1]
         block['entrypoints'] = {sid: sorted(hits[sid]) for sid in coverage if sid in entries}
+        if paths_only:
+            block['static_helpers'] = static_helpers(block, g.symbols, items)
+            for hint in block['static_helpers']:
+                it = by_idx[hint['refs'][0]]
+                if it.idx not in primary and not any(x['item'] == it.idx for x in supplements):
+                    supplements.append({'item': it.idx, 'section': it.section, 'text': it.text})
+            continue
+        symbols = {sid for n in nodes for sid in g.reached(n)}
+        root = Path(run_dir) / 'src'
+        if loader is None and categories & BLOCKED and fixed.get('interface'):
+            files = {p.relative_to(root).as_posix(): p for p in root.rglob('*.py') if p.is_file()
+                     and 'src/' + p.relative_to(root).as_posix() not in fixed.get('provided_files', {})}
+            loader = Loadability(files, fixed['interface'].splitlines())
+        block['categories'] = sorted(categories)
+        block['interface_links'] = interface_links(root, fixed.get('interface'), categories, failures, symbols, loader=loader)
         block['possible_gaps'] = candidates(g, nodes, linked, all_items, fixed.get('interface'))
         for suggestion in block['possible_gaps']:
             for idx in suggestion['refs']:

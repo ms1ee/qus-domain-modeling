@@ -12,7 +12,7 @@ import initial
 from repair import run_trial, response_complete, finish_trial, evaluation
 from context import ContextBudgetError
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
-                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE, SHARED_POLICY,
+                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE, SHARED_POLICY, DIAGNOSTIC_POLICY,
                         iteration_seed, seed_schedule, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, TERMINAL_RESULTS, validate_response_retries
 
@@ -74,6 +74,8 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
         raise ValueError('A neutral baseline must be generated once at Level 0')
     if shared or neutral_initial:
         identity.update(initial_policy=SHARED_POLICY, initial_mode='shared_l0' if shared else 'neutral')
+    if feedback_level in (1, 2, 3):
+        identity['diagnostic_policy'] = DIAGNOSTIC_POLICY
     if feedback_level == 3:
         from provenance.coverage_run import check_dependencies
         check_dependencies()
@@ -261,6 +263,8 @@ def main():
                     and previous.get('repair_policy') == POLICY
                     and previous.get('max_response_retries') == args.max_response_retries
                     and previous['identity'].get('feedback_level') == args.feedback_level
+                    and (args.feedback_level not in (1, 2, 3)
+                         or previous['identity'].get('diagnostic_policy') == DIAGNOSTIC_POLICY)
                     and (args.feedback_level != 3 or previous['identity'].get('kg_policy') == KG_POLICY)
                     and previous['identity'].get('initial_policy') == (
                         SHARED_POLICY if args.shared_initial or args.neutral_initial else None)

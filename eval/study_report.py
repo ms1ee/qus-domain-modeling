@@ -156,7 +156,8 @@ def _trial(folder, stage, key):
             or identity['feedback_level'] != stage['feedback_level'] or state['max_repairs'] != stage['max_repairs']
             or state['max_response_retries'] != stage['max_response_retries']
             or identity['initial_policy'] != stage['initial_policy']
-            or identity.get('kg_policy') != stage.get('kg_policy')):
+            or identity.get('kg_policy') != stage.get('kg_policy')
+            or identity.get('diagnostic_policy') != stage.get('diagnostic_policy')):
         raise ValueError(f'Unexpected settings: {folder}')
     result = managed_result(folder)
     if result['status'] != state['status']:
@@ -191,6 +192,7 @@ def _group_stages(plan, output, stages):
                 or stage['max_repairs'] != (5 if level else 0) or stage['max_response_retries'] != 3
                 or stage['seeds'] != [42] or stage['seed_base'] != 42 or stage['iters'] != 1
                 or stage['test_timezone'] != TEST_TIMEZONE or stage['initial_policy'] != plan['initial_policy']
+                or (level and stage.get('diagnostic_policy') != plan.get('diagnostic_policy'))
                 or (level == 3 and stage['kg_policy'] != plan['kg_policy'])):
             raise ValueError(f'Incomplete or inconsistent batch: {name}')
         for model, task, mode in product(stage['models'], stage['projects'], stage['pipelines']):

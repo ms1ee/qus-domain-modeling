@@ -225,7 +225,8 @@ def _settings(tree, interface):
 
 class SourceIndex:
     """Index unambiguous operations by symbol and slot across two snapshots."""
-    def __init__(self, root, interface):
+    def __init__(self, root, interface, *, hashes_only=False):
+        self.hashes_only = hashes_only
         self.hashes, self.facts = {}, defaultdict(dict)
         for path in sorted(root.rglob('*.py')):
             try:
@@ -236,7 +237,7 @@ class SourceIndex:
     def _index(self, file, text, interface):
         tree = ast.parse(text)
         observations = defaultdict(list)
-        for cls, option, line, used in _settings(tree, interface):
+        for cls, option, line, used in (() if self.hashes_only else _settings(tree, interface)):
             observations[(file+'::'+cls, 'option', option)].append((used, line))
         _StripDocs().visit(tree)
 
@@ -247,6 +248,8 @@ class SourceIndex:
                 if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     name = prefix + fn.name
                     self.hashes[name] = hashlib.sha256(ast.dump(fn).encode()).hexdigest()
+                    if self.hashes_only:
+                        continue
                     for kind, slot, value, line in _facts(fn):
                         observations[(name, kind, slot)].append((value, line))
         collect(tree.body, file+'::')

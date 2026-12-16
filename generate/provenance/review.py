@@ -307,7 +307,7 @@ def displayed(block, limit):
 
 def compare_revision(graph, limit, root, interface=''):
     """Count delivered, identifiable operations once before rollback. Report unknowns separately."""
-    candidate = SourceIndex(root, interface)
+    candidate = SourceIndex(root, interface, hashes_only=graph.get('projection') == 'paths_only')
     functions, changes = set(), []
     groups = grouped(graph) if limit > 1 else {}
     if limit:
@@ -315,6 +315,9 @@ def compare_revision(graph, limit, root, interface=''):
             links, more = displayed(block, limit)
             functions.update(l['via'] for l in links)
             functions.update(x for names in more.values() for x in names)
+            if limit > 1:
+                for hint in block.get('static_helpers', []):
+                    functions.update((hint['entry'], hint['caller'], hint['via']))
         functions.update(k[0] for k in groups)
     hashes = graph['function_hashes']
     comparable = sorted(functions.intersection(hashes, candidate.hashes))

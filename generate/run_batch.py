@@ -23,7 +23,7 @@ from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
 from experiment import (DEFAULT_FEEDBACK_LEVEL, DEFAULT_SEED_BASE, SUPPORTED_FEEDBACK_LEVELS,
-                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE,
+                        FEEDBACK_HELP, KG_POLICY, TEST_TIMEZONE, DIAGNOSTIC_POLICY,
                         seed_schedule, validate_feedback_level, effective_max_repairs)
 from telemetry import DEFAULT_RESPONSE_RETRIES, POLICY, validate_response_retries
 import initial
@@ -185,6 +185,8 @@ def execute(plan, *, lock_held=False):
     validate_prd_inputs(plan)
     packages = check_project_packages(plan['projects'])
     choose_initials(plan)
+    if plan['feedback_level'] in (1, 2, 3):
+        plan['diagnostic_policy'] = DIAGNOSTIC_POLICY
     if plan['feedback_level'] == 3:
         from provenance.coverage_run import check_dependencies
         check_dependencies()
@@ -362,6 +364,8 @@ def main(argv=None):
             'feedback_level': args.feedback_level, 'seed_base': args.seed_base, 'seeds': seeds}
     if args.initial_from is not None:
         plan['initial_from'] = args.initial_from
+    if args.feedback_level in (1, 2, 3):
+        plan['diagnostic_policy'] = DIAGNOSTIC_POLICY
     if args.feedback_level == 3:
         plan['kg_policy'] = KG_POLICY
     if args.dry_run:

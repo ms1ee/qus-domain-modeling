@@ -14,6 +14,7 @@ from artifacts import (ArtifactIntegrityError, ResponseFormatError, parse_change
                        source_digest, write_json, restore_revision)
 from initial import INITIAL_FIELDS, replay_history
 from context import ContextBudgetError, build_prompt, fit_prompt
+from diagnostics import Edits, code_issues, edit_text, issue_text
 from session import create_state, now, record_round
 from tag_cleanup import normalize_response, cleanup_report, has_python_markup, has_unclaimed_fence
 from experiment import DEFAULT_FEEDBACK_LEVEL, SHARED_POLICY, validate_feedback_level, effective_max_repairs
@@ -143,6 +144,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
     protected = set(fixed.get('provided_files', {}))
     validation, validation_round, feedback = None, None, None
     kg_cache = {}
+    edits = Edits() if feedback_level in (1, 2, 3) else None
+    issues = {}
     offset = len(paired.rejected) if paired else 0
     expected_source = {}
     expected_inputs = state['input_hashes']['benchmark']
@@ -210,14 +213,20 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                 request_fixed = {**fixed, 'round': number + offset, 'max_repairs': max_repairs,
                                  'budget_round': budget_round, 'response_retry': response_retry}
                 kg_views = {}
+                if edits is not None and validation is not None:
+                    if validation['source_hash'] != record['source_hash']:
+                        raise ArtifactIntegrityError('Feedback validation does not match active source')
+                    if validation_round not in issues:
+                        issues[validation_round] = code_issues(run_dir / 'src', fixed, validation)
+                    record['code_issues'] = issues[validation_round]
+                    notes = (issue_text(record['code_issues'], feedback_level),
+                             edit_text(state['rounds'], feedback_level, offset))
+                    request_fixed['code_diagnostics'] = '\n'.join(filter(None, notes))
                 if feedback_level == 3 and validation is not None:
                     phase = 'building_kg'
-                    from provenance.evidence import exposure, request_evidence
-                    if validation['source_hash'] != record['source_hash']:
-                        raise ArtifactIntegrityError('PG validation does not match active source')
+                    from provenance.retrieval import exposure, request_evidence
                     evidence, kg_views, record['kg'] = request_evidence(
-                        kg_cache, run_dir, benchmark, fixed, validation, validation_round,
-                        records=state['rounds'], offset=offset, max_repairs=max_repairs)
+                        kg_cache, run_dir, benchmark, fixed, validation, validation_round)
                     write_json(directory / 'kg.json', evidence)
                     guard()
                     phase = 'preparing_input'
@@ -303,7 +312,7 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
             if record['response_status'] == 'complete':
                 if validation is None or validation['source_hash'] != current_hash:
                     # A new revision cannot inherit the previous revision's test score.
-                    previous = validation
+                    previous, parent_round = validation, validation_round
                     validation, validation_round = None, None
                     record.update(validation=None, validation_round=None)
                     phase = 'evaluating'
@@ -316,6 +325,10 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
                     finally:
                         record['validation_seconds'] = time.monotonic() - validation_started
                     validation_round = number
+                    if edits is not None:
+                        record['edit_effect'] = edits.observe(number, directory / 'src', parent_round)
+                        if previous is not None:
+                            record['edit_effect']['before_passed'] = previous['passed']
                     if previous is not None:
                         record['item_changes'] = {
                             key: [mid for mid, item in previous['items'].items()

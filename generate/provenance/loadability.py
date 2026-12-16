@@ -135,8 +135,10 @@ class Loadability:
         self.public = _package_declarations(public)
         self.top_level = [s.strip() for s in public if s.startswith('Top-level module')]
         self.records = {}
-        modules = _public_modules(self.public)
+        self.modules = modules = _public_modules(self.public)
+        self.callables = public_callables('\n'.join(public))
         trees, names, repeated = {}, {}, defaultdict(list)
+        self.trees = trees
         edges = defaultdict(dict)
         for file, path in sorted(files.items()):
             package = file.endswith('/__init__.py')

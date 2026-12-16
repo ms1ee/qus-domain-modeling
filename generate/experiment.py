@@ -4,11 +4,12 @@ DEFAULT_SEED_BASE = 42
 DEFAULT_FEEDBACK_LEVEL = 1
 TEST_TIMEZONE = 'UTC'  # Only the isolated pytest subprocess gets this TZ.
 SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 3, 4)
-KG_POLICY = 'pg-3665973-code-repair-v7'
+KG_POLICY = 'pg-3665973-code-repair-v8'
+DIAGNOSTIC_POLICY = 'public-code-and-edit-history-v1'
 SHARED_POLICY = 'neutral-initial-v2'
 FEEDBACK_HELP = ('0: initial evaluation only, keeping output retries; 1: score (default); '
                  '2: score and item outcomes; 3: level 2 plus provenance for code repair; '
-                 '4: detailed failures. Levels 1-4 include filtered repair history.')
+                 '4: detailed failures. Levels 1-3 share code diagnostics. Levels 1-4 include filtered repair history.')
 # llama.cpp reserves UINT32_MAX for a fresh random seed, not a fixed seed.
 MAX_SEED = 2**32 - 2
 

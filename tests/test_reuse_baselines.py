@@ -48,3 +48,31 @@ def test_refresh_keeps_old_arms_and_creates_all_missing_arms(batch_repo, endpoin
     rejected = execute(repo, env, *args, '--run-name', 'bad', '--dry-run', cli_defaults=True)
     assert rejected.returncode != 0 and 'integrity' in rejected.stderr.lower()
     assert not (repo/'output/studies/bad').exists() and before == events.read_bytes()
+
+
+def test_refresh_only_initial_reuses_l0_and_rebuilds_every_feedback_arm(batch_repo, endpoint):
+    repo, env = batch_repo
+    benchmark(repo/'benchmark', '37')
+    with (repo/'generate/config.py').open('a') as config:
+        config.write('\nBENCHMARKS["37"]["interface"] = "calculator\\n  add(a,b)"\n')
+    args = ['--study', '--project-first', '--models', 'Qwen3-Coder-30B',
+            '--pipeline', 'direct', '--prd', 'vanilla', '--projects', '37']
+    with endpoint([(200, completion(v)) for v in (BAD, GOOD, GOOD, GOOD)]) as (url, _):
+        env['LMSTUDIO_API_BASE'] = url
+        first = execute(repo, env, *args, cli_defaults=True)
+    assert first.returncode == 0, first.stdout[-500:] + first.stderr
+    saved = {f: f.read_bytes() for f in (repo/'output').rglob('run.json')}
+    with endpoint([(200, completion(GOOD))]*3) as (url, requests):
+        env['LMSTUDIO_API_BASE'] = url
+        result = execute(repo, env, *args, '--reuse-l0-from', 'fixture', '--run-name', 'new', cli_defaults=True)
+    assert result.returncode == 0, result.stdout[-500:] + result.stderr
+    assert len(requests) == 3
+    assert all(f.read_bytes() == data for f, data in saved.items())
+    directory = repo/'output/studies/new'
+    plan = artifact(directory/'study.json')
+    assert plan['reused_batches'] == ['fixture_t37_p0_l0']
+    for arm in plan['stages'][1:]:
+        assert arm['shared_initial'] == 'fixture_t37_p0_l0'
+        assert arm['diagnostic_policy'] == plan['diagnostic_policy']
+    assert [r['batch'] for r in artifact(directory/'report.json')['trials']] == [
+        'fixture_t37_p0_l0', 'new_t37_p0_l1', 'new_t37_p0_l2', 'new_t37_p0_l3']

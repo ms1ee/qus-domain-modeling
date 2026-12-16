@@ -95,6 +95,8 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
         f'<file path="{path}">\n{files[path]}\n</file>' for path in sorted(files)) + '\n</CurrentCode>')
     sections.append('<LatestValidation>\n' + json.dumps(_validation_view(validation, error_chars, feedback_level),
                                                        ensure_ascii=False, indent=2) + '\n</LatestValidation>')
+    if feedback_level in (1, 2, 3) and validation and fixed.get('code_diagnostics'):
+        sections.append('<CodeDiagnostics>\n' + fixed['code_diagnostics'] + '\n</CodeDiagnostics>')
     if feedback_level == 3 and validation and kg_text:
         sections.append('<Provenance>\n' + kg_text + '\n</Provenance>')
     if format_error:
@@ -112,9 +114,11 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
         policies.extend([('none', 1500), ('none', 400)])
     # Preserve the level-2 history and code budget. Reduce optional evidence first.
     views = kg_views if feedback_level == 3 and validation and kg_views else {}
-    options = [*views.items(), (0, '')]
-    for (mode, chars), (limit, kg_text) in product(policies, options):
-        prompt = build_prompt(fixed, files, validation, history, format_error=format_error,
+    options = [(fixed, limit, text) for limit, text in [*views.items(), (0, '')]]
+    if fixed.get('code_diagnostics'):
+        options.append(({**fixed, 'code_diagnostics': ''}, 0, ''))
+    for (mode, chars), (selected, limit, kg_text) in product(policies, options):
+        prompt = build_prompt(selected, files, validation, history, format_error=format_error,
                               history_mode=mode, error_chars=chars, feedback_level=feedback_level, kg_text=kg_text)
         measured = preflight(prompt)
         context = measured['runtime']['context_length']
@@ -123,6 +127,8 @@ def fit_prompt(fixed: dict, files: dict, validation: dict | None, history: list[
             omissions = []
             if views and limit < max(views):
                 omissions.append('kg_reduced' if limit else 'kg_omitted')
+            if fixed.get('code_diagnostics') and not selected.get('code_diagnostics'):
+                omissions.append('code_diagnostics_omitted')
             if feedback_level != 0 and mode != 'full':
                 omissions.append('older_history')
             if feedback_level != 0 and mode == 'none':

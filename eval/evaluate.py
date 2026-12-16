@@ -260,7 +260,7 @@ SUMMARY_FIELDS = ['task', 'prd', 'pipeline', 'iter', 'feedback_level', 'seed', '
                   'source_hash', 'llm_seconds', 'validation_seconds', 'elapsed_seconds',
                   'input_tokens', 'output_tokens', 'reasoning_tokens', 'cache_read_tokens',
                   'http_attempts', 'retries', 'error', 'test_timezone']
-SUMMARY_FIELDS += INITIAL_FIELDS + list(COUNTER_FIELDS) + USAGE_FIELDS + ['kg_policy', *KG_FIELDS,
+SUMMARY_FIELDS += INITIAL_FIELDS + list(COUNTER_FIELDS) + USAGE_FIELDS + ['diagnostic_policy', 'kg_policy', *KG_FIELDS,
     'repair_policy', 'max_response_retries', 'last_attempt', 'failure_counts', 'evaluation_failure_counts']
 
 
@@ -345,11 +345,12 @@ def summarize(outdir, results):
 
     groups = defaultdict(list)
     for r in results:
-        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), r.get('kg_policy'), r.get('initial_mode'))].append(r)
+        groups[(r["task"], r["prd"], r["pipeline"], r.get('feedback_level'), r.get('kg_policy'),
+                r.get('initial_mode'), r.get('diagnostic_policy'))].append(r)
     measured = {k: [r for r in v if r.get('passed') is not None and r.get('total')] for k, v in groups.items()}
     rate = {k: sum(r['passed'] / r['total'] for r in v) / len(v) for k, v in measured.items() if v}
     for key in sorted(groups, key=lambda key: (*key[:3], str(key[3:]))):
-        task, prd, pipeline, feedback_level, kg_policy, initial_mode = key
+        task, prd, pipeline, feedback_level, kg_policy, initial_mode, diagnostics = key
         runs = groups[key]
         score = f'{rate[key] * 100:.1f}%' if key in rate else 'unmeasured'
         level = feedback_level if feedback_level is not None else 'unknown'
@@ -358,7 +359,9 @@ def summarize(outdir, results):
             line += f' kg_policy={kg_policy}'
         if initial_mode:
             line += f' initial={initial_mode}'
-        base = (task, "vanilla", pipeline, feedback_level, kg_policy, initial_mode)
+        if diagnostics:
+            line += f' diagnostic_policy={diagnostics}'
+        base = (task, "vanilla", pipeline, feedback_level, kg_policy, initial_mode, diagnostics)
         if prd != "vanilla" and base in rate and key in rate:
             line += "  delta vs vanilla: %+.1f%%p" % ((rate[key] - rate[base]) * 100)
         print(line)
