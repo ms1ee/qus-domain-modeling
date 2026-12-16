@@ -129,6 +129,8 @@ def run_trial(llm, *, identity: dict, fixed: dict, run_dir: Path, max_repairs: i
         expected_source = snapshot_hashes(run_dir / 'src')
         state['total'] = len(evaluation.unit_test_items(identity['task']))
         fixed_view = {key: fixed.get(key) for key in ('prd', 'interface', 'domain_model', 'provided_files')}
+        if fixed.get('allowed_packages'):
+            fixed_view['allowed_packages'] = fixed['allowed_packages']
         write_json(run_dir / 'inputs.json', fixed_view)
         frozen = {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
                   for name in ('inputs.json', 'modeling.txt', 'modeling.json') if (run_dir / name).exists()}

@@ -1,3 +1,4 @@
+from importlib import import_module
 import os
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -18,7 +19,23 @@ MODELS = {
 EFFORT = "medium"
 MAX_TOKENS = 128000
 
+
+def check_project_packages(tasks):
+    """Check imports in the same interpreter used to grade generated code."""
+    versions = {}
+    for task in tasks:
+        for package in BENCHMARKS[task].get('packages', []):
+            if package in versions:
+                continue
+            try:
+                versions[package] = import_module(package).__version__
+            except Exception as exc:
+                raise RuntimeError(f'Project {task} needs a working {package} installation. '
+                                   f'Install requirements-lmstudio.txt in the experiment environment: {exc}') from exc
+    return versions
+
 ## Benchmarks: PRDBench task id -> info. PRD file: benchmark/<id>/<prd>_PRD.md
+## packages: third-party packages allowed in code prompts (default: standard library only)
 ## interface: code touchpoints of the scored unit tests that the PRD does not define (code generation only)
 BENCHMARKS = {
     "37": {
@@ -99,6 +116,49 @@ order_model
     assign_to(rider_id)
 order
   find_best_rider_for_order(order) -> Rider
+""",
+    },
+    "6": {
+        "name": "Command-Line Data Preprocessing and Analysis Tool",
+        "packages": ["pandas", "numpy", "openpyxl"],
+        "interface": """Top-level modules under src/:
+data_processor
+  handle_missing_values_fill(df, column, method) -> DataFrame   # df: pandas.DataFrame, method: str; returns the filled DataFrame
+analysis
+  detect_outliers_iqr(df, column) -> DataFrame                  # the outlier rows of df
+  get_descriptive_stats(df, column) -> dict
+    numerical column: keys "mean", "median", "std", "range", "quartiles" (dict with keys "25%", "75%")
+    categorical column: keys "counts", "frequencies" (dict[value, number] each), "mode", "unique_count"
+""",
+    },
+    "11": {
+        "name": "Local Data Processing and Automated Testing Platform",
+        "interface": """Top-level module under src/:
+utils
+  compare_numbers(a, b)
+  filter_data(data, condition) -> list
+  create_adder(n) -> callable(x)
+  extract_unique(data) -> list
+  recursive_replace(data, target, replacement)    # data: a list, a dict (values are processed) or a single value; returns the same kind
+  batch_map_replace(data, mapping)                # data: a list, a dict (values are processed) or a single value; returns the same kind
+""",
+    },
+    "18": {
+        "name": "Matrix Decomposition Toolkit",
+        "packages": ["numpy"],
+        "interface": """Packages under src/:
+model
+  LU.LU_factorization(A) -> (L, U, P)              # P: permutation matrix
+  Gram_Schmidt.gram_schmidt(A) -> (Q, R)
+  HouseHold.householder_reflection(A) -> (Q, R)    # A = Q @ R
+  Givens.givens_rotation(A) -> (Q, R)              # A = Q @ R
+  URV.URV_factorization(A) -> (U, R, V)          # A = U @ R @ V.T
+utils
+  matrixFromFile.load_array(path, model) -> numpy.ndarray    # model: "LU", "QR", "HR", "GR" or "URV"
+  auxiliary
+    print_array(A)                                # prints only the values of A to stdout
+    rank_of_matrix(A) -> int
+Matrices are numpy float arrays. Matrix data files may start with "#" comment lines and contain blank lines.
 """,
     },
 }

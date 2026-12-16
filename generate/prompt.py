@@ -51,7 +51,7 @@ The following domain model was derived from the PRD. Use it as a reference for t
 </DomainModel>
 """
 
-STATE_CODE_RULES = """Implement the Python 3.10 program specified by the PRD and Interface below using only the standard library.
+STATE_CODE_RULES = """Implement the Python 3.10 program specified by the PRD and Interface below using only the standard library%s.
 No tools are available: do not emit tool/function calls or request file browsing or shell execution. All inputs are provided below.
 Return source code in your final answer using the file blocks below; reasoning or a tool call is not an implementation.
 Follow module paths, class/function names, signatures, and return values exactly. Implement all functional requirements.
@@ -71,7 +71,7 @@ Do not ask questions; implement the requested changes in this response.
 
 
 # Identical baseline instruction for all four arms, including response-format retries.
-INITIAL_CODE_RULES = """Implement the complete Python 3.10 program specified by the PRD and Interface using only the standard library.
+INITIAL_CODE_RULES = """Implement the complete Python 3.10 program specified by the PRD and Interface using only the standard library%s.
 No tools are available. Do not emit tool calls. Return source code in your final answer.
 Follow the specified module paths, class/function names, signatures and return values exactly.
 The requirements, domain model, tests and provided files are immutable. Do not write or weaken tests.

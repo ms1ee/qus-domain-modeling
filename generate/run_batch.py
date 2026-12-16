@@ -18,7 +18,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from config import MODELS, ROOT_DIR
+from config import BENCHMARKS, MODELS, ROOT_DIR, check_project_packages
 from lmstudio_runtime import Runtime, connection, load_profile
 from tag_cleanup import POLICY as TAG_CLEANUP_POLICY
 from lmstudio_contract import POLICY as OUTPUT_CONTRACT_POLICY, SYSTEM_PROMPT
@@ -30,7 +30,8 @@ import initial
 
 ROOT = Path(ROOT_DIR)
 LOCAL_MODELS = ['Qwen3-Coder-30B', 'gpt-oss-20b']
-PROJECTS = ['37', '44', '29']
+PROJECTS = list(BENCHMARKS)
+DEFAULT_PROJECTS = ['37', '44', '29']
 PRD_VARIANTS = ['vanilla', 'unambiguous_defect', 'complete_defect', 'consistent_defect']
 
 
@@ -182,6 +183,7 @@ def execute(plan, *, lock_held=False):
     plan['seeds'] = seed_schedule(plan['seed_base'], plan['iters'])
     plan['test_timezone'] = TEST_TIMEZONE
     validate_prd_inputs(plan)
+    packages = check_project_packages(plan['projects'])
     choose_initials(plan)
     if plan['feedback_level'] == 3:
         from provenance.coverage_run import check_dependencies
@@ -203,7 +205,8 @@ def execute(plan, *, lock_held=False):
                   'tag_cleanup_policy': TAG_CLEANUP_POLICY,
                   'repair_policy': POLICY,
                   'output_contract': {'policy': OUTPUT_CONTRACT_POLICY, 'system_prompt': SYSTEM_PROMPT},
-                  'python': sys.executable, 'commit': commit.stdout.strip() if commit.returncode == 0 else None,
+                  'python': sys.executable, 'benchmark_packages': packages,
+                  'commit': commit.stdout.strip() if commit.returncode == 0 else None,
                   'working_tree_dirty': bool(dirty.stdout) if dirty.returncode == 0 else None,
                   'profiles': profiles})
         status = {'status': 'running', 'stage': 'starting', 'completed_jobs': [], 'runtime': {}}
@@ -312,7 +315,7 @@ def main(argv=None):
         epilog='Use --study --help for the shared Level 0-3 comparison (seed 42, 5 repairs).')
     parser.add_argument('--models', nargs='+', choices=LOCAL_MODELS, default=LOCAL_MODELS,
                         help='Models to run in the supplied order (default: both models)')
-    parser.add_argument('--projects', nargs='+', choices=PROJECTS, default=PROJECTS,
+    parser.add_argument('--projects', nargs='+', choices=PROJECTS, default=DEFAULT_PROJECTS,
                         help='Projects to run in the supplied order (default: 37 44 29)')
     parser.add_argument('--pipeline', choices=['direct', 'modeling', 'both'], default='both',
                         help='Generation pipelines (default: both)')

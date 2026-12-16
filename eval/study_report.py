@@ -221,8 +221,14 @@ def summarize(rows):
     return summary
 
 
-def report(directory, benchmark):
+def report(directory, benchmark, *, project=None):
     plan = read(directory / 'study.json')
+    if project is not None:
+        stages = [s for s in plan['stages'] if s['projects'] == [project]]
+        if not stages or not plan.get('project_first'):
+            raise ValueError(f'No independent project schedule for {project}')
+        count = sum(len(s['models']) * len(s['pipelines']) for s in stages if s['feedback_level'] == 0)
+        plan = {**plan, 'stages': stages, 'initials': count, 'trials': 4 * count}
     rows, items, pairs = [], [], []
     for key, paths in _groups(plan, directory.parent.parent).items():
         if set(paths) != set(range(4)):
@@ -274,8 +280,11 @@ def report(directory, benchmark):
                 paired=paired)
 
 
-def write_report(directory, benchmark=ROOT / 'benchmark'):
-    result = report(directory, benchmark)
+def write_report(directory, benchmark=ROOT / 'benchmark', *, project=None):
+    result = report(directory, benchmark, project=project)
+    if project is not None:
+        directory = directory / 'projects' / project
+        directory.mkdir(parents=True, exist_ok=True)
     for key in ('summary', 'trials', 'items', 'comparison'):
         rows = result[key]
         fields = list(dict.fromkeys(k for row in rows for k in row)) or [*KEYS, 'feedback_level', 'metric']
@@ -291,4 +300,6 @@ def write_report(directory, benchmark=ROOT / 'benchmark'):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='output/studies/<name>')
-    write_report(parser.parse_args().directory.resolve())
+    parser.add_argument('--project', help='Rebuild a completed project in a project-first study')
+    args = parser.parse_args()
+    write_report(args.directory.resolve(), project=args.project)

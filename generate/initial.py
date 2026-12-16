@@ -76,6 +76,7 @@ def _validate(path, state, benchmark):
     if ('inputs.json' not in saved['fixed_artifacts'] or fixed['provided_files'] != provided
             or fixed['prd'] != (benchmark / f"{identity['prd']}_PRD.md").read_text(encoding='utf-8')
             or fixed['interface'] != BENCHMARKS[task]['interface']
+            or fixed.get('allowed_packages', []) != BENCHMARKS[task].get('packages', [])
             or bool(fixed['domain_model']) != (identity['pipeline'] == 'modeling')):
         raise ValueError(f'Incompatible baseline inputs: {path}')
     shared = identity.get('feedback_level') == 0

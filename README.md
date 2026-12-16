@@ -34,7 +34,17 @@ python eval/evaluate.py Claude-Haiku-5.5 vanilla10-1124
 
 ## LM Studio: Qwen3-Coder-30B-A3B-Instruct / gpt-oss-20b
 
-두 모델로 37·44·29번을 순차 실행한다. 준비된 연구 서버에서는 다음 명령을 사용한다.
+두 모델로 37 → 44 → 29 → 6 → 11 → 18 순서의 L0~L3 본실험을 실행하려면 다음 명령을 사용한다.
+
+```bash
+./run_lmstudio.sh --study --project-first --projects 37 44 29 6 11 18
+```
+
+seed 42 하나로 최초 코드 96개를 네 단계에서 비교하며 L1~L3는 각각 최대 5회 수정한다.
+각 프로젝트를 마치면 `output/studies/<이름>/projects/<번호>/`에 64건의 결과를 집계하고 마지막에 384건의 통합 결과를 저장한다.
+6·18번 의존성과 설치 방법은 [LM Studio 실험 안내](README_LMSTUDIO.md)를 참고한다.
+
+기존 단일 배치에서 37·44·29번을 기본 설정으로 실행하려면 아래 명령을 사용한다.
 
 ```bash
 ./run_lmstudio.sh

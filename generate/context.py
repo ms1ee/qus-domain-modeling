@@ -75,7 +75,9 @@ def build_prompt(fixed: dict, files: dict[str, str], validation: dict | None, hi
     neutral = fixed.get('neutral_initial') and fixed.get('budget_round', 0) == 0
     if neutral and (validation is not None or files):
         raise ValueError('Neutral generation cannot use earlier code or test results')
-    sections = [INITIAL_CODE_RULES] if neutral else [STATE_CODE_RULES,
+    packages = fixed.get('allowed_packages') or []
+    extra = ' and these third-party packages: ' + ', '.join(packages) if packages else ''
+    sections = [INITIAL_CODE_RULES % extra] if neutral else [STATE_CODE_RULES % extra,
                 f'Code request round {fixed.get("round", 0)}; repair limit {fixed.get("max_repairs", 10)}.',
                 f'Repair budget step {fixed.get("budget_round", fixed.get("round", 0))}; '
                 f'response retry {fixed.get("response_retry", 0)}. Step 0 is initial generation.']

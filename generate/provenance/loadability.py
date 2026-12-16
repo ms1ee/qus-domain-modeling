@@ -61,6 +61,23 @@ def _cycle(edges, start):
                 queue.append((child, chain + [child]))
 
 
+def _package_declarations(public):
+    """Resolve indented package contracts for lookup, leaving prompt text unchanged."""
+    if not public or public[0] != 'Packages under src/:':
+        return public
+    rows, package = [], None
+    for line in public:
+        if line and not line[0].isspace():
+            package = line if line.isidentifier() else None
+        if package and re.match(r'^  \w', line):
+            # Both "module.function(...)" and "module" followed by indented functions.
+            line = package + '.' + line.strip()
+        elif package and line.startswith('    '):
+            line = line[2:]
+        rows.append(line)
+    return rows
+
+
 def _public_modules(public):
     modules = defaultdict(set)
     current = None
@@ -81,9 +98,10 @@ def _public_modules(public):
 class Loadability:
     """Compile once per revision. Only report findings selected by observed public locations."""
     def __init__(self, files, public):
-        self.public = public
+        self.public = _package_declarations(public)
+        self.top_level = [s.strip() for s in public if s.startswith('Top-level module')]
         self.records = {}
-        modules = _public_modules(public)
+        modules = _public_modules(self.public)
         trees, names, repeated = {}, {}, defaultdict(list)
         edges = defaultdict(dict)
         for file, path in sorted(files.items()):
@@ -131,15 +149,14 @@ class Loadability:
                     target = stmt.module or ''
                     if stmt.level:
                         if stmt.level > len(parent):
-                            if mod in modules and any(s.startswith('Top-level modules') for s in public):
+                            if mod in modules and self.top_level:
                                 findings.append(dict(kind='relative_import', line=stmt.lineno, detail=
                                     f'{ast.unparse(stmt)[:160]} is a relative import beyond the declared top-level '
                                     'package. Use the matching top-level module name from Interface.'))
                             continue
                         base = parent[:len(parent) + 1 - stmt.level]
                         target = '.'.join([*base, target]) if target else '.'.join(base)
-                        if (stmt.module in modules and target not in names
-                                and any(s.startswith('Top-level modules') for s in public)):
+                        if stmt.module in modules and target not in names and self.top_level:
                             findings.append(dict(kind='sibling_import', line=stmt.lineno, detail=
                                 f'The relative import searches {target}. Check the top-level module '
                                 f'{stmt.module} in Interface.'))
@@ -148,7 +165,7 @@ class Loadability:
                     if stmt.level and target == mod and package:
                         peers = sorted(a.name for a in stmt.names if a.name in modules
                                        and f'{mod}.{a.name}' not in names)
-                        if peers and any(s.startswith('Top-level modules') for s in public):
+                        if peers and self.top_level:
                             findings.append(dict(kind='sibling_import', line=stmt.lineno, detail=
                                 f'Check whether {", ".join(peers)} should use a declared top-level import. '
                                 f'The relative path searches inside {mod}.'))
@@ -182,7 +199,7 @@ class Loadability:
                             or any(s.startswith(name + '.') for name in modules)]
             if not declarations:
                 continue
-            declarations = [s.strip() for s in self.public if s.startswith('Top-level modules')] + declarations
+            declarations = self.top_level + declarations
             findings = [dict(f) for f in row['findings'] if f['kind'] == 'syntax' or 'import_error' in categories]
             links.append(dict(file=file, declarations=declarations[:4], findings=findings))
         return sorted(links, key=lambda link: not link['findings'])

@@ -58,6 +58,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
     run_dir = Path(run_dir)
     if run_dir.exists() and any(run_dir.iterdir()):
         raise FileExistsError(f'Trial directory is not empty; use a new run name: {run_dir}')
+    check_project_packages([task])
     if isinstance(llm, LMStudio):
         seed = iteration_seed(DEFAULT_SEED_BASE, nth) if seed is None else iteration_seed(seed, 0)
         llm.set_trial_options(seed=seed, feedback_level=feedback_level)
@@ -128,6 +129,7 @@ def run_once(llm, task, prd, use_modeling, run_dir, *, max_repairs=10, prd_name=
             raise ArtifactIntegrityError('Benchmark inputs changed during preparation/modeling')
         api = getattr(llm, 'profile', {}).get('api', {})
         fixed = {'neutral_initial': neutral_initial, 'prd': prd, 'interface': BENCHMARKS[task]['interface'], 'domain_model': domain,
+                 'allowed_packages': BENCHMARKS[task].get('packages', []),
                  'provided_files': {'src/' + name: digest for name, digest in snapshot_hashes(provided).items()},
                  'output_reserve_tokens': api.get('output_reserve_tokens', 8192),
                  'template_margin_tokens': api.get('template_margin_tokens', 1024)}

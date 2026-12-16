@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from .text import terms
 
 _HEAD = re.compile(r"^(#+)\s*(\d+(?:\.\d+)*)\.?\s")
+_HEADING = re.compile(r"^(#+)\s+(.+)$")
+_NUMBERED_TITLE = re.compile(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*$")
 _BULLET = re.compile(r"^(\s*)[-*]\s+(.*)$")
 
 
@@ -32,15 +34,29 @@ def parse_items(prd_text, *, secondary=False):
     """
     items, section, in_ch2, n = [], None, False, 0
     heading_terms, stack = [], []          # stack of (indent, terms)
+    heading_depth, numbered_titles = 0, False
     other = []
     for line in prd_text.splitlines():
         m = _HEAD.match(line)
         if m:
             num = m.group(2)
             in_ch2 = num == "2" or num.startswith("2.")
+            heading_depth, numbered_titles = len(m[1]), num == "2"
             section = num
             heading_terms = terms(line[m.end():])
             stack = []
+            continue
+        # An unnumbered peer/ancestor (e.g. "## Interface Specification")
+        # closes the last numbered subsection, even if chapter 3 is absent.
+        if (heading := _HEADING.match(line)) and len(heading[1]) <= heading_depth:
+            section = heading[2].strip()
+            in_ch2, numbered_titles = False, False
+            heading_terms, stack = terms(section), []
+            continue
+        # Some PRDs express subsections as a numbered list of bold titles.
+        if numbered_titles and (title := _NUMBERED_TITLE.match(line)):
+            section = '2.' + title[1]
+            heading_terms, stack = terms(title[2]), []
             continue
         b = _BULLET.match(line)
         if not in_ch2:
