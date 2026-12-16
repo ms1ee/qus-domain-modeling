@@ -26,11 +26,11 @@ from .evidence import build_run_evidence
 from .graph import DEFAULTS
 from .prd import idf, parse_items
 
-## Rendering limits for the repair prompt. [Decision needed] values are a first draft.
+## Rendering limits for the repair prompt (agreed 2026-12-16; conflict pairs off: noisy in #29).
 MAX_LINKED = 5      # PRD statements shown per failed item
 MAX_CODE = 4        # executed function signatures shown per failed item
 MAX_CONSTS = 3      # constant definitions shown per failed item
-SHOW_CONFLICTS = True   # "same words, different numbers" statement pairs (heuristic, can be noisy)
+SHOW_CONFLICTS = False  # "same words, different numbers" statement pairs (heuristic, can be noisy)
 COVERAGE_TIMEOUT = 180  # seconds for the coverage re-run of one round
 
 ## every non-passing item, as in the level 2 list of failed items

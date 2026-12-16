@@ -75,7 +75,7 @@ Failed test items:
 ## Level 3: level 2 + KG evidence (provenance/loop.py). Same failed item titles as level 2, then the
 ## trace from each failed item to the code its tests executed and the PRD statements that code links to.
 ## No metric ids, pytest node names or failure messages, so level 3 adds only the KG evidence.
-## [Decision needed] wording below is a draft; changing it changes the prompt hash of the batch.
+## Wording agreed 2026-12-16. Changing it changes the prompt of the batch: commit and use a new outdir.
 FEEDBACK_L3 = FEEDBACK_L2 + """
 
 Trace from each failed item to the PRD, derived automatically from the code its tests executed
