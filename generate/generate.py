@@ -122,7 +122,7 @@ def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usag
             from provenance.loop import kg_round  # level 3 only: needs pytest-cov
             print("  [*] KG evidence (round %d)" % n)
             kg_block, kg_meta = kg_round(round_dir, run_dir, meta["task"], meta["prd"], BENCHMARK_DIR)
-            u["kg"] = {k: kg_meta.get(k) for k in ("ok", "error", "seconds", "failing_items",
+            u["kg"] = {k: kg_meta.get(k) for k in ("kg_policy", "ok", "error", "seconds", "failing_items",
                                                   "block_chars", "block_sha256", "used_coverage")}
             if not kg_meta.get("ok"):
                 print("  [Warning] KG evidence failed: %s" % kg_meta.get("error"))
@@ -185,7 +185,8 @@ def log_gen_info(outdir, args):
         f.write("Feedback: %d, Max repairs: %d\n"
                 % (args.feedback, args.max_repairs if args.feedback else 0))
         if args.feedback == 3:
-            from provenance.loop import PARAMS, MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS
+            from provenance.loop import KG_POLICY, PARAMS, MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS
+            f.write("KG policy: %s\n" % KG_POLICY)
             f.write("KG params: %s, render: linked %d, code %d, consts %d, conflicts %s\n"
                     % (json.dumps(PARAMS, sort_keys=True), MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS))
         f.write("Start Time: %d\n" % int(time.time()))

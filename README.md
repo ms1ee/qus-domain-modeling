@@ -29,7 +29,7 @@ python eval/evaluate.py Claude-Haiku-5.5 vanilla10-1124
 - `--feedback`: 테스트 결과 피드백. 0(기본)은 단발 생성. 1·2는 생성 → 단위 테스트 채점 → 결과를 다음 user 턴으로 보내 수정 요청(멀티턴)을 모두 통과하거나 `--max-repairs`(기본 5)회까지 반복한다.
   - 1: `13 of 17 test items passed.`
   - 2: 1 + 실패 항목의 metric 제목(`detailed_test_plan.json`의 `metric`에서 ID를 뺀 것). 설명·오류 메시지·테스트 코드는 주지 않는다.
-  - 3: 2 + KG 근거 (`provenance/loop.py`). 채점이 끝난 회차마다 그 회차의 `src/`를 coverage로 다시 실행해, 실패 항목의 테스트가 실행한 함수·상수와 그 코드와 단어를 공유하는 PRD 문장을 실패 항목 제목 아래에 붙인다. 항목 ID, pytest 노드 이름, 오류 메시지는 주지 않아 2와의 차이는 KG 근거뿐이다. 결함 로그는 읽지 않는다. `pip install pytest-cov coverage` 필요.
+  - 3: 2 + KG 근거만 더한 ablation (`provenance/loop.py`, `kg_policy=kgonly-v1`, 보고서 표기 **L3-kgonly**). 채은 학생 LM Studio 실행기의 Level 3(`pg-3665973-code-repair-v5`: KG + 인터페이스 점검·이력·회귀 안내)과는 다른 정의이므로 결과를 섞지 않는다. 채점이 끝난 회차마다 그 회차의 `src/`를 coverage로 다시 실행해, 실패 항목의 테스트가 실행한 함수·상수와 그 코드와 단어를 공유하는 PRD 문장을 실패 항목 제목 아래에 붙인다. 항목 ID, pytest 노드 이름, 오류 메시지는 주지 않아 2와의 차이는 KG 근거뿐이다. 결함 로그는 읽지 않는다. `pip install pytest-cov coverage` 필요.
     - 회차별 `rounds/NN/kg/`에 `coverage.json`, `evidence.json`, `block.txt`(붙인 텍스트), `meta.json`(소요 시간, block sha256, 설정, 실패 시 오류)을 남기고, `usage.json`의 각 repair에 `kg` 요약을 둔다. 근거 계산이 실패한 회차는 `(not available for this round)`를 보내고 `kg.ok: false`로 따로 센다.
     - `generate/run_kg.sh <outdir> [iters] [jobs]`: 29(결함 3종) + 44 complete, direct·modeling에서 2와 3을 같은 코드 버전으로 함께 실행한다.
   - 수정 응답은 바뀐 파일만 받고, 나머지 파일은 이전 회차 것을 유지한다.

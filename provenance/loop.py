@@ -33,6 +33,10 @@ MAX_CONSTS = 3      # constant definitions shown per failed item
 SHOW_CONFLICTS = False  # "same words, different numbers" statement pairs (heuristic, can be noisy)
 COVERAGE_TIMEOUT = 180  # seconds for the coverage re-run of one round
 
+## Name of this level 3 definition, recorded with every run. "kgonly": level 2 + KG evidence only
+## (an ablation; the team's LM Studio runner has a richer level 3, kg_policy=pg-3665973-code-repair-v5).
+KG_POLICY = "kgonly-v1"
+
 ## every non-passing item, as in the level 2 list of failed items
 NOT_PASS = ("fail", "error", "skip")
 
@@ -85,7 +89,7 @@ def kg_round(round_dir, run_dir, task, prd, bench_dir):
     """Build the KG block for a scored round. Returns (block_text or None, meta). Never raises."""
     kg_dir = os.path.join(round_dir, "kg")
     os.makedirs(kg_dir, exist_ok=True)
-    meta = {"params": {k: PARAMS[k] for k in sorted(PARAMS)},
+    meta = {"kg_policy": KG_POLICY, "params": {k: PARAMS[k] for k in sorted(PARAMS)},
             "render": {"max_linked": MAX_LINKED, "max_code": MAX_CODE, "max_consts": MAX_CONSTS,
                        "show_conflicts": SHOW_CONFLICTS}, "coverage_timeout": COVERAGE_TIMEOUT}
     t0 = time.time()
