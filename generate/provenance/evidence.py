@@ -10,9 +10,9 @@ from .gaps import candidates
 from .prd import idf, parse_items
 from telemetry import BLOCKED, failure_category
 from .locations import interface_links
-from .loadability import Loadability
+from .loadability import Loadability, public_callables
 from .patterns import attach_history, history_lines
-from .relations import expand, opposed_subjects
+from .relations import expand
 from .implementation import SourceIndex
 from .review import TOP_ITEMS, displayed, grouped, inspect, review_lines, set_streaks, repair_focus
 
@@ -37,7 +37,14 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
     # A pytest node can occur in several commands. Observation identity is
     # (metric, case index), while static resolution still uses the pytest node.
     calls = {}
-    g = RunGraph(run_dir, items, weights, calls, domain=domain, opposed=opposed_subjects(items, all_items))
+    g = RunGraph(run_dir, items, weights, calls, domain=domain)
+    public = public_callables(fixed.get('interface'))
+    entries = set()
+    for sid, symbol in g.symbols.items():
+        if symbol.kind == 'function':
+            module = symbol.file.removesuffix('.py').removesuffix('/__init__').replace('/', '.')
+            if (module, sid.partition('::')[2]) in public:
+                entries.add(sid)
     spectrum = spectra(validation['items'], g)
     g.spectrum = spectrum['functions']
     index = SourceIndex(Path(run_dir) / 'src', fixed.get('interface'))
@@ -102,8 +109,12 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
             loader = Loadability(files, fixed['interface'].splitlines())
         contracts = interface_links(root, fixed.get('interface'), categories, failures, symbols, loader=loader)
         primary = [link['item'] for link in linked[:TOP_ITEMS]]
-        pairs, supplements = expand(primary, all_items, by_idx)
-        blocks.append({'metric': mid, 'coverage': sorted(paths['coverage']),
+        owners = {sid.partition('::')[2].split('.')[0] for sid in paths['coverage']
+                  if '.' in sid.partition('::')[2] and not sid.endswith('.__init__')}
+        pairs, supplements = expand(primary, all_items, by_idx, owners=owners)
+        coverage = sorted(paths['coverage'], key=lambda sid: (
+            sid not in entries, sid.endswith('.__init__'), -g.spectrum.get(sid, {}).get('ochiai', 0), sid))
+        blocks.append({'metric': mid, 'coverage': coverage,
                        'static': sorted(paths['static'] - paths['coverage']),
                        'categories': sorted(categories), 'interface_links': contracts,
                        'linked_items': linked, 'supplements': supplements,
@@ -112,6 +123,7 @@ def build_evidence(run_dir, benchmark, fixed, validation, validation_round):
         hits = {sid: {line for node in nodes for line in g.executed.get((node, sid), ())}
                 for sid in paths['coverage']}
         block = blocks[-1]
+        block['entrypoints'] = {sid: sorted(hits[sid]) for sid in coverage if sid in entries}
         block['possible_gaps'] = candidates(g, nodes, linked, all_items, fixed.get('interface'))
         for suggestion in block['possible_gaps']:
             for idx in suggestion['refs']:
@@ -151,7 +163,7 @@ def exposure(evidence, limit):
     if limit:
         for block in evidence['failing']:
             links, others = displayed(block, limit)
-            if links or block['interface_links'] or limit > 1 and block.get('possible_gaps'):
+            if links or others or block['interface_links'] or limit > 1 and block.get('possible_gaps'):
                 count += 1
             files.update(c['file'] for c in block['interface_links'])
             files.update(path for c in block['interface_links'] for f in c.get('findings', [])
@@ -200,6 +212,19 @@ def _preserve(evidence, records):
     return lines
 
 
+def _persistent_effects(records, metric):
+    """Consecutive measured failures in this arm. Rejected responses supply no evidence."""
+    seen = []
+    for record in reversed(records):
+        if not record.get('counts_as_repair'):
+            continue
+        effect = record.get('kg_effect', {})
+        if metric not in effect.get('persistent', ()):
+            break
+        seen.append(effect)
+    return seen
+
+
 def render(evidence, limit, *, records=(), offset=0, max_repairs=None):
     """Expose only previously supplied inputs and paths into the generated source."""
     groups, bullets, pairs = {}, {}, set()
@@ -216,11 +241,26 @@ def render(evidence, limit, *, records=(), offset=0, max_repairs=None):
                 check = f"{contract['file']} L{finding['line']} — {finding['detail']}"
                 checks.setdefault((priority, check), {})[block['metric']] = finding
         links, others = displayed(block, limit)
+        effects = _persistent_effects(records, block['metric'])
+        last = effects[0] if effects else {}
+        unchanged = set(last.get('functions', [])) - set(last.get('changed_functions', []))
+        entries = block.get('entrypoints', {})
+        visible = {link['via'] for link in links} | set(others.get('coverage', ()))
+        for sid, hits in entries.items():
+            if sid not in visible:
+                continue
+            label = 'unchanged interface path' if sid in unchanged else 'interface path'
+            rows.append(f"Executed {label} | {sid}{_locations(hits)}")
+            if limit > 1 and sid in unchanged:
+                rows.append('Trace the returned value or side effect here. Verify that any changed helper '
+                            'actually affects this path before editing other code.')
         by_path = {}
         for link in links:
             idx = link['item']
             bullets[idx] = link
-            path = link['basis'] + ' ' + link['via'] + _locations(link['lines'])
+            path = link['basis'] + ' ' + link['via']
+            if link['via'] not in entries:
+                path += _locations(link['lines'])
             if limit > 1 and link.get('ochiai') is not None:
                 path += f" (Ochiai {link['ochiai']:.2f})"
                 if link.get('flow_candidates'):
@@ -229,8 +269,18 @@ def render(evidence, limit, *, records=(), offset=0, max_repairs=None):
         for path, ids in by_path.items():
             rows.append(f"{path} ↔ {', '.join(ids)}")
         for basis, extra in others.items():
-            rows.append(f"Other {basis} functions " + ', '.join(extra))
+            rest = [sid for sid in extra if sid not in entries]
+            if rest:
+                rows.append(f"Other {basis} functions " + ', '.join(rest))
         if limit > 1:
+            if len(effects) >= 2:
+                # Keep the primary ranking fixed. Offer one more PRD clause after each repeat.
+                already = {b['item'] for b in links + block['supplements']}
+                options = [b for b in block['linked_items'][TOP_ITEMS:] if b['item'] not in already]
+                for link in options[:len(effects) - 1]:
+                    idx = link['item']
+                    bullets[idx] = link
+                    rows.append(f"Still failing | Also check lower-ranked PRD clause b{idx} if relevant.")
             for gap in block.get('possible_gaps', []):
                 refs = ', '.join(f'b{i}' for i in gap['refs'])
                 rows.append(f"Possible specification gap | {gap['via']} | {refs} | {gap['detail']}")
@@ -257,6 +307,9 @@ def render(evidence, limit, *, records=(), offset=0, max_repairs=None):
         return entry[0][0], -len(entry[1])
 
     lines.extend(repair_focus(evidence, records, offset, max_repairs))
+    if any(b.get('entrypoints') for b in evidence['failing']):
+        lines.append('Follow executed interface paths to the actual output. Change only supported causes '
+                     'and preserve passing behavior.')
     if checks:
         lines.append('Check shared implementation issues first. Preserve passing behavior. '
                      'The associations below are candidates, not proven causes.')

@@ -15,6 +15,53 @@ from experiment import KG_POLICY, SHARED_POLICY, TEST_TIMEZONE
 from provenance.coverage_run import check_dependencies
 
 
+def reuse_baselines(plan, source):
+    """Point matching completed L0–L2 stages at immutable originals. Always schedule a new L3."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,89}', source) or source == plan['study']:
+        raise ValueError('Select an existing study with a different name')
+    output = batch.ROOT / 'output'
+    directory = output / 'studies' / source
+    old = json.loads((directory / 'study.json').read_text())
+    status = json.loads((directory / 'status.json').read_text())
+    if old['study'] != source or old['initial_policy'] != plan['initial_policy']:
+        raise ValueError('Incompatible source study or initial policy')
+    completed = set(status['completed']) | set(status.get('reused_batches', []))
+
+    def key(stage):
+        return tuple(stage['projects']), stage['prd'], stage['feedback_level']
+
+    controls = {}
+    for stage in old['stages']:
+        if stage['feedback_level'] == 3 or stage['run_name'] not in completed:
+            continue
+        if key(stage) in controls:
+            raise ValueError('Duplicate source control')
+        controls[key(stage)] = stage
+    reused = []
+    for stage in plan['stages']:
+        projects, prd, level = key(stage)
+        if level and (baseline := controls.get((projects, prd, 0))):
+            stage['shared_initial'] = baseline['run_name']
+        previous = controls.get((projects, prd, level))
+        if previous:
+            name = previous['run_name']
+            if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,139}', name)
+                    or {**stage, 'run_name': name} != previous):
+                raise ValueError(f'Incompatible control settings: {name}')
+            stage['run_name'] = name
+            reused.append(name)
+    if not reused or len({s['run_name'] for s in plan['stages']}) != len(plan['stages']):
+        raise ValueError('No matching controls or duplicate batch names')
+    plan.update(reused_from=source, reused_batches=reused)
+    sys.path.insert(0, str(batch.ROOT / 'eval'))
+    from study_report import validate_baselines
+    validate_baselines(plan, output)
+    # Resolve every reused L0 against today's frozen inputs before the first model load.
+    for stage in plan['stages']:
+        if stage['feedback_level'] == 3 and stage['shared_initial'] in reused:
+            batch.choose_initials(stage.copy())
+
+
 def plan_study(name, models, projects, pipelines, variants, *, project_first=False):
     stages = []
     groups = [[t] for t in projects] if project_first else [projects]
@@ -46,6 +93,7 @@ def run(plan, directory):
         batch.save_json(directory / 'study.json', plan)
         print(f'STUDY_DIR={directory}', flush=True)
         status = {'started_at': batch.timestamp(), 'status': 'running', 'completed': [],
+                  'reused_batches': plan.get('reused_batches', []),
                   'completed_projects': []}
         try:
             sys.path.insert(0, str(batch.ROOT / 'eval'))
@@ -54,7 +102,10 @@ def run(plan, directory):
             for index, stage in enumerate(stages):
                 status.update(current=stage['run_name'], updated_at=batch.timestamp())
                 batch.save_json(directory / 'status.json', status)
-                batch.execute(stage, lock_held=True)
+                if stage['run_name'] in status['reused_batches']:
+                    print(f"REUSE {stage['run_name']}", flush=True)
+                else:
+                    batch.execute(stage, lock_held=True)
                 status['completed'].append(stage['run_name'])
                 if plan['project_first'] and (index + 1 == len(stages)
                                               or stages[index + 1]['projects'] != stage['projects']):
@@ -88,6 +139,8 @@ def main(argv=None):
     parser.add_argument('--pipeline', choices=['direct', 'modeling', 'both'], default='both')
     parser.add_argument('--prd', nargs='+', choices=batch.PRD_VARIANTS, default=batch.PRD_VARIANTS)
     parser.add_argument('--run-name', help='New unique study name')
+    parser.add_argument('--reuse-baselines-from', metavar='STUDY',
+                        help='Reference completed matching L0–L2 batches and run missing stages plus all L3')
     parser.add_argument('--dry-run', action='store_true', help='Validate inputs and print the plan only')
     args = parser.parse_args(argv)
     if any(len(set(v)) != len(v) for v in [args.models, args.projects, args.prd]):
@@ -103,8 +156,12 @@ def main(argv=None):
     def interrupt(signum, frame):
         raise KeyboardInterrupt
     try:
+        if args.reuse_baselines_from is not None:
+            reuse_baselines(plan, args.reuse_baselines_from)
         for stage in plan['stages']:
             batch.validate_prd_inputs(stage)
+            if stage['run_name'] in plan.get('reused_batches', []):
+                continue
             for parent in ('batches', *args.models):
                 path = batch.ROOT / 'output' / parent / stage['run_name']
                 if path.exists():

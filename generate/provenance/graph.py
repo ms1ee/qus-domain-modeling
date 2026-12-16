@@ -64,7 +64,7 @@ def _domain_vocab(m):
 
 
 class RunGraph:
-    def __init__(self, run_dir, items, item_idf, test_nodes, params=None, *, domain=None, opposed=None):
+    def __init__(self, run_dir, items, item_idf, test_nodes, params=None, *, domain=None):
         self.p = dict(DEFAULTS, **(params or {}))
         self.items, self.idf = items, item_idf
         self.symbols, self.by_name = index_src(os.path.join(run_dir, "src"))
@@ -80,7 +80,6 @@ class RunGraph:
         self.spectrum = {}
         self.flows = {}
         self.executed = {}
-        self.opposed = opposed or {}
 
     # --- code side -------------------------------------------------------
     def _resolve(self, name):
@@ -191,9 +190,6 @@ class RunGraph:
             # A reached class/constant is an association; prefer statements
             # actually executed to incidental comments elsewhere in a class.
             score *= self.p['decay']
-            subject = set(terms(symbol.name))
-            if symbol.kind == 'class' and subject and subject <= self.opposed.get(item.idx, set()):
-                score = max(score, self.p['decay'])
         return score * self.p['decay'] ** distance
 
     def reach(self, nodes):

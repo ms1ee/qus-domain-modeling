@@ -295,10 +295,11 @@ def review_lines(graph, focus=True, records=(), offset=0):
 def displayed(block, limit):
     links = block['linked_items'][:min(limit, TOP_ITEMS)]
     others = {}
-    if links:
+    if links or block.get('entrypoints'):
         selected = {link['via'] for link in links}
         for basis in ('coverage', 'static'):
-            extra = [f for f in block[basis] if f not in selected][:limit]
+            extra = [f for f in block[basis] if f not in selected
+                     and (links or f in block['entrypoints'])][:limit]
             if extra:
                 others[basis] = extra
     return links, others

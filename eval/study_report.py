@@ -176,12 +176,12 @@ def _first_prompt_match(paths):
     return texts[0] == texts[1]
 
 
-def _groups(plan, output):
+def _group_stages(plan, output, stages):
     # Older studies can still be reported, but versions cannot mix within one study.
     if plan['initial_policy'] not in ('neutral-initial-v1', SHARED_POLICY):
         raise ValueError('Unknown initial generation policy')
     groups = defaultdict(dict)
-    for stage in plan['stages']:
+    for stage in stages:
         name = stage['run_name']
         level = stage['feedback_level']
         batch = output / 'batches' / name
@@ -199,6 +199,28 @@ def _groups(plan, output):
                 raise ValueError(f'Duplicate level for {key}')
             folder = output / model / name / f"{task}-{stage['prd']}-{mode}-iter-0"
             groups[key][level] = folder, stage
+    return groups
+
+
+def validate_baselines(plan, output):
+    """Check reused results without running tests or reading offline defect labels."""
+    names = set(plan['reused_batches'])
+    stages = [stage for stage in plan['stages'] if stage['run_name'] in names]
+    for key, paths in _group_stages(plan, output, stages).items():
+        if 0 not in paths or 3 in paths:
+            raise ValueError(f'Invalid control levels for {key}')
+        baseline = paths[0][0]
+        base, first = _trial(*paths[0], key)
+        inputs = read(baseline / 'inputs.json')
+        expected = {m: v['status'] == 'pass' for m, v in first['items'].items()} or None
+        for level, (folder, stage) in paths.items():
+            state = _trial(folder, stage, key)[0] if level else base
+            if _check_initial(folder, state, baseline, base, inputs) != expected:
+                raise ValueError(f'Initial metric mismatch: {folder}')
+
+
+def _groups(plan, output):
+    groups = _group_stages(plan, output, plan['stages'])
     if len(groups) != plan['initials'] or len(groups) * 4 != plan['trials']:
         raise ValueError('Study dimensions differ from schedule')
     return groups

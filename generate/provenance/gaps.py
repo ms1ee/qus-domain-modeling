@@ -68,6 +68,20 @@ def _transitions(items, anchor):
                'a predecessor. Check lifecycle boundaries and whether terminal states are intentional.')
 
 
+def _csv_schema(items, interface):
+    """Identify a visible export contract with no recognizable column list."""
+    exports = [it for it in items if 'csv' in it.terms and 'export' in it.terms + it.ctx_terms]
+    if not exports:
+        return
+    schema = re.compile(r'\b(?:csv\s*[(\[:]|(?:csv\s+)?(?:headers?|columns?|fields?)\s*(?:are|include|[:=(]))'
+                        r'|\bcsv\b[^.\n]*\w+\s*,\s*\w+', re.I)
+    if any(schema.search(it.text) for it in items) or schema.search(interface or ''):
+        return
+    yield ('csv_schema', [exports[0].idx],
+           'The CSV export clause does not show an explicit column list. Check header, field order and '
+           'format against the available public rules. Treat unspecified fields as uncertain.')
+
+
 def candidates(graph, nodes, linked, items, interface):
     """Use only covered bodies. Absence in a local clause does not prove a defect."""
     hits = {sid for node in nodes for sid in graph.observed.get(node, ())
@@ -86,6 +100,8 @@ def candidates(graph, nodes, linked, items, interface):
         if not qualified.endswith('.__init__'):
             symbol = graph.symbols[sid]
             subject = set(terms(symbol.name))
+            if 'export' in subject and 'csv' in symbol.vocab:
+                add(sid, _csv_schema(items, interface))
             if subject:
                 for it in items:
                     if subject <= set(it.ctx_terms) and _INTERVAL.search(it.text):

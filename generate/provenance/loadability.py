@@ -95,6 +95,33 @@ def _public_modules(public):
     return modules
 
 
+def public_callables(interface):
+    """Qualified callable names in the public module / indented method declarations."""
+    declared = set()
+    module = outer = owner = ''
+    for raw in _package_declarations((interface or '').splitlines()):
+        line = raw.partition('#')[0].rstrip()
+        if not line:
+            continue
+        if not line[0].isspace():
+            outer = owner = ''
+            name, paren, _ = line.partition('(')
+            module = name if re.fullmatch(r'\w+(?:\.\w+)*', name) else ''
+            if module and paren:
+                module, _, member = module.rpartition('.')
+                if module:
+                    declared.add((module, member))
+                    outer = owner = member
+        elif module:
+            if not line.startswith('    '):
+                owner = outer
+            for name in re.findall(r'(?:^\s+|,\s+)([A-Za-z_]\w*)\(', line):
+                declared.add((module, f'{owner}.{name}' if owner else name))
+            if not outer and (match := re.match(r'^  ([A-Z]\w*)\(', line)):
+                owner = match[1]
+    return declared
+
+
 def public_module_paths(interface):
     """Return src-relative module stems, excluding package namespaces with children."""
     modules = _public_modules(_package_declarations(interface.splitlines()))

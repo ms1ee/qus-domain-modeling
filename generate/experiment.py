@@ -4,7 +4,7 @@ DEFAULT_SEED_BASE = 42
 DEFAULT_FEEDBACK_LEVEL = 1
 TEST_TIMEZONE = 'UTC'  # Only the isolated pytest subprocess gets this TZ.
 SUPPORTED_FEEDBACK_LEVELS = (0, 1, 2, 3, 4)
-KG_POLICY = 'pg-3665973-code-repair-v6'
+KG_POLICY = 'pg-3665973-code-repair-v7'
 SHARED_POLICY = 'neutral-initial-v2'
 FEEDBACK_HELP = ('0: initial evaluation only, keeping output retries; 1: score (default); '
                  '2: score and item outcomes; 3: level 2 plus provenance for code repair; '

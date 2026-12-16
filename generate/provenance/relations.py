@@ -101,14 +101,25 @@ def relation(a, b):
     return None
 
 
-def opposed_subjects(items, all_items):
-    """Index common subjects across opposite PRD rules for exact class matches."""
-    result = {}
-    for a in items:
+def _class_context(primary, all_items, owners):
+    """An explicit contrast about a covered method's owner can add context, never a score."""
+    subjects = [s for owner in sorted(owners) if (s := set(terms(owner)))]
+    if not subjects:
+        return []
+    for a in all_items:
+        if a.section.split('.')[0] != '2' or a.idx in primary:
+            continue
+        matched = [s for s in subjects if s <= set(a.terms)]
+        if not matched:
+            continue
+        aw = _signature(a.text)[0]
         for b in all_items:
-            if a.section != b.section and relation(a, b) == 'opposing terms':
-                result.setdefault(a.idx, set()).update(set(a.terms) & set(b.terms))
-    return result
+            if a.section == b.section or b.idx in primary or not any(s <= set(b.terms) for s in matched):
+                continue
+            bw = _signature(b.text)[0]
+            if any((x in aw and y in bw) or (y in aw and x in bw) for x, y in _OPPOSITES):
+                return [{'a': a.idx, 'b': b.idx, 'relation': 'opposing terms'}]
+    return []
 
 
 def _example_rate(text):
@@ -176,7 +187,7 @@ def _comparisons(a, b, kind, all_items):
     return list(observations.values())
 
 
-def expand(primary, all_items, by_idx, limit=2):
+def expand(primary, all_items, by_idx, limit=2, *, owners=()):
     """Rank chapter 2 first. Attach up to two contextual links per metric from anywhere."""
     pairs, secondary = [], {}
     seen = set()
@@ -198,6 +209,8 @@ def expand(primary, all_items, by_idx, limit=2):
     pairs.sort(key=lambda p: (p['relation'] in ('parent rule', 'related rule'),
                               p['relation'] == 'related rule', p['b'] in primary,
                               primary.index(p['a']), p['b']))
+    if len(pairs) < limit:
+        pairs.extend(_class_context(primary, all_items, owners))
     selected = []
     for pair in pairs:
         if any(p['b'] == pair['b'] for p in selected):
@@ -208,7 +221,7 @@ def expand(primary, all_items, by_idx, limit=2):
     for p in selected:
         if p['relation'] in ('different rates', 'opposing terms', 'different bounds'):
             p['context'] = _comparisons(by_idx[p['a']], by_idx[p['b']], p['relation'], all_items)
-        for idx in [p['b'], *(entry['source'] for entry in p.get('context', []))]:
+        for idx in [p['a'], p['b'], *(entry['source'] for entry in p.get('context', []))]:
             if idx not in primary:
                 b = by_idx[idx]
                 secondary[b.idx] = {'item': b.idx, 'section': b.section, 'text': b.text}
