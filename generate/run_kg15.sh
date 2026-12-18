@@ -11,6 +11,9 @@ cd "$(dirname "$0")/.."
 if [ -n "$(git status --porcelain -- generate provenance)" ]; then
   echo "generate/ or provenance/ has uncommitted changes: commit first (gen.config records only the commit hash)"; exit 1
 fi
+# the fixed tests of several tasks import these packages; without them every item errors from round 0
+python -c "import numpy, pandas, matplotlib, openpyxl, scipy" 2>/dev/null || {
+  echo "missing test packages: pip install numpy pandas matplotlib openpyxl scipy (in this venv)"; exit 1; }
 mkdir -p "output/$MODEL/$OUT/logs"
 for task in $TASKS; do
   for prd in complete_defect consistent_defect unambiguous_defect; do
