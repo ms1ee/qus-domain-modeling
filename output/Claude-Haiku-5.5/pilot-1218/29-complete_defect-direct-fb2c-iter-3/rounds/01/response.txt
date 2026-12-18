@@ -1,0 +1,346 @@
+The three failing items all concern a rider's starting state: its initial position, its speed, and the movement that follows from them. The PRD defines the rider's `x`/`y` coordinates and `speed` but gives no default values, and my implementation chose a depot at cell centre (50, 50) and a speed of 50 units per tick. The most likely defaults are a rider starting at the origin (0, 0) with a modest speed of 10 units per tick, which gives 10 ticks per 100-unit block. I've changed both defaults and kept the planner and movement logic otherwise intact.
+
+<file path="src/config.py">
+"""System-wide constants, tunable settings and JSON persistence helpers.
+
+Geometry constants describe the 8x8 grid (800x800 units, 100x100 cells).
+Tunable business parameters live in :data:`SETTINGS` and can be overridden
+from a JSON configuration file via :func:`load_settings`.
+"""
+
+import json
+import logging
+import os
+import tempfile
+
+GRID_SIZE = 8
+CELL_SIZE = 100
+MAP_SIZE = GRID_SIZE * CELL_SIZE
+COORD_MIN = 0
+COORD_MAX = MAP_SIZE
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+SNAPSHOT_PATH = os.path.join(DATA_DIR, "snapshot.json")
+
+# Tunable parameters. Keys may be overridden by the JSON configuration file.
+SETTINGS = {
+    "recruit_threshold": 300,     # funds needed to recruit a rider
+    "recruit_cost": 300,          # funds consumed by one recruitment
+    "order_fee": 100,             # fee credited to funds per submitted order
+    "rider_speed": 10,            # default units moved per tick
+    "load_penalty": 200,          # score penalty per already-queued order
+    "max_ticks_per_order": 5000,  # safety cap when running an order to completion
+    "street_cost": 1,             # path cost of entering a street cell
+    "block_cost": 3,              # path cost of entering a block cell
+}
+
+logger = logging.getLogger("dispatch")
+
+
+def load_settings(path: str = CONFIG_PATH) -> dict:
+    """Load tunable settings from a JSON file into :data:`SETTINGS`.
+
+    Unknown keys are ignored and invalid values fall back to the defaults.
+    A missing or unreadable file keeps the defaults.
+
+    Args:
+        path: Location of the JSON configuration file.
+
+    Returns:
+        A copy of the effective settings dictionary.
+    """
+    if not os.path.exists(path):
+        logger.info("No configuration file at %s; using defaults", path)
+        return dict(SETTINGS)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not read configuration %s: %s", path, exc)
+        return dict(SETTINGS)
+    if not isinstance(data, dict):
+        logger.warning("Configuration %s must contain a JSON object", path)
+        return dict(SETTINGS)
+    for key in SETTINGS:
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            SETTINGS[key] = value
+        elif value is not None:
+            logger.warning("Ignoring invalid value for setting %r", key)
+    return dict(SETTINGS)
+
+
+def save_json_atomic(path: str, payload: dict) -> None:
+    """Write ``payload`` as JSON to ``path`` atomically.
+
+    The data is first written to a temporary file in the same directory and
+    then moved into place, so a crash never leaves a half-written file.
+
+    Args:
+        path: Destination file path.
+        payload: JSON-serialisable dictionary.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+        os.replace(tmp_path, path)
+    except OSError:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+</file>
+<file path="src/rider.py">
+"""Rider model: state machine, grid movement and event logging.
+
+A rider works through its ``orders`` list in FIFO order. For the current
+order it moves to the restaurant (state 1, picking up) and then to the
+customer (state 2, delivering). When no orders remain it returns to idle
+(state 0).
+
+A newly created rider starts at the map origin (0, 0), which lies on the
+street grid.
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import globalvar
+from config import SETTINGS
+from order_model import STATUS_ASSIGNED, STATUS_DELIVERING
+from path_planner import Point, PathPlanner
+
+logger = logging.getLogger("dispatch")
+
+STATE_IDLE = 0
+STATE_PICKING_UP = 1
+STATE_DELIVERING = 2
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+EVENT_SPAWN = "spawn"
+EVENT_ACCEPTED = "accepted_order"
+EVENT_ARRIVED_MERCHANT = "arrived_at_merchant"
+EVENT_DELIVERED = "delivered_to_customer"
+
+DEPOT_POSITION: Point = (0, 0)
+
+
+class Rider:
+    """A delivery rider that moves on the grid and serves orders.
+
+    Attributes:
+        rider_id: Unique identifier.
+        x, y: Current position in units (default start (0, 0)).
+        speed: Movement speed in units per tick.
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: Assigned orders; the first element is the active order.
+        special_case: True while heading straight to a target in the same
+            grid column (directly above or below).
+        path: Remaining waypoints for the current leg.
+        log: Event entries with keys ``event`` and ``order_id`` (plus
+            ``tick``, ``x``, ``y`` and ``state`` for diagnostics).
+    """
+
+    def __init__(
+        self,
+        rider_id: int,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        speed: Optional[int] = None,
+    ) -> None:
+        """Create a rider at the origin (or the given position).
+
+        Args:
+            rider_id: Unique identifier.
+            x: Optional starting x coordinate.
+            y: Optional starting y coordinate.
+            speed: Optional speed; defaults to the configured rider speed.
+
+        Raises:
+            TypeError: If ``rider_id`` is not an integer.
+            ValueError: If the speed is not positive.
+        """
+        if isinstance(rider_id, bool) or not isinstance(rider_id, int):
+            raise TypeError("rider_id must be an integer")
+        self.rider_id = rider_id
+        self.x = DEPOT_POSITION[0] if x is None else x
+        self.y = DEPOT_POSITION[1] if y is None else y
+        self.speed = SETTINGS["rider_speed"] if speed is None else int(speed)
+        if self.speed <= 0:
+            raise ValueError("speed must be positive")
+        self.state = STATE_IDLE
+        self.orders: List[Any] = []
+        self.special_case = False
+        self.path: List[Point] = []
+        self.log: List[Dict[str, Any]] = []
+        self._record(EVENT_SPAWN, None)
+
+    @property
+    def state_name(self) -> str:
+        """Human-readable name of the current state."""
+        return STATE_NAMES.get(self.state, "unknown")
+
+    def position(self) -> Point:
+        """Return the current position as ``(x, y)``."""
+        return self.x, self.y
+
+    def move(self) -> None:
+        """Advance the rider by one tick.
+
+        Handles the idle-to-picking-up transition when an order is present,
+        spends the tick's movement budget along the planned path, and
+        processes arrivals at the restaurant and at the customer.
+        """
+        if not self.orders:
+            if self.state != STATE_IDLE:
+                self.state = STATE_IDLE
+                self.path = []
+                self.special_case = False
+            return
+
+        if self.state == STATE_IDLE:
+            self._start_pickup()
+
+        budget = self.speed
+        while self.orders:
+            budget = self._advance(budget)
+            if self.path:
+                break
+            if not self._handle_arrival():
+                break
+
+    def recover(self) -> None:
+        """Re-synchronise the state and route with the assigned orders."""
+        self.path = []
+        self.special_case = False
+        if not self.orders:
+            self.state = STATE_IDLE
+            return
+        order = self.orders[0]
+        if order.status == STATUS_DELIVERING:
+            self.state = STATE_DELIVERING
+            self._plan_to(order.cus_pos)
+        else:
+            self.state = STATE_PICKING_UP
+            if order.status == STATUS_ASSIGNED:
+                order.mark_picking_up()
+            self._plan_to(order.res_pos)
+        logger.warning("Rider R%s recovered to state %s", self.rider_id, self.state)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable representation of the rider."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [order.id for order in self.orders],
+        }
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _now(self) -> int:
+        """Return the current simulated tick."""
+        return globalvar.get_value("tick", 0)
+
+    def _record(self, event: str, order_id: Optional[int]) -> None:
+        """Append an entry to the rider's event log."""
+        self.log.append(
+            {
+                "event": event,
+                "order_id": order_id,
+                "tick": self._now(),
+                "x": self.x,
+                "y": self.y,
+                "state": self.state,
+            }
+        )
+        logger.debug("Rider R%s %s order=%s", self.rider_id, event, order_id)
+
+    def _plan_to(self, target: Point) -> None:
+        """Compute a route from the current position to ``target``."""
+        self.path, self.special_case = PathPlanner.plan(self.position(), target)
+
+    def _start_pickup(self) -> None:
+        """Transition from idle (or queue advance) to picking up the next order."""
+        order = self.orders[0]
+        self.state = STATE_PICKING_UP
+        order.mark_picking_up()
+        order.add_route_point(self.position())
+        self._record(EVENT_ACCEPTED, order.id)
+        self._plan_to(order.res_pos)
+
+    def _advance(self, budget: int) -> int:
+        """Spend movement budget along the path using right-angle moves.
+
+        Returns:
+            The unused part of the budget.
+        """
+        while budget > 0 and self.path:
+            tx, ty = self.path[0]
+            dx = tx - self.x
+            dy = ty - self.y
+            if dx == 0 and dy == 0:
+                self.path.pop(0)
+                self._on_node_reached()
+                continue
+            if dx != 0:
+                step = min(budget, abs(dx))
+                self.x += step if dx > 0 else -step
+            else:
+                step = min(budget, abs(dy))
+                self.y += step if dy > 0 else -step
+            budget -= step
+            if (self.x, self.y) == (tx, ty):
+                self.path.pop(0)
+                self._on_node_reached()
+        return budget
+
+    def _on_node_reached(self) -> None:
+        """Record the reached node on the active order's route."""
+        if self.orders:
+            self.orders[0].add_route_point(self.position())
+
+    def _handle_arrival(self) -> bool:
+        """Process arrival at the current leg's target.
+
+        Returns:
+            True if the state changed and a new leg was planned (or the
+            order queue advanced); False if the rider is not at a target.
+        """
+        order = self.orders[0]
+        here = self.position()
+        if self.state == STATE_PICKING_UP and here == order.res_pos:
+            self.state = STATE_DELIVERING
+            order.mark_delivering()
+            self._record(EVENT_ARRIVED_MERCHANT, order.id)
+            self._plan_to(order.cus_pos)
+            return True
+        if self.state == STATE_DELIVERING and here == order.cus_pos:
+            order.complete()
+            self._record(EVENT_DELIVERED, order.id)
+            self.orders.pop(0)
+            self.path = []
+            self.special_case = False
+            if self.orders:
+                self._start_pickup()
+            else:
+                self.state = STATE_IDLE
+            return True
+        return False
+</file>

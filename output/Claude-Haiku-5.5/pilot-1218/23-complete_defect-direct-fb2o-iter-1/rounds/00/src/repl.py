@@ -1,0 +1,101 @@
+"""Interactive read-eval-print loop for PyCombinator."""
+
+import sys
+
+try:
+    import readline  # noqa: F401  (enables history and line editing when available)
+except ImportError:
+    pass
+
+from src.expr import global_env
+from src.reader import read
+
+
+class REPL:
+    """Interactive environment. Constructing it does not start the loop."""
+
+    def __init__(self, read_only=False):
+        self.prompt = "PyCombinator> "
+        self.continuation_prompt = "...> "
+        self.read_only = read_only
+        self.env = global_env.copy()
+
+    def execute(self, expr):
+        """Evaluate a parsed expression and print the result or an error."""
+        if self.read_only:
+            print(repr(expr))
+            return
+        try:
+            value = expr.eval(self.env)
+        except TypeError as e:
+            print(f"类型错误: {e}")
+            return
+        except ZeroDivisionError:
+            print("运算错误: 除数为零")
+            return
+        except RecursionError:
+            print("运算错误: 递归深度超出限制")
+            return
+        except KeyboardInterrupt:
+            print("\n已中断求值")
+            return
+        if value is None:
+            print("求值失败: 表达式中包含未定义的名称或无效的调用")
+        else:
+            print(value)
+
+    def run(self):
+        """Start the interactive loop until the user exits."""
+        mode = "读取模式（仅显示表达式的 repr）" if self.read_only else "求值模式"
+        print(f"PyCombinator 解释器 - {mode}")
+        print("输入表达式后回车执行，按 Ctrl-D 或 Ctrl-C 退出。")
+        pending = []
+        while True:
+            prompt = self.continuation_prompt if pending else self.prompt
+            try:
+                line = input(prompt)
+            except EOFError:
+                print()
+                break
+            except KeyboardInterrupt:
+                print()
+                if pending:
+                    pending = []
+                    print("已取消当前输入")
+                    continue
+                break
+
+            if not pending and not line.strip():
+                continue
+            pending.append(line)
+            source = "\n".join(pending)
+            try:
+                expr = read(source)
+            except SyntaxError as e:
+                if str(e) == "Incomplete expression":
+                    continue
+                print(f"语法错误: {e}")
+                pending = []
+                continue
+            pending = []
+            self.execute(expr)
+
+
+def main(argv=None):
+    """Command-line entry point."""
+    if argv is None:
+        argv = sys.argv[1:]
+    read_only = False
+    for arg in argv:
+        if arg in ("--read", "-r"):
+            read_only = True
+        else:
+            print(f"无效参数: {arg}")
+            print("用法: python -m src.repl [--read]")
+            return 2
+    REPL(read_only=read_only).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,110 @@
+"""Interactive read-eval-print loop for PyCombinator.
+
+Usage:
+    python -m src.repl          # interactive environment
+    python -m src.repl --read   # read-only mode: show repr of parsed expressions
+"""
+import sys
+
+try:
+    import readline  # noqa: F401  (enables history and line editing when available)
+except ImportError:
+    pass
+
+from src.reader import read
+from src.expr import global_env
+
+USAGE_OPTIONS = ("--read",)
+
+
+class REPL:
+    """Read-eval-print loop."""
+
+    def __init__(self, read_only=False):
+        self.prompt = "PyCombinator> "
+        self.read_only = read_only
+        self.env = global_env.copy()
+
+    def _show_status(self, text):
+        if sys.stderr.isatty():
+            sys.stderr.write(text + "\r")
+            sys.stderr.flush()
+
+    def _clear_status(self, length):
+        if sys.stderr.isatty():
+            sys.stderr.write(" " * length + "\r")
+            sys.stderr.flush()
+
+    def handle_line(self, line):
+        """Process one line of input.
+
+        Returns a tuple (success, output_text).
+        """
+        if not line.strip():
+            return True, ""
+
+        status = "正在解析..."
+        self._show_status(status)
+        try:
+            expr = read(line)
+        except SyntaxError as err:
+            self._clear_status(len(status) + 2)
+            return False, f"语法错误: {err}"
+        except KeyboardInterrupt:
+            self._clear_status(len(status) + 2)
+            return False, "解析已被用户中断"
+        self._clear_status(len(status) + 2)
+
+        if self.read_only:
+            return True, repr(expr)
+
+        try:
+            value = expr.eval(self.env)
+        except TypeError as err:
+            return False, f"类型错误: {err}"
+        except RecursionError:
+            return False, "运行错误: 递归深度超出限制"
+        except ZeroDivisionError:
+            return False, "运行错误: 除数不能为零"
+        except KeyboardInterrupt:
+            return False, "执行已被用户中断"
+        except Exception as err:
+            return False, f"运行错误: {err}"
+
+        if value is None:
+            return False, "求值错误: 表达式中存在未定义的变量"
+        return True, str(value)
+
+    def run(self):
+        """Start the interactive loop. Ctrl-D or Ctrl-C exits."""
+        mode = "只读调试模式" if self.read_only else "交互模式"
+        print(f"PyCombinator 解释器 ({mode})，按 Ctrl-D 或 Ctrl-C 退出。")
+        while True:
+            try:
+                line = input(self.prompt)
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            success, output = self.handle_line(line)
+            if output:
+                if success:
+                    print(output)
+                else:
+                    print(f"[错误] {output}")
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    read_only = False
+    for arg in args:
+        if arg in USAGE_OPTIONS:
+            read_only = True
+        else:
+            print(f"错误: 未知参数 '{arg}'，可用参数: {', '.join(USAGE_OPTIONS)}")
+            return 1
+    REPL(read_only=read_only).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

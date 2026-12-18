@@ -1,0 +1,1192 @@
+<file path="src/config.py">
+"""System-wide constants, tunable settings and JSON persistence helpers.
+
+Geometry constants describe the 8x8 grid (800x800 units, 100x100 cells).
+Tunable business parameters live in :data:`SETTINGS` and can be overridden
+from a JSON configuration file via :func:`load_settings`.
+"""
+
+import json
+import logging
+import os
+import tempfile
+
+GRID_SIZE = 8
+CELL_SIZE = 100
+MAP_SIZE = GRID_SIZE * CELL_SIZE
+COORD_MIN = 0
+COORD_MAX = MAP_SIZE
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+SNAPSHOT_PATH = os.path.join(DATA_DIR, "snapshot.json")
+
+# Tunable parameters. Keys may be overridden by the JSON configuration file.
+SETTINGS = {
+    "recruit_threshold": 300,     # funds needed to recruit a rider
+    "recruit_cost": 300,          # funds consumed by one recruitment
+    "order_fee": 100,             # fee credited to funds per submitted order
+    "rider_speed": 50,            # units moved per tick
+    "load_penalty": 200,          # score penalty per already-queued order
+    "max_ticks_per_order": 5000,  # safety cap when running an order to completion
+    "street_cost": 1,             # path cost of entering a street cell
+    "block_cost": 3,              # path cost of entering a block cell
+}
+
+logger = logging.getLogger("dispatch")
+
+
+def load_settings(path: str = CONFIG_PATH) -> dict:
+    """Load tunable settings from a JSON file into :data:`SETTINGS`.
+
+    Unknown keys are ignored and invalid values fall back to the defaults.
+    A missing or unreadable file keeps the defaults.
+
+    Args:
+        path: Location of the JSON configuration file.
+
+    Returns:
+        A copy of the effective settings dictionary.
+    """
+    if not os.path.exists(path):
+        logger.info("No configuration file at %s; using defaults", path)
+        return dict(SETTINGS)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not read configuration %s: %s", path, exc)
+        return dict(SETTINGS)
+    if not isinstance(data, dict):
+        logger.warning("Configuration %s must contain a JSON object", path)
+        return dict(SETTINGS)
+    for key in SETTINGS:
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            SETTINGS[key] = value
+        elif value is not None:
+            logger.warning("Ignoring invalid value for setting %r", key)
+    return dict(SETTINGS)
+
+
+def save_json_atomic(path: str, payload: dict) -> None:
+    """Write ``payload`` as JSON to ``path`` atomically.
+
+    The data is first written to a temporary file in the same directory and
+    then moved into place, so a crash never leaves a half-written file.
+
+    Args:
+        path: Destination file path.
+        payload: JSON-serialisable dictionary.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+        os.replace(tmp_path, path)
+    except OSError:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+</file>
+<file path="src/globalvar.py">
+"""Process-wide variable store shared by the dispatch modules.
+
+The store holds the global state of the simulator: system funds, the rider
+list, the rider ID counter, the running flag, the simulated tick counter and
+the order history. Values are accessed through :func:`set_value` and
+:func:`get_value` so that every module sees the same state.
+"""
+
+from typing import Any
+
+_store: dict = {}
+
+
+def _init() -> None:
+    """Reset the global store to its default values.
+
+    Called on import and by :func:`system.init_system` to start a fresh run.
+    """
+    _store.clear()
+    _store.update(
+        {
+            "riders": [],            # list[Rider]
+            "rider_id_counter": 0,   # last issued rider ID
+            "funds": 0,              # integer, may be negative
+            "running": True,         # main-loop control flag
+            "tick": 0,               # simulated time
+            "orders": [],            # full order history
+            "pending_orders": [],    # orders waiting for a rider
+        }
+    )
+
+
+def set_value(key: str, value: Any) -> None:
+    """Store ``value`` under ``key``.
+
+    Args:
+        key: Name of the global variable.
+        value: Value to store.
+    """
+    _store[key] = value
+
+
+def get_value(key: str, default: Any = None) -> Any:
+    """Return the value stored under ``key``.
+
+    Args:
+        key: Name of the global variable.
+        default: Value returned when the key does not exist.
+
+    Returns:
+        The stored value or ``default``.
+    """
+    return _store.get(key, default)
+
+
+_init()
+</file>
+<file path="src/path_planner.py">
+"""Grid-based path planning for the 8x8 dispatch map.
+
+The city is an 8x8 grid of 100x100 unit cells. Cells whose column or row
+index is even are streets; cells where both indices are odd are blocks.
+Movement is restricted to the four neighbouring cells (right-angle turns
+and straight lines only). Street cells are cheaper to enter, so routes
+prefer streets over blocks.
+
+Rider positions are always cell centres (``index * 100 + 50``) when at rest.
+"""
+
+import heapq
+from typing import List, Tuple
+
+from config import CELL_SIZE, GRID_SIZE, SETTINGS
+
+Point = Tuple[int, int]
+Cell = Tuple[int, int]
+
+HALF_CELL = CELL_SIZE // 2
+NEIGHBOUR_OFFSETS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def clamp_index(value: int) -> int:
+    """Convert a coordinate in units to a grid index clamped to the map.
+
+    Args:
+        value: Coordinate in units (0-800).
+
+    Returns:
+        Grid index in the range 0..GRID_SIZE-1.
+    """
+    return max(0, min(GRID_SIZE - 1, value // CELL_SIZE))
+
+
+def to_cell_index(x: int, y: int) -> Cell:
+    """Return the grid cell ``(column, row)`` containing point ``(x, y)``."""
+    return clamp_index(x), clamp_index(y)
+
+
+def cell_center(gx: int, gy: int) -> Point:
+    """Return the centre point (in units) of grid cell ``(gx, gy)``.
+
+    Implements ``center = (grid // 100) * 100 + 50`` per axis.
+    """
+    return gx * CELL_SIZE + HALF_CELL, gy * CELL_SIZE + HALF_CELL
+
+
+def to_cell_center(x: int, y: int) -> Point:
+    """Snap raw coordinates to the centre of the cell that contains them."""
+    return cell_center(*to_cell_index(x, y))
+
+
+def manhattan(a: Point, b: Point) -> int:
+    """Return the Manhattan distance between two points."""
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def is_street_cell(gx: int, gy: int) -> bool:
+    """Return True when the cell lies on a street (even column or row)."""
+    return gx % 2 == 0 or gy % 2 == 0
+
+
+class PathPlanner:
+    """Computes street-preferring routes across the grid."""
+
+    @staticmethod
+    def cost_of(cell: Cell) -> int:
+        """Return the traversal cost of entering ``cell``."""
+        if is_street_cell(*cell):
+            return SETTINGS["street_cost"]
+        return SETTINGS["block_cost"]
+
+    @classmethod
+    def plan(cls, start: Point, goal: Point) -> Tuple[List[Point], bool]:
+        """Plan a route from ``start`` to ``goal`` using Dijkstra's algorithm.
+
+        Riders may share cells, so no reservation is needed and the planner
+        cannot produce deadlocks between riders. A rider that is directly
+        above or below its target (same grid column) is flagged as a
+        special case so callers can apply the straight-line strategy.
+
+        Args:
+            start: Current position in units.
+            goal: Target position in units.
+
+        Returns:
+            A tuple ``(waypoints, special_case)``. ``waypoints`` is the list
+            of cell centres to visit in order, excluding the start.
+        """
+        start_cell = to_cell_index(*start)
+        goal_cell = to_cell_index(*goal)
+        special = start_cell[0] == goal_cell[0] and start_cell != goal_cell
+        if start_cell == goal_cell:
+            return [], False
+
+        dist = {start_cell: 0}
+        prev = {}
+        heap = [(0, start_cell)]
+        while heap:
+            cost, node = heapq.heappop(heap)
+            if node == goal_cell:
+                break
+            if cost > dist[node]:
+                continue
+            for dx, dy in NEIGHBOUR_OFFSETS:
+                nxt = (node[0] + dx, node[1] + dy)
+                if not (0 <= nxt[0] < GRID_SIZE and 0 <= nxt[1] < GRID_SIZE):
+                    continue
+                new_cost = cost + cls.cost_of(nxt)
+                if new_cost < dist.get(nxt, float("inf")):
+                    dist[nxt] = new_cost
+                    prev[nxt] = node
+                    heapq.heappush(heap, (new_cost, nxt))
+
+        if goal_cell not in dist:
+            return [], special
+
+        waypoints: List[Point] = []
+        node = goal_cell
+        while node != start_cell:
+            waypoints.append(cell_center(*node))
+            node = prev[node]
+        waypoints.reverse()
+        return waypoints, special
+</file>
+<file path="src/order_model.py">
+"""Order data model: validation, coordinate conversion and lifecycle."""
+
+import itertools
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import globalvar
+from config import COORD_MAX, COORD_MIN
+from path_planner import Point, manhattan, to_cell_center
+
+STATUS_PENDING = "pending"
+STATUS_ASSIGNED = "assigned"
+STATUS_PICKING_UP = "picking_up"
+STATUS_DELIVERING = "delivering"
+STATUS_COMPLETED = "completed"
+
+_ORDER_IDS = itertools.count(1)
+
+
+def _now() -> int:
+    """Return the current simulated tick."""
+    return globalvar.get_value("tick", 0)
+
+
+def validate_position(position: Sequence[int]) -> Point:
+    """Validate an ``(x, y)`` pair of integer coordinates in 0-800.
+
+    Args:
+        position: Two-element sequence of coordinates.
+
+    Returns:
+        The validated pair as a tuple.
+
+    Raises:
+        ValueError: If the sequence length or a coordinate range is wrong.
+        TypeError: If a coordinate is not an integer.
+    """
+    if len(position) != 2:
+        raise ValueError("a position needs exactly two coordinates")
+    checked: List[int] = []
+    for value in position:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"coordinate {value!r} is not an integer")
+        if not COORD_MIN <= value <= COORD_MAX:
+            raise ValueError(
+                f"coordinate {value} is outside the range {COORD_MIN}-{COORD_MAX}"
+            )
+        checked.append(value)
+    return checked[0], checked[1]
+
+
+class Order:
+    """A food delivery order from a restaurant to a customer.
+
+    Attributes:
+        id: Unique order identifier.
+        res_input: Raw restaurant coordinates as entered by the user.
+        cus_input: Raw customer coordinates as entered by the user.
+        res_pos: Restaurant grid cell centre in units.
+        cus_pos: Customer grid cell centre in units.
+        status: One of the ``STATUS_*`` constants; ``"completed"`` after
+            delivery.
+        rider_id: ID of the assigned rider, or None while pending.
+        created_tick, assigned_tick, pickup_tick, completed_tick: Timestamps.
+        route: Visited grid waypoints recorded by the assigned rider.
+    """
+
+    def __init__(self, res_pos: Sequence[int], cus_pos: Sequence[int]) -> None:
+        """Create an order from raw ``[x, y]`` coordinates (0-800).
+
+        Args:
+            res_pos: Restaurant coordinates.
+            cus_pos: Customer coordinates.
+
+        Raises:
+            ValueError: If a coordinate is out of range or malformed.
+            TypeError: If a coordinate is not an integer.
+        """
+        self.res_input = validate_position(res_pos)
+        self.cus_input = validate_position(cus_pos)
+        self.id = next(_ORDER_IDS)
+        self.res_pos: Point = to_cell_center(*self.res_input)
+        self.cus_pos: Point = to_cell_center(*self.cus_input)
+        self.status = STATUS_PENDING
+        self.rider_id: Optional[int] = None
+        self.created_tick = _now()
+        self.assigned_tick: Optional[int] = None
+        self.pickup_tick: Optional[int] = None
+        self.completed_tick: Optional[int] = None
+        self.route: List[Point] = []
+
+    def assign_to(self, rider_id: int) -> None:
+        """Mark the order as assigned to the rider with ``rider_id``."""
+        self.rider_id = rider_id
+        self.status = STATUS_ASSIGNED
+        self.assigned_tick = _now()
+
+    def mark_picking_up(self) -> None:
+        """Mark the order as being picked up (rider en route to restaurant)."""
+        self.status = STATUS_PICKING_UP
+
+    def mark_delivering(self) -> None:
+        """Mark the food as collected; the rider is en route to the customer."""
+        self.status = STATUS_DELIVERING
+        self.pickup_tick = _now()
+
+    def complete(self) -> None:
+        """Mark the order as delivered and record the completion time."""
+        self.status = STATUS_COMPLETED
+        self.completed_tick = _now()
+
+    def add_route_point(self, point: Point) -> None:
+        """Append a visited waypoint to the route, skipping duplicates."""
+        if not self.route or self.route[-1] != point:
+            self.route.append(point)
+
+    @property
+    def distance(self) -> int:
+        """Manhattan distance in units from restaurant to customer."""
+        return manhattan(self.res_pos, self.cus_pos)
+
+    @property
+    def duration(self) -> Optional[int]:
+        """Ticks from order creation to delivery, or None if unfinished."""
+        if self.completed_tick is None:
+            return None
+        return self.completed_tick - self.created_tick
+
+    @property
+    def efficiency(self) -> Optional[float]:
+        """Delivery efficiency as distance units per tick, or None."""
+        duration = self.duration
+        if not duration:
+            return None
+        return round(self.distance / duration, 2)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable representation of the order."""
+        return {
+            "id": self.id,
+            "status": self.status,
+            "rider_id": self.rider_id,
+            "restaurant": list(self.res_pos),
+            "customer": list(self.cus_pos),
+            "distance": self.distance,
+            "created_tick": self.created_tick,
+            "assigned_tick": self.assigned_tick,
+            "pickup_tick": self.pickup_tick,
+            "completed_tick": self.completed_tick,
+            "duration": self.duration,
+            "efficiency": self.efficiency,
+            "route": [list(p) for p in self.route],
+        }
+</file>
+<file path="src/rider.py">
+"""Rider model: state machine, grid movement and event logging.
+
+A rider works through its ``orders`` list in FIFO order. For the current
+order it moves to the restaurant (state 1, picking up) and then to the
+customer (state 2, delivering). When no orders remain it returns to idle
+(state 0).
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import globalvar
+from config import SETTINGS
+from order_model import STATUS_ASSIGNED, STATUS_DELIVERING, STATUS_PICKING_UP
+from path_planner import Point, PathPlanner, cell_center
+
+logger = logging.getLogger("dispatch")
+
+STATE_IDLE = 0
+STATE_PICKING_UP = 1
+STATE_DELIVERING = 2
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+EVENT_SPAWN = "spawn"
+EVENT_ACCEPTED = "accepted_order"
+EVENT_ARRIVED_MERCHANT = "arrived_at_merchant"
+EVENT_DELIVERED = "delivered_to_customer"
+
+DEPOT_POSITION = cell_center(0, 0)
+
+
+class Rider:
+    """A delivery rider that moves on the grid and serves orders.
+
+    Attributes:
+        rider_id: Unique identifier.
+        x, y: Current position in units.
+        speed: Movement speed in units per tick.
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: Assigned orders; the first element is the active order.
+        special_case: True while heading straight to a target in the same
+            grid column (directly above or below).
+        path: Remaining waypoints for the current leg.
+        log: Event entries with keys ``event`` and ``order_id`` (plus
+            ``tick``, ``x``, ``y`` and ``state`` for diagnostics).
+    """
+
+    def __init__(
+        self,
+        rider_id: int,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        speed: Optional[int] = None,
+    ) -> None:
+        """Create a rider at the depot (or the given position).
+
+        Args:
+            rider_id: Unique identifier.
+            x: Optional starting x coordinate.
+            y: Optional starting y coordinate.
+            speed: Optional speed; defaults to the configured rider speed.
+
+        Raises:
+            TypeError: If ``rider_id`` is not an integer.
+            ValueError: If the speed is not positive.
+        """
+        if isinstance(rider_id, bool) or not isinstance(rider_id, int):
+            raise TypeError("rider_id must be an integer")
+        self.rider_id = rider_id
+        self.x = DEPOT_POSITION[0] if x is None else x
+        self.y = DEPOT_POSITION[1] if y is None else y
+        self.speed = SETTINGS["rider_speed"] if speed is None else int(speed)
+        if self.speed <= 0:
+            raise ValueError("speed must be positive")
+        self.state = STATE_IDLE
+        self.orders: List[Any] = []
+        self.special_case = False
+        self.path: List[Point] = []
+        self.log: List[Dict[str, Any]] = []
+        self._record(EVENT_SPAWN, None)
+
+    @property
+    def state_name(self) -> str:
+        """Human-readable name of the current state."""
+        return STATE_NAMES.get(self.state, "unknown")
+
+    def position(self) -> Point:
+        """Return the current position as ``(x, y)``."""
+        return self.x, self.y
+
+    def move(self) -> None:
+        """Advance the rider by one tick.
+
+        Handles the idle-to-picking-up transition when an order is present,
+        spends the tick's movement budget along the planned path, and
+        processes arrivals at the restaurant and at the customer.
+        """
+        if not self.orders:
+            if self.state != STATE_IDLE:
+                self.state = STATE_IDLE
+                self.path = []
+                self.special_case = False
+            return
+
+        if self.state == STATE_IDLE:
+            self._start_pickup()
+
+        budget = self.speed
+        while self.orders:
+            budget = self._advance(budget)
+            if self.path:
+                break
+            if not self._handle_arrival():
+                break
+
+    def recover(self) -> None:
+        """Re-synchronise the state and route with the assigned orders."""
+        self.path = []
+        self.special_case = False
+        if not self.orders:
+            self.state = STATE_IDLE
+            return
+        order = self.orders[0]
+        if order.status == STATUS_DELIVERING:
+            self.state = STATE_DELIVERING
+            self._plan_to(order.cus_pos)
+        else:
+            self.state = STATE_PICKING_UP
+            if order.status == STATUS_ASSIGNED:
+                order.mark_picking_up()
+            self._plan_to(order.res_pos)
+        logger.warning("Rider R%s recovered to state %s", self.rider_id, self.state)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable representation of the rider."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [order.id for order in self.orders],
+        }
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _now(self) -> int:
+        """Return the current simulated tick."""
+        return globalvar.get_value("tick", 0)
+
+    def _record(self, event: str, order_id: Optional[int]) -> None:
+        """Append an entry to the rider's event log."""
+        self.log.append(
+            {
+                "event": event,
+                "order_id": order_id,
+                "tick": self._now(),
+                "x": self.x,
+                "y": self.y,
+                "state": self.state,
+            }
+        )
+        logger.debug("Rider R%s %s order=%s", self.rider_id, event, order_id)
+
+    def _plan_to(self, target: Point) -> None:
+        """Compute a route from the current position to ``target``."""
+        self.path, self.special_case = PathPlanner.plan(self.position(), target)
+
+    def _start_pickup(self) -> None:
+        """Transition from idle (or queue advance) to picking up the next order."""
+        order = self.orders[0]
+        self.state = STATE_PICKING_UP
+        order.mark_picking_up()
+        order.add_route_point(self.position())
+        self._record(EVENT_ACCEPTED, order.id)
+        self._plan_to(order.res_pos)
+
+    def _advance(self, budget: int) -> int:
+        """Spend movement budget along the path using right-angle moves.
+
+        Returns:
+            The unused part of the budget.
+        """
+        while budget > 0 and self.path:
+            tx, ty = self.path[0]
+            dx = tx - self.x
+            dy = ty - self.y
+            if dx == 0 and dy == 0:
+                self.path.pop(0)
+                self._on_node_reached()
+                continue
+            if dx != 0:
+                step = min(budget, abs(dx))
+                self.x += step if dx > 0 else -step
+            else:
+                step = min(budget, abs(dy))
+                self.y += step if dy > 0 else -step
+            budget -= step
+            if (self.x, self.y) == (tx, ty):
+                self.path.pop(0)
+                self._on_node_reached()
+        return budget
+
+    def _on_node_reached(self) -> None:
+        """Record the reached node on the active order's route."""
+        if self.orders:
+            self.orders[0].add_route_point(self.position())
+
+    def _handle_arrival(self) -> bool:
+        """Process arrival at the current leg's target.
+
+        Returns:
+            True if the state changed and a new leg was planned (or the
+            order queue advanced); False if the rider is not at a target.
+        """
+        order = self.orders[0]
+        here = self.position()
+        if self.state == STATE_PICKING_UP and here == order.res_pos:
+            self.state = STATE_DELIVERING
+            order.mark_delivering()
+            self._record(EVENT_ARRIVED_MERCHANT, order.id)
+            self._plan_to(order.cus_pos)
+            return True
+        if self.state == STATE_DELIVERING and here == order.cus_pos:
+            order.complete()
+            self._record(EVENT_DELIVERED, order.id)
+            self.orders.pop(0)
+            self.path = []
+            self.special_case = False
+            if self.orders:
+                self._start_pickup()
+            else:
+                self.state = STATE_IDLE
+            return True
+        return False
+</file>
+<file path="src/order.py">
+"""Order assignment and management.
+
+Assignment strategy: the closest rider (by Manhattan distance to the
+restaurant) wins, with a penalty per already-queued order so that work is
+spread across riders (load balancing). Orders that cannot be assigned remain
+in the pending queue and are retried on every tick.
+"""
+
+import logging
+from typing import Any, List, Optional
+
+import globalvar
+from config import SETTINGS
+from order_model import STATUS_COMPLETED, Order
+from path_planner import manhattan
+
+logger = logging.getLogger("dispatch")
+
+
+def find_best_rider_for_order(order: Order) -> Optional[Any]:
+    """Return the best rider for ``order`` or None if no rider exists.
+
+    The score of each rider is ``distance_to_restaurant + load_penalty *
+    queued_orders``; the lowest score wins, ties are broken by rider ID.
+
+    Args:
+        order: The order to be assigned.
+
+    Returns:
+        The selected ``Rider`` object, or None when no riders are available.
+    """
+    riders = globalvar.get_value("riders", []) or []
+    best = None
+    best_key = None
+    for rider in riders:
+        distance = manhattan(rider.position(), order.res_pos)
+        key = (distance + len(rider.orders) * SETTINGS["load_penalty"], rider.rider_id)
+        if best_key is None or key < best_key:
+            best = rider
+            best_key = key
+    return best
+
+
+class OrderManager:
+    """Creates, queues, assigns and tracks orders."""
+
+    def create_order(self, res_pos: List[int], cus_pos: List[int]) -> Order:
+        """Validate coordinates, create an order and add it to the history.
+
+        Args:
+            res_pos: Restaurant ``[x, y]`` in 0-800.
+            cus_pos: Customer ``[x, y]`` in 0-800.
+
+        Returns:
+            The newly created order (status ``pending``).
+        """
+        order = Order(res_pos, cus_pos)
+        globalvar.get_value("orders").append(order)
+        logger.info("Created order #%s", order.id)
+        return order
+
+    def try_assign(self, order: Order) -> Optional[Any]:
+        """Assign ``order`` to the best rider if one is available.
+
+        Returns:
+            The rider the order was assigned to, or None.
+        """
+        rider = find_best_rider_for_order(order)
+        if rider is None:
+            return None
+        rider.orders.append(order)
+        order.assign_to(rider.rider_id)
+        logger.info("Order #%s assigned to rider R%s", order.id, rider.rider_id)
+        return rider
+
+    def enqueue(self, order: Order) -> List[Order]:
+        """Add ``order`` to the pending queue and try to assign pending orders.
+
+        Returns:
+            Orders that were assigned during this call.
+        """
+        globalvar.get_value("pending_orders").append(order)
+        return self.assign_pending()
+
+    def assign_pending(self) -> List[Order]:
+        """Assign pending orders in FIFO order where riders are available.
+
+        Returns:
+            The list of orders assigned during this call.
+        """
+        pending = globalvar.get_value("pending_orders")
+        assigned: List[Order] = []
+        remaining: List[Order] = []
+        for order in list(pending):
+            if order.status == STATUS_COMPLETED:
+                continue
+            if self.try_assign(order) is None:
+                remaining.append(order)
+            else:
+                assigned.append(order)
+        pending[:] = remaining
+        return assigned
+</file>
+<file path="src/system.py">
+"""System state management: funds, rider recruitment and simulation ticks.
+
+Funds are credited with the order fee when an order is submitted. Whenever
+funds reach the recruit threshold a new rider is recruited and the recruit
+cost is deducted, so the system can recruit several riders in one go if the
+funds allow it.
+"""
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import globalvar
+from config import SETTINGS
+from order import OrderManager
+from order_model import STATUS_COMPLETED, STATUS_PENDING
+from rider import STATE_IDLE, Rider
+
+logger = logging.getLogger("dispatch")
+
+
+def init_system() -> None:
+    """Initialise the global state for a fresh simulation run.
+
+    Resets the rider list, rider ID counter, funds (0), running flag (True),
+    tick counter and order history.
+    """
+    globalvar._init()
+    logger.info("System initialised")
+
+
+class SystemManager:
+    """Coordinates funds, riders, orders and the simulation loop."""
+
+    def __init__(self) -> None:
+        """Create the manager with an :class:`OrderManager` helper."""
+        self.orders = OrderManager()
+
+    # ------------------------------------------------------------------
+    # Funds and running state
+    # ------------------------------------------------------------------
+
+    @property
+    def funds(self) -> int:
+        """Current system fund balance."""
+        return globalvar.get_value("funds", 0)
+
+    def add_funds(self, amount: int) -> None:
+        """Add ``amount`` (may be negative) to the system funds."""
+        globalvar.set_value("funds", self.funds + int(amount))
+
+    @property
+    def running(self) -> bool:
+        """True while the main loop should keep running."""
+        return bool(globalvar.get_value("running", False))
+
+    def stop(self) -> None:
+        """Request the main loop to terminate."""
+        globalvar.set_value("running", False)
+
+    @property
+    def tick_count(self) -> int:
+        """Current simulated tick."""
+        return globalvar.get_value("tick", 0)
+
+    # ------------------------------------------------------------------
+    # Riders
+    # ------------------------------------------------------------------
+
+    def recruit_rider(self) -> Rider:
+        """Create a new rider with an auto-incremented unique ID.
+
+        Returns:
+            The newly created idle rider.
+        """
+        counter = globalvar.get_value("rider_id_counter", 0) + 1
+        globalvar.set_value("rider_id_counter", counter)
+        rider = Rider(counter)
+        globalvar.get_value("riders").append(rider)
+        logger.info("Recruited rider R%s", counter)
+        return rider
+
+    def maybe_recruit(self) -> List[Rider]:
+        """Recruit riders while funds are at or above the threshold.
+
+        Returns:
+            The list of riders recruited during this call.
+        """
+        new_riders: List[Rider] = []
+        threshold = SETTINGS["recruit_threshold"]
+        cost = max(1, SETTINGS["recruit_cost"])
+        while self.funds >= threshold:
+            self.add_funds(-cost)
+            new_riders.append(self.recruit_rider())
+        return new_riders
+
+    def find_rider(self, rider_id: int) -> Optional[Rider]:
+        """Return the rider with ``rider_id`` or None."""
+        for rider in globalvar.get_value("riders", []):
+            if rider.rider_id == rider_id:
+                return rider
+        return None
+
+    # ------------------------------------------------------------------
+    # Orders and simulation
+    # ------------------------------------------------------------------
+
+    def submit_order(self, res_pos: List[int], cus_pos: List[int]) -> Dict[str, Any]:
+        """Create an order, collect its fee, recruit riders and assign it.
+
+        Args:
+            res_pos: Restaurant ``[x, y]`` in 0-800.
+            cus_pos: Customer ``[x, y]`` in 0-800.
+
+        Returns:
+            A dict with keys ``order`` (Order), ``new_riders`` (list of
+            Rider recruited by this submission) and ``rider`` (the Rider the
+            order was assigned to, or None if it is still pending).
+
+        Raises:
+            ValueError: If coordinates are invalid.
+        """
+        order = self.orders.create_order(res_pos, cus_pos)
+        self.add_funds(SETTINGS["order_fee"])
+        new_riders = self.maybe_recruit()
+        self.orders.enqueue(order)
+        rider = None
+        if order.rider_id is not None:
+            rider = self.find_rider(order.rider_id)
+        return {"order": order, "new_riders": new_riders, "rider": rider}
+
+    def tick(self) -> int:
+        """Advance the simulation by one tick.
+
+        Recruits riders if funds allow, assigns pending orders, and moves
+        every rider. A failing rider is recovered without stopping the others.
+
+        Returns:
+            The new tick value.
+        """
+        globalvar.set_value("tick", self.tick_count + 1)
+        self.maybe_recruit()
+        self.orders.assign_pending()
+        for rider in list(globalvar.get_value("riders", [])):
+            try:
+                rider.move()
+            except Exception:  # error recovery: keep the simulation alive
+                logger.exception("Rider R%s failed; recovering", rider.rider_id)
+                rider.recover()
+        return self.tick_count
+
+    def run_until_completed(self, order: Any, max_ticks: Optional[int] = None) -> int:
+        """Tick the simulation until ``order`` is delivered or the cap is hit.
+
+        Args:
+            order: The order to watch.
+            max_ticks: Optional override for the safety cap.
+
+        Returns:
+            The number of ticks executed.
+        """
+        limit = max_ticks or SETTINGS["max_ticks_per_order"]
+        elapsed = 0
+        while order.status != STATUS_COMPLETED and elapsed < limit:
+            self.tick()
+            elapsed += 1
+        return elapsed
+
+    def check_consistency(self) -> List[str]:
+        """Detect and repair inconsistent rider and order state.
+
+        Returns:
+            Human-readable descriptions of every repair performed.
+        """
+        issues: List[str] = []
+        for rider in globalvar.get_value("riders", []):
+            finished = [o for o in rider.orders if o.status == STATUS_COMPLETED]
+            if finished:
+                rider.orders = [o for o in rider.orders if o.status != STATUS_COMPLETED]
+                issues.append(
+                    f"rider R{rider.rider_id}: removed {len(finished)} completed order(s)"
+                )
+            if not rider.orders and rider.state != STATE_IDLE:
+                rider.recover()
+                issues.append(f"rider R{rider.rider_id}: reset to idle")
+            elif rider.orders and rider.state == STATE_IDLE:
+                rider.recover()
+                issues.append(f"rider R{rider.rider_id}: resumed active order")
+
+        pending = globalvar.get_value("pending_orders")
+        stale = [
+            o for o in pending
+            if o.status == STATUS_COMPLETED or o.rider_id is not None
+        ]
+        if stale:
+            pending[:] = [o for o in pending if o not in stale]
+            issues.append(f"removed {len(stale)} stale pending order(s)")
+        for order in pending:
+            if order.status != STATUS_PENDING:
+                order.status = STATUS_PENDING
+        return issues
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable snapshot of the whole system state."""
+        return {
+            "funds": self.funds,
+            "tick": self.tick_count,
+            "rider_id_counter": globalvar.get_value("rider_id_counter", 0),
+            "settings": dict(SETTINGS),
+            "riders": [r.to_dict() for r in globalvar.get_value("riders", [])],
+            "orders": [o.to_dict() for o in globalvar.get_value("orders", [])],
+            "pending_order_ids": [
+                o.id for o in globalvar.get_value("pending_orders", [])
+            ],
+        }
+</file>
+<file path="src/display.py">
+"""Presentation layer: status text, order tables, rider logs and ASCII maps.
+
+Map symbols: 'R' rider, 'S' restaurant, 'C' customer, '.' empty block,
+'#' street. Route views expand the 8x8 map so that route segments can be
+drawn between cells with '-' and '|'.
+"""
+
+from typing import Iterable, List, Optional
+
+import globalvar
+from config import GRID_SIZE
+from order_model import STATUS_COMPLETED
+from path_planner import is_street_cell, to_cell_index
+from rider import STATE_NAMES
+
+SYMBOL_RIDER = "R"
+SYMBOL_RESTAURANT = "S"
+SYMBOL_CUSTOMER = "C"
+SYMBOL_EMPTY = "."
+SYMBOL_STREET = "#"
+SYMBOL_WAYPOINT = "+"
+SYMBOL_ORIGIN = "R"
+ROUTE_HORIZONTAL = "-"
+ROUTE_VERTICAL = "|"
+
+
+class DisplayManager:
+    """Builds human-readable text for every monitoring command."""
+
+    @staticmethod
+    def active_orders() -> list:
+        """Return orders that are not yet completed."""
+        return [
+            o for o in globalvar.get_value("orders", [])
+            if o.status != STATUS_COMPLETED
+        ]
+
+    def render_map(self) -> str:
+        """Render the 8x8 ASCII map with riders and order locations.
+
+        Returns:
+            A multi-line string with row labels, column labels and a legend.
+        """
+        grid = [
+            [SYMBOL_STREET if is_street_cell(gx, gy) else SYMBOL_EMPTY
+             for gx in range(GRID_SIZE)]
+            for gy in range(GRID_SIZE)
+        ]
+        for order in self.active_orders():
+            rx, ry = to_cell_index(*order.res_pos)
+            cx, cy = to_cell_index(*order.cus_pos)
+            grid[ry][rx] = SYMBOL_RESTAURANT
+            grid[cy][cx] = SYMBOL_CUSTOMER
+        for rider in globalvar.get_value("riders", []):
+            rx, ry = to_cell_index(rider.x, rider.y)
+            grid[ry][rx] = SYMBOL_RIDER
+
+        lines = ["    " + " ".join(str(gx) for gx in range(GRID_SIZE))]
+        for gy in reversed(range(GRID_SIZE)):
+            lines.append(f"{gy:>2}  " + " ".join(grid[gy]))
+        lines.append("")
+        lines.append("Legend: R=Rider S=Restaurant C=Customer .=Empty #=Street")
+        lines.append("Coordinates: (column, row), row 0 at the bottom")
+        return "\n".join(lines)
+
+    def render_route(self, rider, order) -> str:
+        """Render the route taken by ``rider`` for ``order`` as a line graph.
+
+        Args:
+            rider: The rider that served the order.
+            order: The order whose route is drawn.
+
+        Returns:
+            Multi-line text with a header describing speed and time.
+        """
+        size = 2 * GRID_SIZE - 1
+        canvas = [[" "] * size for _ in range(size)]
+
+        def node_pos(cell):
+            gx, gy = cell
+            return 2 * (GRID_SIZE - 1 - gy), 2 * gx
+
+        route_cells = [to_cell_index(*p) for p in order.route]
+        for a, b in zip(route_cells, route_cells[1:]):
+            ra, ca = node_pos(a)
+            rb, cb = node_pos(b)
+            if ra == rb:
+                for col in range(min(ca, cb) + 1, max(ca, cb)):
+                    canvas[ra][col] = ROUTE_HORIZONTAL
+            elif ca == cb:
+                for row in range(min(ra, rb) + 1, max(ra, rb)):
+                    canvas[row][ca] = ROUTE_VERTICAL
+
+        for index, cell in enumerate(route_cells):
+            row, col = node_pos(cell)
+            if index == 0:
+                symbol = SYMBOL_ORIGIN
+            elif index == len(route_cells) - 1:
+                symbol = SYMBOL_CUSTOMER
+            else:
+                symbol = SYMBOL_WAYPOINT
+            canvas[row][col] = symbol
+        rx, ry = to_cell_index(*order.res_pos)
+        row, col = node_pos((rx, ry))
+        if canvas[row][col] not in (SYMBOL_ORIGIN, SYMBOL_CUSTOMER):
+            canvas[row][col] = SYMBOL_RESTAURANT
+        else:
+            canvas[row][col] = SYMBOL_RESTAURANT if index_is_pickup(route_cells, (rx, ry)) else canvas[row][col]
+
+        duration = order.duration if order.duration is not None else "in progress"
+        header = (
+            f"Route for order #{order.id} | rider R{rider.rider_id} | "
+            f"speed {rider.speed} units/tick | time {duration} ticks | "
+            f"distance {order.distance} units"
+        )
+        lines = [header]
+        for row_index, row in enumerate(canvas):
+            gy = GRID_SIZE - 1 - row_index // 2
+            label = f"{gy:>2}  " if row_index % 2 == 0 else "    "
+            lines.append(label + "".join(row).rstrip())
+        lines.append("    " + " ".join(str(gx) for gx in range(GRID_SIZE))
+                     if False else "")
+        lines.append("Legend: R=Start S=Restaurant C=Customer +=Waypoint -,|=Route")
+        return "\n".join(lines)
+
+    def render_status(self) -> str:
+        """Return the system funds, tick, rider count and every rider's state."""
+        riders = globalvar.get_value("riders", [])
+        pending = globalvar.get_value("pending_orders", [])
+        lines = [
+            f"Funds: {globalvar.get_value('funds', 0)}",
+            f"Tick: {globalvar.get_value('tick', 0)}",
+            f"Riders: {len(riders)}",
+            f"Pending orders: {len(pending)}",
+        ]
+        for rider in riders:
+            order_ids = [o.id for o in rider.orders]
+            lines.append(
+                f"  R{rider.rider_id} | state: {STATE_NAMES.get(rider.state, 'unknown')} "
+                f"| pos: ({rider.x}, {rider.y}) | speed: {rider.speed} "
+                f"| orders: {order_ids}"
+            )
+        return "\n".join(lines)
+
+    def render_orders(self, orders: Optional[Iterable] = None) -> str:
+        """Render a table of orders with timing, distance and rider data."""
+        if orders is None:
+            orders = globalvar.get_value("orders", [])
+        orders = list(orders)
+        if not orders:
+            return "No orders yet."
+        header = (
+            f"{'ID':>4} {'Start':>6} {'Restaurant':>12} {'Customer':>12} "
+            f"{'Dist':>5} {'Time':>6} {'Rider':>6} {'Status':>11}"
+        )
+        lines = [header, "-" * len(header)]
+        for order in orders:
+            rider = f"R{order.rider_id}" if order.rider_id is not None else "-"
+            duration = "-" if order.duration is None else str(order.duration)
+            restaurant = f"({order.res_pos[0]},{order.res_pos[1]})"
+            customer = f"({order.cus_pos[0]},{order.cus_pos[1]})"
+            lines.append(
+                f"{order.id:>4} {order.created_tick:>6} {restaurant:>12} "
+                f"{customer:>12} {order.distance:>5} {duration:>6} "
+                f"{rider:>6} {order.status:>11}"
+            )
+        return "\n".join(lines)
+
+    def render_rider_logs(self) -> str:
+        """Render every recorded status change for all riders."""
+        riders = globalvar.get_value("riders", [])
+        if not riders:
+            return "No riders recruited yet."
+        lines: List[str] = []
+        for rider in riders:
+            lines.append(f"Rider R{rider.rider_id}:")
+            for entry in rider.log:
+                order = f"order #{entry['order_id']}" if entry["order_id"] else "-"
+                lines.append(
+                    f"  [tick {entry['tick']:>4}] {entry['event']:<20} {order:<12} "
+                    f"at ({entry['x']}, {entry['y']}) "
+                    f"state={STATE_NAMES.get(entry['state'], 'unknown')}"
+                )
+        return "\n".join(lines)
+</parameter>
+</file>
+ 

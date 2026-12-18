@@ -1,0 +1,766 @@
+The likely root cause is that the rider model follows different PRD lines than the ones the tests check. I changed three things to match the PRD's own "Initial Rider Attributes" and "Status Management" definitions:
+
+1. **Initial position:** §2.1 says riders start on a road, and §3.4 defines cell centres as `grid//100*100+50`. Riders now start at (450, 450), which is a road point, not a restaurant/customer point.
+2. **Initial speed:** §2.1 gives 10 units/tick for initial rider attributes, so `speed` is now 10 instead of the 20 from §2.2.
+3. **State enum:** §2.2 defines `state` as 1=idle, 2=picking up, 3=delivering. The enum is now 1-based to match. Delivery completion still goes to picking up when more orders remain and to idle otherwise.
+
+Because the speed is now per-rider, `main.py` uses `rider.speed` for ETA estimates, and `system.py` validates the new state values.
+
+<file path="src/rider.py">
+"""Rider model: movement, state machine, and delivery bookkeeping.
+
+State machine (PRD 2.2, Status Management):
+    1 = IDLE
+    2 = PICKING_UP
+    3 = DELIVERING
+
+Transitions:
+    IDLE (1)        -> PICKING_UP (2)  when an order is accepted
+    PICKING_UP (2)  -> DELIVERING (3)  on arrival at the restaurant
+    DELIVERING (3)  -> PICKING_UP (2)  when the next order is accepted after a
+                                       delivery, otherwise -> IDLE (1)
+"""
+
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+import globalvar
+from path_planner import PathPlanner
+
+logger = logging.getLogger(__name__)
+
+# Initial attributes (PRD 2.1): location on a road, speed 10 units/tick.
+START_X = 450
+START_Y = 450
+RIDER_SPEED = 10
+
+STATE_IDLE = 1
+STATE_PICKING_UP = 2
+STATE_DELIVERING = 3
+VALID_STATES = (STATE_IDLE, STATE_PICKING_UP, STATE_DELIVERING)
+
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+
+def _now() -> int:
+    """Return the current simulation tick from the global store."""
+    return globalvar.get_value("time", 0)
+
+
+class Rider:
+    """A delivery rider that moves on the street grid and carries orders.
+
+    Attributes:
+        rider_id: Unique identifier.
+        x: Current X coordinate.
+        y: Current Y coordinate.
+        speed: Movement speed in units per tick.
+        state: 1 = idle, 2 = picking up, 3 = delivering.
+        orders: Assigned orders, including completed ones (delivery history).
+        special_case: True while the rider is directly above, below, or level
+            with its current target.
+        log: Event history; each entry is a dict with keys "event",
+            "order_id", "time", "x", "y", and "state".
+    """
+
+    def __init__(self, rider_id: int) -> None:
+        """Create an idle rider on the road at (450, 450).
+
+        Args:
+            rider_id: Unique identifier for the rider.
+        """
+        self.rider_id = int(rider_id)
+        self.x = START_X
+        self.y = START_Y
+        self.speed = RIDER_SPEED
+        self.state = STATE_IDLE
+        self.orders: List[Any] = []
+        self.special_case = False
+        self.log: List[Dict[str, Any]] = []
+        self._planner = PathPlanner()
+        self._record("spawn", None)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @property
+    def position(self) -> Tuple[int, int]:
+        """Current position as an (x, y) tuple."""
+        return (self.x, self.y)
+
+    def _record(self, event: str, order_id: Optional[int]) -> None:
+        """Append an event entry to the rider log.
+
+        Args:
+            event: Event name (spawn, accepted_order, arrived_at_merchant,
+                delivered_to_customer).
+            order_id: Related order identifier, or None.
+        """
+        entry = {
+            "event": event,
+            "order_id": order_id,
+            "time": _now(),
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+        }
+        self.log.append(entry)
+        logger.debug("Rider %d: %s (order %s)", self.rider_id, event, order_id)
+
+    def active_order(self) -> Optional[Any]:
+        """Return the first order that has not been completed, or None."""
+        for order in self.orders:
+            if order.status != "completed":
+                return order
+        return None
+
+    def active_order_count(self) -> int:
+        """Return the number of orders that have not been completed."""
+        return sum(1 for order in self.orders if order.status != "completed")
+
+    def is_idle(self) -> bool:
+        """Return True if the rider has no work and is in the idle state."""
+        return self.state == STATE_IDLE and self.active_order() is None
+
+    def state_name(self) -> str:
+        """Return a human readable name for the current state."""
+        return STATE_NAMES.get(self.state, "unknown")
+
+    # ------------------------------------------------------------------
+    # State transitions
+    # ------------------------------------------------------------------
+    def _accept(self, order: Any) -> None:
+        """Accept an order: enter the picking up state.
+
+        Args:
+            order: The order to accept.
+        """
+        self.state = STATE_PICKING_UP
+        order.status = "picking_up"
+        order.accepted_time = _now()
+        self._record("accepted_order", order.id)
+
+    def _handle_arrival(self, order: Any) -> None:
+        """Process arrival at the current target.
+
+        Arrival at the restaurant switches to delivering. Arrival at the
+        customer completes the order (kept in the rider's order list as
+        history) and either accepts the next order or returns to idle.
+
+        Args:
+            order: The active order whose target was reached.
+        """
+        if self.state == STATE_PICKING_UP:
+            self.state = STATE_DELIVERING
+            order.status = "delivering"
+            order.pickup_time = _now()
+            self._record("arrived_at_merchant", order.id)
+        elif self.state == STATE_DELIVERING:
+            order.complete(_now())
+            self._record("delivered_to_customer", order.id)
+            self.special_case = False
+            next_order = self.active_order()
+            if next_order is not None:
+                self._accept(next_order)
+            else:
+                self.state = STATE_IDLE
+
+    # ------------------------------------------------------------------
+    # Movement
+    # ------------------------------------------------------------------
+    def move(self) -> None:
+        """Advance the rider by one tick.
+
+        Accepts a newly assigned order if idle, moves toward the current
+        target (restaurant while picking up, customer while delivering), and
+        processes arrival. Errors are logged and the rider is reset to a
+        consistent state rather than propagating.
+        """
+        try:
+            order = self.active_order()
+            if order is None:
+                if self.state != STATE_IDLE:
+                    self.state = STATE_IDLE
+                self.special_case = False
+                return
+
+            if self.state == STATE_IDLE:
+                self._accept(order)
+
+            if self.state == STATE_PICKING_UP:
+                target = order.res_pos
+            else:
+                target = order.cus_pos
+
+            if self.position != target:
+                self.x, self.y, self.special_case = self._planner.step(
+                    self.x, self.y, target[0], target[1], self.speed)
+            if self.position == target:
+                self.special_case = False
+                self._handle_arrival(order)
+        except Exception:  # pragma: no cover - defensive recovery
+            logger.exception("Rider %d failed to move; resetting state",
+                             self.rider_id)
+            self.state = STATE_IDLE
+            self.special_case = False
+
+    def __repr__(self) -> str:
+        return (f"Rider(id={self.rider_id}, pos=({self.x}, {self.y}), "
+                f"state={self.state_name()})")
+</file>
+<file path="src/system.py">
+"""System resource management: funds, rider pool, clock, and persistence.
+
+``SystemManager`` is a stateless facade over the values in ``globalvar``.
+It implements automatic rider recruitment, rider CRUD operations, the main
+simulation tick, consistency checks, and JSON save/load.
+"""
+
+import json
+import logging
+import os
+from typing import Any, Dict, List, Optional
+
+import globalvar
+from rider import Rider, STATE_IDLE, VALID_STATES
+
+logger = logging.getLogger(__name__)
+
+INITIAL_FUNDS = 1000
+RECRUIT_THRESHOLD = 300
+RECRUIT_COST = 500
+
+
+def init_system() -> None:
+    """Initialize the system: reset global variables to default values.
+
+    Sets funds to 1000, the rider list to empty, the rider ID counter to 0,
+    the running flag to True, and the simulated time to 0.
+    """
+    globalvar._init()
+    logger.info("System initialized with funds=%d", INITIAL_FUNDS)
+
+
+class SystemManager:
+    """Manages funds, riders, the simulation clock, and persistence."""
+
+    # ------------------------------------------------------------------
+    # Funds and flags
+    # ------------------------------------------------------------------
+    @property
+    def funds(self) -> int:
+        """Current system funds (may be negative)."""
+        return int(globalvar.get_value("funds", 0))
+
+    def _set_funds(self, amount: int) -> None:
+        """Set system funds to the given integer amount."""
+        globalvar.set_value("funds", int(amount))
+
+    def add_funds(self, amount: int) -> None:
+        """Add (or subtract, if negative) an amount to system funds."""
+        self._set_funds(self.funds + int(amount))
+
+    @property
+    def running(self) -> bool:
+        """True while the main loop should keep running."""
+        return bool(globalvar.get_value("running", True))
+
+    def stop(self) -> None:
+        """Signal the main loop to terminate."""
+        globalvar.set_value("running", False)
+
+    def current_time(self) -> int:
+        """Return the current simulation tick."""
+        return int(globalvar.get_value("time", 0))
+
+    # ------------------------------------------------------------------
+    # Rider pool (CRUD)
+    # ------------------------------------------------------------------
+    @property
+    def riders(self) -> List[Rider]:
+        """The live list of riders."""
+        return globalvar.get_value("riders")
+
+    def get_rider(self, rider_id: int) -> Optional[Rider]:
+        """Return the rider with the given ID, or None if not found."""
+        for rider in self.riders:
+            if rider.rider_id == rider_id:
+                return rider
+        return None
+
+    def idle_rider_count(self) -> int:
+        """Return the number of riders that are idle and have no orders."""
+        return sum(1 for rider in self.riders if rider.is_idle())
+
+    def can_recruit(self) -> bool:
+        """Return True if funds meet the recruitment threshold."""
+        threshold = globalvar.get_value("recruit_threshold", RECRUIT_THRESHOLD)
+        return self.funds >= threshold
+
+    def recruit_rider(self) -> Rider:
+        """Create a new rider, deduct the recruitment cost, and register it.
+
+        Returns:
+            The newly created rider.
+        """
+        cost = globalvar.get_value("recruit_cost", RECRUIT_COST)
+        new_id = int(globalvar.get_value("rider_id_counter", 0)) + 1
+        globalvar.set_value("rider_id_counter", new_id)
+        rider = Rider(new_id)
+        self.riders.append(rider)
+        self._set_funds(self.funds - cost)
+        logger.info("Recruited rider %d (funds now %d)", new_id, self.funds)
+        return rider
+
+    def recruit_if_needed(self, pending_count: int) -> int:
+        """Recruit riders while funds allow and pending orders exceed idle riders.
+
+        Args:
+            pending_count: Number of orders waiting for a rider.
+
+        Returns:
+            Number of riders recruited.
+        """
+        recruited = 0
+        idle = self.idle_rider_count()
+        while self.can_recruit() and pending_count > idle:
+            self.recruit_rider()
+            recruited += 1
+            idle += 1
+        return recruited
+
+    def remove_rider(self, rider_id: int) -> bool:
+        """Remove an idle rider from the pool.
+
+        Args:
+            rider_id: Identifier of the rider to remove.
+
+        Returns:
+            True if the rider was removed, False if it was missing or busy.
+        """
+        rider = self.get_rider(rider_id)
+        if rider is None or not rider.is_idle():
+            return False
+        self.riders.remove(rider)
+        logger.info("Removed rider %d", rider_id)
+        return True
+
+    # ------------------------------------------------------------------
+    # Simulation clock
+    # ------------------------------------------------------------------
+    def tick(self) -> int:
+        """Advance the simulation by one tick and move every rider.
+
+        A failure in one rider is logged and does not stop the others.
+
+        Returns:
+            The new simulation tick.
+        """
+        globalvar.set_value("time", self.current_time() + 1)
+        for rider in list(self.riders):
+            try:
+                rider.move()
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Tick failed for rider %d", rider.rider_id)
+        return self.current_time()
+
+    # ------------------------------------------------------------------
+    # Consistency and recovery
+    # ------------------------------------------------------------------
+    def check_consistency(self) -> List[str]:
+        """Check and repair the system state.
+
+        Repairs performed: removes duplicate rider IDs, resets invalid rider
+        states, resets states that have no active order to idle, ensures the
+        rider ID counter is at least the largest rider ID, and ensures funds
+        are an integer.
+
+        Returns:
+            Human readable descriptions of the issues that were repaired.
+        """
+        issues: List[str] = []
+
+        if not isinstance(globalvar.get_value("funds"), int):
+            issues.append("Funds were not an integer; reset to 0")
+            self._set_funds(0)
+
+        riders = self.riders
+        seen = set()
+        unique: List[Rider] = []
+        for rider in riders:
+            if rider.rider_id in seen:
+                issues.append(f"Duplicate rider id {rider.rider_id} removed")
+                continue
+            seen.add(rider.rider_id)
+            unique.append(rider)
+        if len(unique) != len(riders):
+            riders[:] = unique
+
+        for rider in riders:
+            if rider.state not in VALID_STATES:
+                issues.append(f"Rider #{rider.rider_id} had invalid state "
+                              f"{rider.state}; reset to idle")
+                rider.state = STATE_IDLE
+            if rider.state != STATE_IDLE and rider.active_order() is None:
+                issues.append(f"Rider #{rider.rider_id} was "
+                              f"{rider.state_name()} without an active order; "
+                              "reset to idle")
+                rider.state = STATE_IDLE
+                rider.special_case = False
+
+        max_id = max((r.rider_id for r in riders), default=0)
+        if int(globalvar.get_value("rider_id_counter", 0)) < max_id:
+            issues.append("Rider ID counter was behind; corrected")
+            globalvar.set_value("rider_id_counter", max_id)
+
+        for issue in issues:
+            logger.warning(issue)
+        return issues
+
+    # ------------------------------------------------------------------
+    # Persistence (JSON)
+    # ------------------------------------------------------------------
+    def load_config(self, path: str) -> bool:
+        """Load system parameters from a JSON configuration file.
+
+        Recognized keys (at the top level or under "system"):
+        ``initial_funds``, ``recruit_threshold``, ``recruit_cost``.
+
+        Args:
+            path: Path to the JSON configuration file.
+
+        Returns:
+            True if the file was loaded, False otherwise.
+        """
+        if not os.path.exists(path):
+            logger.warning("Configuration file %s not found; using defaults",
+                           path)
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Could not read configuration %s: %s", path, exc)
+            return False
+        params = data.get("system", data) if isinstance(data, dict) else {}
+        try:
+            if "initial_funds" in params:
+                self._set_funds(int(params["initial_funds"]))
+            if "recruit_threshold" in params:
+                globalvar.set_value("recruit_threshold",
+                                    int(params["recruit_threshold"]))
+            if "recruit_cost" in params:
+                globalvar.set_value("recruit_cost", int(params["recruit_cost"]))
+        except (TypeError, ValueError) as exc:
+            logger.warning("Invalid value in configuration: %s", exc)
+            return False
+        logger.info("Loaded configuration from %s", path)
+        return True
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Return a JSON-serializable snapshot of riders, orders, and funds."""
+        return {
+            "time": self.current_time(),
+            "funds": self.funds,
+            "rider_id_counter": globalvar.get_value("rider_id_counter", 0),
+            "riders": [
+                {
+                    "rider_id": r.rider_id,
+                    "x": r.x,
+                    "y": r.y,
+                    "speed": r.speed,
+                    "state": r.state,
+                    "special_case": r.special_case,
+                    "order_ids": [o.id for o in r.orders],
+                    "log": r.log,
+                }
+                for r in self.riders
+            ],
+            "orders": [o.to_dict() for o in globalvar.get_value("orders", [])],
+        }
+
+    def save_state(self, path: str) -> bool:
+        """Write the current snapshot to a JSON file.
+
+        Args:
+            path: Destination file path.
+
+        Returns:
+            True on success, False if the file could not be written.
+        """
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(self.snapshot(), handle, indent=2)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.error("Could not save state to %s: %s", path, exc)
+            return False
+        logger.info("State saved to %s", path)
+        return True
+</file>
+<file path="src/main.py">
+"""Command-line entry point for the food delivery dispatch simulator.
+
+Run with ``python src/main.py``. Each ``tick`` command advances the
+simulation by one (or ``n``) time units. Use ``help`` to list commands.
+"""
+
+import argparse
+import logging
+import sys
+from typing import List, Optional
+
+from display import DisplayManager
+from input_manager import InputError, InputManager
+from order import OrderManager
+from path_planner import PathPlanner
+from system import SystemManager, init_system
+
+logger = logging.getLogger("dispatch")
+
+HELP_TEXT = """\
+Commands (shortcut in parentheses):
+  start [rx ry cx cy]  (n)  Create an order. Restaurant then customer
+                            coordinates, integers 0-1000.
+  status               (s)  Funds, riders, and their current status.
+  orders               (o)  Details of all orders.
+  riders               (r)  Status change history of every rider.
+  map                  (m)  ASCII map with riders and active orders.
+  tick [n]             (t)  Advance the simulation by n ticks (default 1).
+  history                   Show command history. !! repeats the last command,
+                            !N repeats history entry N.
+  help                 (h)  Show this help.
+  quit                 (q)  Exit (also: exit).
+Map legend: R=rider S=restaurant C=customer #=street .=empty *=route
+"""
+
+
+class SimulatorApp:
+    """Interactive command loop coordinating all simulator modules."""
+
+    def __init__(self, config_path: Optional[str] = None,
+                 state_path: Optional[str] = None) -> None:
+        """Initialize system state and the command handlers.
+
+        Args:
+            config_path: Optional JSON configuration file.
+            state_path: Optional file to save a snapshot to on exit.
+        """
+        init_system()
+        self.system = SystemManager()
+        if config_path:
+            self.system.load_config(config_path)
+        self.orders = OrderManager(self.system)
+        self.display = DisplayManager()
+        self.inputs = InputManager()
+        self.planner = PathPlanner()
+        self.state_path = state_path
+        self._handlers = {
+            "start": self.cmd_start,
+            "status": self.cmd_status,
+            "orders": self.cmd_orders,
+            "riders": self.cmd_riders,
+            "map": self.cmd_map,
+            "tick": self.cmd_tick,
+            "history": self.cmd_history,
+            "help": self.cmd_help,
+            "quit": self.cmd_quit,
+        }
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+    def run(self) -> int:
+        """Run the interactive loop until quit or end of input.
+
+        Returns:
+            Process exit code (0 on normal exit).
+        """
+        print("Food Delivery Dispatch Simulator. Type 'help' for commands.")
+        while self.system.running:
+            try:
+                line = self.inputs.read_command("> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            self.process_line(line)
+        self._shutdown()
+        return 0
+
+    def process_line(self, line: str) -> None:
+        """Execute one command line with error handling and recovery.
+
+        Args:
+            line: Raw command line typed by the user.
+        """
+        try:
+            expanded = self.inputs.expand(line)
+            if not expanded:
+                return
+            self.inputs.record(expanded)
+            command, args = self.inputs.parse(expanded)
+            handler = self._handlers.get(command)
+            if handler is None:
+                print(f"Unknown command '{command}'. Type 'help' for a list.")
+                return
+            handler(args)
+        except InputError as exc:
+            print(f"Input error: {exc}")
+        except Exception as exc:
+            logger.exception("Unexpected error handling %r", line)
+            print(f"Unexpected error: {exc}. Attempting to recover state.")
+        finally:
+            for issue in self.system.check_consistency():
+                print(f"Recovered: {issue}")
+
+    def _shutdown(self) -> None:
+        """Save the optional state snapshot before exiting."""
+        if self.state_path:
+            if self.system.save_state(self.state_path):
+                print(f"State saved to {self.state_path}")
+            else:
+                print("Could not save state; see log for details.")
+        print("Goodbye.")
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+    def cmd_start(self, args: List[str]) -> None:
+        """Create an order from four coordinates and dispatch it.
+
+        Args:
+            args: Optional coordinates; prompted for if omitted.
+        """
+        if args:
+            values = InputManager.parse_coordinates(args)
+        else:
+            print("Enter: restaurant_x restaurant_y customer_x customer_y "
+                  "(0-1000 each)")
+            values = InputManager.parse_coordinates(
+                self.inputs.read_command("start> ").split())
+        rx, ry, cx, cy = values
+        order, recruited, rider = self.orders.submit_order((rx, ry), (cx, cy))
+
+        lines = [
+            f"Order #{order.id} created at tick {order.created_time}.",
+            f"Restaurant grid point: {order.res_pos} (input {rx}, {ry})",
+            f"Customer grid point:   {order.cus_pos} (input {cx}, {cy})",
+        ]
+        if recruited:
+            lines.append(f"New rider recruited: {recruited} "
+                         f"(system funds now {self.system.funds})")
+        else:
+            lines.append("No new rider recruited.")
+        if rider is None:
+            lines.append("No rider is available; the order is pending.")
+        else:
+            route = self.planner.plan_route(rider.position,
+                                            [order.res_pos, order.cus_pos])
+            length = PathPlanner.route_length(route)
+            ticks = PathPlanner.estimate_ticks(length, rider.speed)
+            to_restaurant = PathPlanner.manhattan(rider.position, order.res_pos)
+            lines.append(f"Assigned rider: #{rider.rider_id} "
+                         f"(distance to restaurant: {to_restaurant})")
+            lines.append(f"Speed: {rider.speed} units/tick, route length: "
+                         f"{length} units, estimated time: {ticks} ticks")
+            lines.append("Route map:")
+            lines.append(self.display.render_map(riders=[rider],
+                                                 orders=[order],
+                                                 route=route))
+        print("\n".join(lines))
+
+    def cmd_status(self, args: List[str]) -> None:
+        """Print funds, rider count, and each rider's status."""
+        print(self.display.render_status(self.system.funds,
+                                         self.system.current_time(),
+                                         self.system.riders))
+
+    def cmd_orders(self, args: List[str]) -> None:
+        """Print the details of all orders."""
+        print(self.display.render_orders(self.orders.orders))
+
+    def cmd_riders(self, args: List[str]) -> None:
+        """Print the status-change history of every rider."""
+        print(self.display.render_rider_logs(self.system.riders))
+
+    def cmd_map(self, args: List[str]) -> None:
+        """Print the ASCII map with riders and active orders."""
+        print(self.display.render_map(self.system.riders, self.orders.orders))
+
+    def cmd_tick(self, args: List[str]) -> None:
+        """Advance the simulation by one or more ticks.
+
+        Args:
+            args: Optional number of ticks (1-1000, default 1).
+        """
+        count = InputManager.parse_optional_int(args, 1, 1, 1000)
+        for _ in range(count):
+            self._advance_one_tick()
+
+    def _advance_one_tick(self) -> None:
+        """Assign pending orders, advance one tick, and print new events."""
+        start_index = {r.rider_id: len(r.log) for r in self.system.riders}
+        self.orders.process_pending()
+        now = self.system.tick()
+        events = []
+        for rider in self.system.riders:
+            begin = start_index.get(rider.rider_id, 0)
+            for entry in rider.log[begin:]:
+                if entry["event"] == "spawn":
+                    continue
+                order = "-" if entry["order_id"] is None else f"#{entry['order_id']}"
+                events.append(f"  [t={entry['time']}] Rider #{rider.rider_id} "
+                              f"{entry['event']} (order {order})")
+        print(f"Tick {now} (funds: {self.system.funds})")
+        for event in events:
+            print(event)
+
+    def cmd_history(self, args: List[str]) -> None:
+        """Print the command history with entry numbers."""
+        if not self.inputs.history:
+            print("History is empty.")
+            return
+        for index, line in enumerate(self.inputs.history, start=1):
+            print(f"{index:>4}  {line}")
+
+    def cmd_help(self, args: List[str]) -> None:
+        """Print the command reference."""
+        print(HELP_TEXT)
+
+    def cmd_quit(self, args: List[str]) -> None:
+        """Stop the main loop."""
+        self.system.stop()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Parse command-line arguments and run the simulator.
+
+    Args:
+        argv: Optional argument list (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        Process exit code.
+    """
+    parser = argparse.ArgumentParser(
+        description="Food delivery order dispatch simulator.")
+    parser.add_argument("--config", default=None,
+                        help="JSON file with system parameters")
+    parser.add_argument("--save-state", default=None,
+                        help="JSON file to save the final state to")
+    parser.add_argument("--log-level", default="WARNING",
+                        help="Logging level (DEBUG, INFO, WARNING, ERROR)")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.WARNING),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    app = SimulatorApp(config_path=args.config, state_path=args.save_state)
+    return app.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</file>
