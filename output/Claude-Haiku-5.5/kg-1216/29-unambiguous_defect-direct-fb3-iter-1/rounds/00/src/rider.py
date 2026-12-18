@@ -1,0 +1,266 @@
+"""Rider model: state machine, street-bound movement and event logging."""
+
+import logging
+
+import globalvar
+import settings
+from path_planner import PathPlanner
+
+logger = logging.getLogger("dispatch.rider")
+
+STATE_IDLE = 0
+STATE_PICKING_UP = 1
+STATE_DELIVERING = 2
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+KIND_PICKUP = "pickup"
+KIND_DROPOFF = "dropoff"
+
+
+class Rider:
+    """A delivery rider moving along the street grid.
+
+    Attributes:
+        rider_id: unique positive integer identifier.
+        x, y: current integer coordinates (0-800).
+        speed: distance units travelled per tick.
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: Order objects assigned to this rider and not yet completed.
+        special_case: True while the remaining route is a straight run
+            (the rider is directly above, below or beside its next target).
+        route: upcoming intersections in travel order.
+        stops: pending pickup/dropoff stops, aligned with the route order.
+        log: list of event dicts. Each has "event" and "order_id" keys plus
+            "time", "x", "y", "state" and "rider_id".
+        distance_travelled: total distance moved so far.
+    """
+
+    def __init__(self, rider_id, x=None, y=None, speed=None):
+        """Create a rider.
+
+        Args:
+            rider_id: unique positive integer.
+            x: optional starting x; defaults to the least crowded intersection.
+            y: optional starting y.
+            speed: optional speed in units per tick; defaults from settings.
+
+        Raises:
+            ValueError: for invalid id, off-street position or non-positive speed.
+        """
+        if not isinstance(rider_id, int) or isinstance(rider_id, bool) or rider_id <= 0:
+            raise ValueError("rider_id must be a positive integer")
+        self.rider_id = rider_id
+        self._planner = PathPlanner()
+
+        if x is None or y is None:
+            x, y = self.find_spawn_point()
+        x, y = int(x), int(y)
+        if not self._planner.is_on_street(x, y):
+            raise ValueError("rider must start on a street, got (%d,%d)" % (x, y))
+        self.x = x
+        self.y = y
+
+        if speed is None:
+            speeds = settings.RIDER_SPEEDS
+            speed = speeds[(rider_id - 1) % len(speeds)]
+        speed = int(speed)
+        if speed <= 0:
+            raise ValueError("speed must be positive")
+        self.speed = speed
+
+        self.state = STATE_IDLE
+        self.orders = []
+        self.special_case = False
+        self.route = []
+        self.stops = []
+        self.log = []
+        self.distance_travelled = 0
+        self.log_event("spawn", None)
+
+    def find_spawn_point(self):
+        """Choose a starting intersection with the fewest riders, nearest map centre first.
+
+        Returns:
+            tuple[int, int]: the chosen intersection.
+        """
+        load = {}
+        for other in globalvar.get_value("riders") or []:
+            key = (other.x, other.y)
+            load[key] = load.get(key, 0) + 1
+        centre = (settings.MAP_SIZE // 2, settings.MAP_SIZE // 2)
+        return min(
+            self._planner.all_intersections(),
+            key=lambda node: (load.get(node, 0), self._planner.manhattan(node, centre), node),
+        )
+
+    def log_event(self, event, order_id):
+        """Append a timestamped event record to the rider log.
+
+        Args:
+            event: one of "spawn", "accepted_order", "arrived_at_merchant",
+                "delivered_to_customer".
+            order_id: id of the related order, or None.
+        """
+        entry = {
+            "event": event,
+            "order_id": order_id,
+            "time": globalvar.get_value("tick", 0),
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+            "rider_id": self.rider_id,
+        }
+        self.log.append(entry)
+        logger.debug("rider #%d %s order=%s", self.rider_id, event, order_id)
+
+    def free_point(self):
+        """Return the point where this rider will be free to take new work.
+
+        Returns:
+            tuple[int, int]: the last planned intersection, or the current position.
+        """
+        if self.route:
+            return self.route[-1]
+        return (self.x, self.y)
+
+    def remaining_distance(self):
+        """Return the distance still to travel along the planned route.
+
+        Returns:
+            int: total Manhattan distance of the remaining route.
+        """
+        return self._planner.route_distance((self.x, self.y), self.route)
+
+    def plan_order(self, order):
+        """Extend the rider's route to serve ``order`` (pickup, then delivery).
+
+        The order is not appended to ``orders`` here; ``Order.assign_to``
+        performs that step. Pickup and delivery legs are appended after the
+        existing route, so busy riders queue new work behind current work.
+
+        Args:
+            order: an Order with res_pos and cus_pos intersections.
+
+        Returns:
+            int: planned distance for this order's legs.
+
+        Raises:
+            RuntimeError: if the rider is not positioned on an intersection.
+        """
+        start = self.free_point()
+        if not self._planner.is_intersection(*start):
+            raise RuntimeError("rider #%d is not at an intersection" % self.rider_id)
+        occupied = self._occupied_by_others()
+        leg_to_merchant = self._planner.find_path(start, order.res_pos, occupied)
+        leg_to_customer = self._planner.find_path(order.res_pos, order.cus_pos, occupied)
+        distance = self._planner.route_distance(start, leg_to_merchant + leg_to_customer)
+
+        self.route.extend(leg_to_merchant)
+        self.route.extend(leg_to_customer)
+        self.stops.append({"node": tuple(order.res_pos), "kind": KIND_PICKUP, "order": order})
+        self.stops.append({"node": tuple(order.cus_pos), "kind": KIND_DROPOFF, "order": order})
+        self.refresh_state()
+        self.log_event("accepted_order", order.id)
+        self._update_special_case()
+        return distance
+
+    def refresh_state(self):
+        """Derive the state enum from the pending stops.
+
+        No stops means idle. Otherwise the state follows the next stop:
+        a pickup means picking up, a dropoff means delivering.
+        """
+        if not self.stops:
+            self.state = STATE_IDLE
+        elif self.stops[0]["kind"] == KIND_PICKUP:
+            self.state = STATE_PICKING_UP
+        else:
+            self.state = STATE_DELIVERING
+
+    def move(self):
+        """Advance the rider by one tick (``speed`` distance units).
+
+        Movement is axis-aligned along streets. Arriving at a stop triggers the
+        state transition and its log entry during the same tick. Idle riders
+        with no route do not move.
+        """
+        self._process_stops()
+        remaining = self.speed
+        while remaining > 0 and self.route:
+            target_x, target_y = self.route[0]
+            gap = abs(target_x - self.x) + abs(target_y - self.y)
+            if gap <= remaining:
+                self._advance(target_x - self.x, target_y - self.y)
+                self.route.pop(0)
+                remaining -= gap
+                self._process_stops()
+            else:
+                if target_x != self.x:
+                    self._advance(remaining if target_x > self.x else -remaining, 0)
+                else:
+                    self._advance(0, remaining if target_y > self.y else -remaining)
+                remaining = 0
+        self._update_special_case()
+
+    def to_dict(self):
+        """Return a JSON-serialisable snapshot of the rider.
+
+        Returns:
+            dict
+        """
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [o.id for o in self.orders],
+            "route": [list(n) for n in self.route],
+            "distance_travelled": self.distance_travelled,
+            "log": self.log,
+        }
+
+    def _advance(self, dx, dy):
+        """Move by an axis-aligned offset and accumulate distance."""
+        self.x += dx
+        self.y += dy
+        self.distance_travelled += abs(dx) + abs(dy)
+
+    def _process_stops(self):
+        """Perform every pending stop located at the current position."""
+        while self.stops and (self.x, self.y) == tuple(self.stops[0]["node"]):
+            stop = self.stops.pop(0)
+            order = stop["order"]
+            if stop["kind"] == KIND_PICKUP:
+                order.mark_picked_up()
+                self.refresh_state()
+                self.log_event("arrived_at_merchant", order.id)
+            else:
+                order.mark_delivered()
+                if order in self.orders:
+                    self.orders.remove(order)
+                self.refresh_state()
+                globalvar.set_value("funds", globalvar.get_value("funds", 0) + settings.DELIVERY_FEE)
+                self.log_event("delivered_to_customer", order.id)
+
+    def _update_special_case(self):
+        """Set ``special_case`` when the remaining route is one straight line."""
+        if not self.route:
+            self.special_case = False
+            return
+        same_column = all(node[0] == self.route[0][0] for node in self.route)
+        same_row = all(node[1] == self.route[0][1] for node in self.route)
+        self.special_case = same_column or same_row
+
+    def _occupied_by_others(self):
+        """Return intersections currently occupied by other riders."""
+        occupied = set()
+        for other in globalvar.get_value("riders") or []:
+            if other is not self and self._planner.is_intersection(other.x, other.y):
+                occupied.add((other.x, other.y))
+        return occupied

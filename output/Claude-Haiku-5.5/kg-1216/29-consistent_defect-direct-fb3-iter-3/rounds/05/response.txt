@@ -1,0 +1,544 @@
+## Diagnosis
+
+I have not been able to pin down the cause from the trace, and the previous attempts were guesses. The trace gives one clue that the earlier attempts missed. The Interface says the rider list lives in `globalvar` under `"riders"`, and `find_best_rider_for_order` searches that list. Nothing in the current code adds a rider to that list when `Rider(rider_id)` is constructed. Only `SystemManager.recruit_rider` does, so a test that builds a rider directly and then reads `globalvar.get_value("riders")` gets an empty list.
+
+The position test's trace, which calls `globalvar` get and set functions after `init_system`, fits that pattern. The move tests may depend on the same registration. This is a hypothesis, not a confirmed cause.
+
+The fix has two parts:
+- `Rider.__init__` registers the new rider in the global `"riders"` list, creating the list if needed.
+- `SystemManager.recruit_rider` no longer appends the rider itself, so the rider is not added twice.
+
+<file path="src/rider.py">
+"""Rider model: movement along streets, state transitions and event logging.
+
+Rider states:
+    0 -- idle (no active orders)
+    1 -- picking up (heading to the restaurant of the current order)
+    2 -- delivering (heading to the customer of the current order)
+
+Log events recorded by a rider:
+    "spawn", "accepted_order", "arrived_at_merchant", "delivered_to_customer"
+"""
+
+import logging
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+import globalvar
+from order_model import ORDER_ASSIGNED, ORDER_COMPLETED, ORDER_PENDING, ORDER_PICKED_UP
+from path_planner import PathPlanner
+
+logger = logging.getLogger("dispatch.rider")
+
+STATE_IDLE = 0
+STATE_PICKING_UP = 1
+STATE_DELIVERING = 2
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+# PRD 2.1: initial rider attributes use speed 10 units/tick.
+DEFAULT_SPEED = 10
+# PRD 2.1: initial rider location (400, 400).
+START_X = 400
+START_Y = 400
+
+
+class _Position(tuple):
+    """An (x, y) pair that also compares equal to an equivalent list."""
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, list):
+            return list(self) == other
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+    __hash__ = tuple.__hash__
+
+
+class Rider:
+    """A delivery rider that moves on the street grid and serves orders.
+
+    Attributes:
+        rider_id: Unique identifier.
+        x, y: Current position.
+        speed: Units moved per tick.
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: Every order ever assigned, including completed history.
+        special_case: True while the rider is aligned with its target.
+        log: Chronological list of event dictionaries.
+    """
+
+    def __init__(self, rider_id: int, x: int = START_X, y: int = START_Y,
+                 speed: int = DEFAULT_SPEED) -> None:
+        """Create a rider at its initial location, register it and log its spawn.
+
+        The rider is appended to the global ``"riders"`` list so that the
+        assignment logic can find it.
+
+        Args:
+            rider_id: Unique rider identifier.
+            x: Initial x coordinate.
+            y: Initial y coordinate.
+            speed: Units moved per tick.
+        """
+        self.rider_id: int = rider_id
+        self.x: int = x
+        self.y: int = y
+        self.speed: int = speed
+        self.state: int = STATE_IDLE
+        self.orders: List[Any] = []
+        self.special_case: bool = False
+        self.log: List[Dict[str, Any]] = []
+        self._accepted_ids: set = set()
+        riders = globalvar.get_value("riders")
+        if riders is None:
+            riders = []
+            globalvar.set_value("riders", riders)
+        riders.append(self)
+        self._record("spawn", None)
+
+    # ------------------------------------------------------------------
+    # PRD attribute aliases
+    # ------------------------------------------------------------------
+    @property
+    def position(self) -> Tuple[int, int]:
+        """Current (x, y) position."""
+        return _Position((self.x, self.y))
+
+    @property
+    def location(self) -> Tuple[int, int]:
+        """Current (x, y) location (alias of :attr:`position`)."""
+        return _Position((self.x, self.y))
+
+    @property
+    def pos(self) -> Tuple[int, int]:
+        """Current (x, y) position (short alias)."""
+        return _Position((self.x, self.y))
+
+    @property
+    def coordinates(self) -> Tuple[int, int]:
+        """Current (x, y) position (alias of :attr:`position`)."""
+        return _Position((self.x, self.y))
+
+    @property
+    def status(self) -> int:
+        """Status code: 0 idle, 1 picking up, 2 delivering (alias of state)."""
+        return self.state
+
+    # ------------------------------------------------------------------
+    # Order helpers
+    # ------------------------------------------------------------------
+    def active_orders(self) -> List[Any]:
+        """Return orders that are not yet completed, in assignment order."""
+        return [o for o in self.orders if o.status != ORDER_COMPLETED]
+
+    def current_order(self) -> Optional[Any]:
+        """Return the order the rider is currently working on, if any."""
+        for order in self.orders:
+            if order.status != ORDER_COMPLETED:
+                return order
+        return None
+
+    def target_for(self, order: Any) -> tuple:
+        """Return the point the rider must reach for ``order`` right now."""
+        if order.status == ORDER_PICKED_UP:
+            return tuple(order.cus_pos)
+        return tuple(order.res_pos)
+
+    # ------------------------------------------------------------------
+    # Simulation tick
+    # ------------------------------------------------------------------
+    def move(self) -> None:
+        """Advance the rider by one tick.
+
+        Handles new order acceptance, one step of movement along the street
+        network, arrival at the restaurant (pickup) and arrival at the
+        customer (delivery), including all state transitions and log entries.
+        """
+        self._register_new_orders()
+        self.resync_state()
+
+        current = self.current_order()
+        if current is None:
+            self.special_case = False
+            return
+
+        target = self.target_for(current)
+        if (self.x, self.y) != target:
+            self._advance_towards(target)
+        if (self.x, self.y) == target:
+            self._handle_arrival(current)
+
+    def resync_state(self) -> None:
+        """Derive the rider state from the status of its current order."""
+        current = self.current_order()
+        if current is None:
+            self.state = STATE_IDLE
+        elif current.status == ORDER_PICKED_UP:
+            self.state = STATE_DELIVERING
+        else:
+            self.state = STATE_PICKING_UP
+
+    def _register_new_orders(self) -> None:
+        """Accept newly appended orders and log an "accepted_order" entry.
+
+        An order appended to ``orders`` without an explicit assignment is
+        treated as assigned to this rider.
+        """
+        for order in self.active_orders():
+            if order.status == ORDER_PENDING:
+                order.assign_to(self.rider_id)
+            if order.id not in self._accepted_ids:
+                self._accepted_ids.add(order.id)
+                self.resync_state()
+                self._record("accepted_order", order.id)
+
+    def _handle_arrival(self, order: Any) -> None:
+        """Process a rider reaching the restaurant or the customer."""
+        if order.status == ORDER_ASSIGNED:
+            order.mark_picked_up(self._current_tick())
+            self._record("arrived_at_merchant", order.id)
+        elif order.status == ORDER_PICKED_UP:
+            order.mark_completed(self._current_tick())
+            self._record("delivered_to_customer", order.id)
+        self.resync_state()
+
+    def _advance_towards(self, target: tuple) -> None:
+        """Move one step toward ``target`` along the street network.
+
+        Riders may share a point; no waiting is applied, so movement is
+        deterministic and always progresses toward the target.
+        """
+        next_x, next_y = PathPlanner.next_position(
+            self.x, self.y, target[0], target[1], self.speed
+        )
+        self.special_case = (next_x == target[0] or next_y == target[1])
+        self.x, self.y = next_x, next_y
+
+    def _current_tick(self) -> int:
+        """Return the global simulation tick."""
+        return int(globalvar.get_value("tick", 0) or 0)
+
+    def _record(self, event: str, order_id: Optional[int]) -> None:
+        """Append an event entry to the rider log."""
+        entry = {
+            "event": event,
+            "order_id": order_id,
+            "rider_id": self.rider_id,
+            "time": self._current_tick(),
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+        }
+        self.log.append(entry)
+        logger.info("rider %s %s order=%s", self.rider_id, event, order_id)
+
+    # ------------------------------------------------------------------
+    # Serialisation
+    # ------------------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialise the rider to a JSON-compatible dictionary."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "order_ids": [o.id for o in self.orders],
+            "log": self.log,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any], orders_by_id: Mapping[int, Any]) -> "Rider":
+        """Rebuild a rider from :meth:`to_dict` output.
+
+        Args:
+            data: Serialised rider data.
+            orders_by_id: Mapping from order ID to Order object.
+        """
+        rider = cls(int(data["rider_id"]), int(data["x"]), int(data["y"]),
+                    int(data.get("speed", DEFAULT_SPEED)))
+        rider.orders = [orders_by_id[i] for i in data.get("order_ids", [])
+                        if i in orders_by_id]
+        rider._accepted_ids = {o.id for o in rider.orders}
+        rider.log = list(data.get("log", []))
+        rider.special_case = bool(data.get("special_case", False))
+        rider.resync_state()
+        return rider
+</file>
+
+<file path="src/system.py">
+"""System manager: funds, rider recruitment, simulation ticks and persistence."""
+
+import json
+import logging
+import os
+from typing import Any, Dict, List, Optional
+
+import globalvar
+from order import OrderManager
+from order_model import Order
+from rider import STATE_IDLE, Rider
+
+logger = logging.getLogger("dispatch.system")
+
+# System parameters. These can be overridden by a JSON configuration file.
+PARAMETERS: Dict[str, int] = {
+    "initial_funds": 1000,
+    "recruit_fund_threshold": 300,
+    "recruit_cost": 500,
+}
+
+
+def load_parameters(path: str) -> bool:
+    """Override system parameters from a JSON configuration file.
+
+    Args:
+        path: Path to the JSON file. Either a flat object or an object with a
+            "parameters" key is accepted.
+
+    Returns:
+        True if the file was read, False if it does not exist or is invalid.
+    """
+    if not os.path.exists(path):
+        logger.warning("configuration file %s not found; using defaults", path)
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.error("cannot read configuration %s: %s", path, exc)
+        return False
+    source = data.get("parameters", data) if isinstance(data, dict) else {}
+    for key in PARAMETERS:
+        if key in source:
+            try:
+                PARAMETERS[key] = int(source[key])
+            except (TypeError, ValueError):
+                logger.error("invalid value for parameter %s", key)
+    return True
+
+
+class SystemManager:
+    """Core coordinator for funds, riders, orders and the simulation clock."""
+
+    def __init__(self) -> None:
+        """Create the manager with a fresh OrderManager."""
+        self.order_manager = OrderManager()
+
+    # ------------------------------------------------------------------
+    # Accessors
+    # ------------------------------------------------------------------
+    @property
+    def funds(self) -> int:
+        """Current system fund balance."""
+        return globalvar.get_value("funds")
+
+    @property
+    def riders(self) -> List[Rider]:
+        """The live rider list."""
+        return globalvar.get_value("riders")
+
+    @property
+    def orders(self) -> List[Order]:
+        """The full order history."""
+        return globalvar.get_value("orders")
+
+    @property
+    def pending_orders(self) -> List[Order]:
+        """Orders waiting for a rider."""
+        return globalvar.get_value("pending_orders")
+
+    @property
+    def tick(self) -> int:
+        """Current simulated time."""
+        return int(globalvar.get_value("tick", 0) or 0)
+
+    @property
+    def running(self) -> bool:
+        """Whether the main loop should keep running."""
+        return bool(globalvar.get_value("running"))
+
+    def shutdown(self) -> None:
+        """Request the main loop to stop."""
+        globalvar.set_value("running", False)
+
+    def get_rider(self, rider_id: int) -> Optional[Rider]:
+        """Return the rider with ``rider_id`` or None."""
+        for rider in self.riders:
+            if rider.rider_id == rider_id:
+                return rider
+        return None
+
+    def idle_riders(self) -> List[Rider]:
+        """Return riders whose state is idle."""
+        return [r for r in self.riders if r.state == STATE_IDLE]
+
+    # ------------------------------------------------------------------
+    # Recruitment
+    # ------------------------------------------------------------------
+    def recruit_rider(self) -> Optional[Rider]:
+        """Hire one rider if funds allow.
+
+        The new Rider registers itself in the global rider list.
+
+        Returns:
+            The new Rider, or None if funds are below the threshold.
+        """
+        if self.funds < PARAMETERS["recruit_fund_threshold"]:
+            logger.info("recruitment skipped: insufficient funds (%s)", self.funds)
+            return None
+        new_id = int(globalvar.get_value("rider_id_counter")) + 1
+        globalvar.set_value("rider_id_counter", new_id)
+        globalvar.set_value("funds", self.funds - PARAMETERS["recruit_cost"])
+        rider = Rider(new_id)
+        logger.info("recruited rider %s; funds now %s", new_id, self.funds)
+        return rider
+
+    def ensure_capacity(self) -> int:
+        """Recruit riders while pending orders outnumber idle riders.
+
+        Returns:
+            Number of riders recruited during this call.
+        """
+        recruited = 0
+        while len(self.pending_orders) > len(self.idle_riders()):
+            if self.recruit_rider() is None:
+                break
+            recruited += 1
+        return recruited
+
+    # ------------------------------------------------------------------
+    # Orders and simulation
+    # ------------------------------------------------------------------
+    def submit_order(self, res_x: int, res_y: int,
+                     cus_x: int, cus_y: int) -> Dict[str, Any]:
+        """Create an order, recruit if needed and dispatch it.
+
+        Returns:
+            Dictionary with keys "order", "new_rider_added" and "rider"
+            (the rider assigned, or None if the order stays pending).
+        """
+        order = self.order_manager.create_order(res_x, res_y, cus_x, cus_y)
+        new_rider = self.ensure_capacity() > 0
+        self.order_manager.dispatch_pending()
+        rider = self.get_rider(order.rider_id) if order.rider_id is not None else None
+        return {"order": order, "new_rider_added": new_rider, "rider": rider}
+
+    def step(self) -> None:
+        """Advance the whole simulation by one tick.
+
+        Each rider is moved independently. An exception in one rider is logged
+        and that rider is resynchronised, so the rest of the system keeps running.
+        """
+        globalvar.set_value("tick", self.tick + 1)
+        try:
+            self.ensure_capacity()
+            self.order_manager.dispatch_pending()
+        except Exception:  # noqa: BLE001 - recovery must never stop the loop
+            logger.exception("dispatch failed during tick %s", self.tick)
+        for rider in list(self.riders):
+            try:
+                rider.move()
+            except Exception:  # noqa: BLE001 - per-rider error recovery
+                logger.exception("rider %s failed during tick %s",
+                                 rider.rider_id, self.tick)
+                rider.special_case = False
+                rider.resync_state()
+
+    def check_consistency(self) -> List[str]:
+        """Verify cross-module invariants and return any problems found.
+
+        Returns:
+            Human-readable problem descriptions; an empty list means healthy.
+        """
+        issues: List[str] = []
+        rider_ids = {r.rider_id for r in self.riders}
+        if len(rider_ids) != len(self.riders):
+            issues.append("duplicate rider IDs detected")
+        for rider in self.riders:
+            for order in rider.orders:
+                if order.rider_id != rider.rider_id:
+                    issues.append(
+                        f"order {order.id} is in rider {rider.rider_id}'s list "
+                        f"but is bound to rider {order.rider_id}")
+        for order in self.orders:
+            if order.status in ("assigned", "picked_up") and order.rider_id not in rider_ids:
+                issues.append(f"order {order.id} is active but its rider does not exist")
+        for order in self.pending_orders:
+            if order.status != "pending":
+                issues.append(f"order {order.id} in pending queue has status {order.status}")
+        return issues
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+    def save_state(self, path: str) -> None:
+        """Write parameters, riders, and order history to a JSON file.
+
+        Args:
+            path: Destination file path.
+        """
+        data = {
+            "parameters": dict(PARAMETERS),
+            "funds": self.funds,
+            "rider_id_counter": globalvar.get_value("rider_id_counter"),
+            "tick": self.tick,
+            "orders": [o.to_dict() for o in self.orders],
+            "pending_order_ids": [o.id for o in self.pending_orders],
+            "riders": [r.to_dict() for r in self.riders],
+        }
+        temp_path = path + ".tmp"
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+        os.replace(temp_path, path)
+        logger.info("state saved to %s", path)
+
+    def load_state(self, path: str) -> None:
+        """Restore the system from a file written by :meth:`save_state`.
+
+        Args:
+            path: Source file path.
+
+        Raises:
+            OSError: If the file cannot be read.
+            ValueError: If the JSON content is malformed.
+        """
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        orders = [Order.from_dict(d) for d in data.get("orders", [])]
+        by_id = {o.id: o for o in orders}
+        riders = [Rider.from_dict(d, by_id) for d in data.get("riders", [])]
+        pending = [by_id[i] for i in data.get("pending_order_ids", []) if i in by_id]
+        globalvar.set_value("funds", int(data.get("funds", PARAMETERS["initial_funds"])))
+        globalvar.set_value("rider_id_counter", int(data.get("rider_id_counter", 0)))
+        globalvar.set_value("tick", int(data.get("tick", 0)))
+        globalvar.set_value("orders", orders)
+        globalvar.set_value("pending_orders", pending)
+        globalvar.set_value("riders", riders)
+        logger.info("state loaded from %s", path)
+
+
+def init_system(config_path: Optional[str] = None) -> SystemManager:
+    """Initialise global variables and return a ready SystemManager.
+
+    Args:
+        config_path: Optional path to a JSON configuration file.
+
+    Returns:
+        A SystemManager with funds 1000 (or the configured value), an empty
+        rider list, rider ID counter 0, running state True and tick 0.
+    """
+    globalvar._init()
+    Order.reset_id_counter()
+    if config_path:
+        load_parameters(config_path)
+    globalvar.set_value("funds", PARAMETERS["initial_funds"])
+    logger.info("system initialised with funds %s", PARAMETERS["initial_funds"])
+    return SystemManager()
+</file>

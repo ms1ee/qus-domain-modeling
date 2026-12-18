@@ -1,0 +1,91 @@
+"""Beijing Subway fare calculation and travel time estimation."""
+
+import math
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FareTier:
+    """A distance band with a fixed fare.
+
+    Attributes:
+        min_km: Lower bound of the band in kilometers (exclusive, except for the first band).
+        max_km: Upper bound of the band in kilometers (inclusive).
+        fare_yuan: Fare for the band in yuan.
+        extension_km_step: Kilometers per additional yuan beyond the last band
+            (0 for fixed-fare bands).
+    """
+
+    min_km: float
+    max_km: float
+    fare_yuan: int
+    extension_km_step: float = 0.0
+
+
+# Fixed-fare progressive tiers (0-6 km is 3 yuan).
+FARE_TIERS = (
+    FareTier(0.0, 6.0, 3),
+    FareTier(6.0, 12.0, 4),
+    FareTier(12.0, 22.0, 5),
+    FareTier(22.0, 32.0, 6),
+)
+
+# Extension tier: beyond 32 km, +1 yuan for every 20 km.
+EXTENSION_TIER = FareTier(32.0, math.inf, 6, 20.0)
+
+# Average operating speed used for time estimation (35 km/h).
+AVERAGE_SPEED_M_PER_MIN = 35_000.0 / 60.0
+# Average extra time spent per line change, in minutes.
+TRANSFER_TIME_MIN = 4.0
+# Fixed boarding and initial acceleration time, in minutes.
+BOARDING_TIME_MIN = 2.0
+
+
+def _validate_distance(distance):
+    """Ensure distance is a non-negative real number."""
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError("distance must be a number of meters")
+    if math.isnan(distance) or distance < 0:
+        raise ValueError("distance must be a non-negative number")
+
+
+def Sum_money(distance):
+    """Compute the subway fare for a travelled distance.
+
+    The distance is rounded up to whole kilometers (ceiling rounding), then
+    mapped to the Beijing Subway fare tiers.
+
+    Args:
+        distance: Travelled distance in meters.
+
+    Returns:
+        int: Fare in yuan.
+    """
+    _validate_distance(distance)
+    km = math.ceil(distance / 1000.0)
+    for tier in FARE_TIERS:
+        if km <= tier.max_km:
+            return tier.fare_yuan
+    ext = EXTENSION_TIER
+    extra_steps = math.ceil((km - ext.min_km) / ext.extension_km_step)
+    return ext.fare_yuan + extra_steps
+
+
+def calculate_estimated_time(distance, transfer_count):
+    """Estimate travel time in minutes.
+
+    Args:
+        distance: Travelled distance in meters.
+        transfer_count: Number of line changes along the route.
+
+    Returns:
+        float: Estimated travel time in minutes.
+    """
+    _validate_distance(distance)
+    if isinstance(transfer_count, bool) or not isinstance(transfer_count, int):
+        raise TypeError("transfer_count must be an integer")
+    if transfer_count < 0:
+        raise ValueError("transfer_count must not be negative")
+    riding = distance / AVERAGE_SPEED_M_PER_MIN
+    transfers = transfer_count * TRANSFER_TIME_MIN
+    return float(riding + transfers + BOARDING_TIME_MIN)

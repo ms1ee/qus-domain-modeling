@@ -1,0 +1,102 @@
+"""Fare and travel time calculation for the Beijing Subway.
+
+Fare structure (distance rounded up to whole kilometers):
+    0-6 km    : 3 yuan
+    6-12 km   : 4 yuan
+    12-22 km  : 5 yuan
+    22-32 km  : 6 yuan
+    > 32 km   : 6 yuan + 1 yuan for every further 20 km (or part thereof)
+"""
+
+import math
+from typing import List
+
+try:
+    from .models import FareRule
+except ImportError:  # imported as a top-level module (src/ on sys.path)
+    from models import FareRule
+
+#: Average operating speed of the subway, in km/h.
+AVERAGE_SPEED_KMH = 35.0
+
+#: Average time lost per line change, in minutes.
+TRANSFER_TIME_MINUTES = 5.0
+
+#: Ordered fare tiers. The last tier carries the over-32-km extension rule.
+FARE_RULES: List[FareRule] = [
+    FareRule(min_distance_km=0.0, max_distance_km=6.0, fare_yuan=3, extension_km_per_yuan=0),
+    FareRule(min_distance_km=6.0, max_distance_km=12.0, fare_yuan=4, extension_km_per_yuan=0),
+    FareRule(min_distance_km=12.0, max_distance_km=22.0, fare_yuan=5, extension_km_per_yuan=0),
+    FareRule(min_distance_km=22.0, max_distance_km=32.0, fare_yuan=6, extension_km_per_yuan=20),
+]
+
+
+def get_fare_rules() -> List[FareRule]:
+    """Return a copy of the fare table."""
+    return [FareRule(r.min_distance_km, r.max_distance_km, r.fare_yuan,
+                     r.extension_km_per_yuan) for r in FARE_RULES]
+
+
+def _validate_distance(distance: float) -> None:
+    """Raise TypeError/ValueError for unusable distance values."""
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError(f"distance must be a number of meters, got {type(distance).__name__}")
+    if math.isnan(distance) or math.isinf(distance):
+        raise ValueError("distance must be a finite number")
+    if distance < 0:
+        raise ValueError("distance must not be negative")
+
+
+def Sum_money(distance: float) -> int:
+    """Calculate the subway fare for a travelled distance.
+
+    Args:
+        distance: Travelled distance in meters.
+
+    Returns:
+        The fare in whole yuan. Fractional kilometers are rounded up
+        (ceiling), so 6.1 km is charged as 7 km.
+
+    Raises:
+        TypeError: If ``distance`` is not a number.
+        ValueError: If ``distance`` is negative, NaN or infinite.
+    """
+    _validate_distance(distance)
+    if distance == 0:
+        return 0
+
+    kilometers = math.ceil(distance / 1000.0)  # ceiling rounding of kilometers
+
+    for rule in FARE_RULES:
+        if kilometers <= rule.max_distance_km:
+            return rule.fare_yuan
+
+    last_rule = FARE_RULES[-1]
+    extra_km = kilometers - int(last_rule.max_distance_km)
+    steps = math.ceil(extra_km / last_rule.extension_km_per_yuan)
+    return last_rule.fare_yuan + steps
+
+
+def calculate_estimated_time(distance: float, transfer_count: int) -> float:
+    """Estimate the travel time of a route in minutes.
+
+    Args:
+        distance: Travelled distance in meters.
+        transfer_count: Number of line changes on the route.
+
+    Returns:
+        Estimated travel time in minutes, rounded to two decimals.
+
+    Raises:
+        TypeError: If the arguments have the wrong type.
+        ValueError: If the distance is invalid or the transfer count is negative.
+    """
+    _validate_distance(distance)
+    if isinstance(transfer_count, bool) or not isinstance(transfer_count, int):
+        raise TypeError("transfer_count must be an integer")
+    if transfer_count < 0:
+        raise ValueError("transfer_count must not be negative")
+
+    travel_minutes = (distance / 1000.0) / AVERAGE_SPEED_KMH * 60.0
+    transfer_minutes = transfer_count * TRANSFER_TIME_MINUTES
+    return round(travel_minutes + transfer_minutes, 2)

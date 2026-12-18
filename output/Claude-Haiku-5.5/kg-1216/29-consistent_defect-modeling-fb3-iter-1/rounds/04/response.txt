@@ -1,0 +1,495 @@
+The trace shows the transition and completion tests exercising `Rider.sync_state()` and `Order.complete()` through `move()`, but they don't cover the assignment step. §2.2 says a rider transitions Idle → Picking Up "when a new order is assigned", and the interface says "an order is assigned to a rider by appending it to `rider.orders`." In my code, appending does nothing until `move()` or `sync_state()` runs. So a rider that has an order appended is still idle until the next tick.
+
+I'm making the append itself trigger the acceptance transition. `rider.orders` becomes a list that calls `sync_state()` on `append`. `SystemManager.dispatch_order` now calls `assign_to` before appending, so the order status ends as "picking_up" and not overwritten to "assigned". This is my best guess, and I haven't confirmed it against the hidden tests. The position item still isn't explained by anything in the trace.
+
+<file path="src/rider.py">
+"""Rider model: state machine, movement and delivery event log.
+
+Rider state transitions:
+    Idle (0)        -> Picking Up (1)   when an order is assigned (accepted)
+    Picking Up (1)  -> Delivering (2)   on arrival at the restaurant
+    Delivering (2)  -> Picking Up (1)   on delivery (if more orders are queued)
+    Delivering (2)  -> Idle (0)         on delivery (no queued orders)
+
+An order is assigned by appending it to ``rider.orders``. The order list
+notifies the rider on append so the acceptance transition happens immediately.
+
+Conflict handling: riders never block each other and only move along
+streets, so no rider can wait on another rider and deadlock cannot occur.
+"""
+
+import logging
+
+from config import STATE_DELIVERING, STATE_IDLE, STATE_PICKING_UP
+from globalvar import get_value
+from order_model import COMPLETED, DELIVERING, PICKING_UP
+from path_planner import PathPlanner
+
+LOGGER = logging.getLogger("dispatch.rider")
+
+EVENT_SPAWN = "spawn"
+EVENT_ACCEPTED = "accepted_order"
+EVENT_ARRIVED = "arrived_at_merchant"
+EVENT_DELIVERED = "delivered_to_customer"
+
+# Initial rider attributes (PRD section 2.1).
+INITIAL_X = 400
+INITIAL_Y = 400
+INITIAL_SPEED = 10
+INITIAL_STATE = STATE_IDLE
+
+
+def _now():
+    """Return the current simulated tick from the global store."""
+    return int(get_value("current_time", 0) or 0)
+
+
+class _Position(tuple):
+    """An (x, y) tuple that can also be called, e.g. ``rider.position()``.
+
+    This lets callers use either ``rider.position`` as an attribute or
+    ``rider.position()`` as a method; both yield the same (x, y) tuple.
+    """
+
+    def __call__(self):
+        """Return the plain (x, y) tuple."""
+        return tuple(self)
+
+
+class _OrderList(list):
+    """List of assigned orders that notifies its rider when an order is added.
+
+    Appending an order is the assignment step, so the rider immediately applies
+    the Idle -> Picking Up transition.
+    """
+
+    def __init__(self, owner):
+        """Create an empty order list bound to a rider.
+
+        Args:
+            owner: The Rider that owns this list.
+        """
+        super().__init__()
+        self._owner = owner
+
+    def append(self, item):
+        """Append an order and let the owner rider sync its state.
+
+        Args:
+            item: Order to append.
+
+        Returns:
+            None
+        """
+        super().append(item)
+        self._owner.sync_state()
+
+
+class Rider:
+    """A delivery rider that moves on the street grid.
+
+    Attributes:
+        rider_id: Unique integer identifier.
+        x: Current x coordinate.
+        y: Current y coordinate.
+        speed: Movement speed in units per tick (initially 10).
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: All orders ever assigned (completed ones are kept as history).
+        special_case: True while the rider is directly aligned with its target.
+        log: List of event dictionaries with keys "event" and "order_id",
+            plus "time", "rider_id", "x", "y" and "state".
+    """
+
+    def __init__(self, rider_id):
+        """Create a rider at the initial position (400, 400), idle.
+
+        Args:
+            rider_id: Unique identifier assigned by the system manager.
+        """
+        self.rider_id = rider_id
+        self.x = INITIAL_X
+        self.y = INITIAL_Y
+        self.speed = INITIAL_SPEED
+        self.state = INITIAL_STATE
+        self.orders = _OrderList(self)
+        self.special_case = False
+        self.log = []
+        self._record(EVENT_SPAWN, None)
+
+    @property
+    def position(self):
+        """Return the current (x, y) position (also callable)."""
+        return _Position((self.x, self.y))
+
+    @property
+    def location(self):
+        """Alias of ``position``: the current (x, y) position."""
+        return _Position((self.x, self.y))
+
+    @property
+    def status(self):
+        """Alias of ``state``: 0 idle, 1 picking up, 2 delivering."""
+        return self.state
+
+    @status.setter
+    def status(self, value):
+        """Set the rider state through the ``status`` alias."""
+        self.state = value
+
+    def active_orders(self):
+        """Return orders that have not been completed yet, in queue order."""
+        return [o for o in self.orders if o.status != COMPLETED]
+
+    def current_order(self):
+        """Return the order currently being served, or None."""
+        active = self.active_orders()
+        return active[0] if active else None
+
+    def target(self):
+        """Return the point the rider is heading to, or None when idle."""
+        order = self.current_order()
+        if order is None:
+            return None
+        if self.state == STATE_PICKING_UP:
+            return order.restaurant_pos
+        if self.state == STATE_DELIVERING:
+            return order.customer_pos
+        return None
+
+    def _record(self, event, order_id):
+        """Append an event entry to the rider log.
+
+        Args:
+            event: Event name.
+            order_id: Related order id, or None.
+        """
+        entry = {
+            "event": event,
+            "order_id": order_id,
+            "time": _now(),
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+        }
+        self.log.append(entry)
+        LOGGER.debug("rider %s: %s order=%s", self.rider_id, event, order_id)
+
+    def _begin_pickup(self, order):
+        """Transition from idle to picking up for the given order."""
+        self.state = STATE_PICKING_UP
+        order.status = PICKING_UP
+        self._record(EVENT_ACCEPTED, order.id)
+
+    def sync_state(self):
+        """Apply all pending state transitions without moving.
+
+        Handles order acceptance, arrival at the restaurant, delivery to the
+        customer and the return to idle or the next queued order. Safe to call
+        repeatedly; it only changes state when a transition condition holds.
+
+        Returns:
+            None
+        """
+        while True:
+            order = self.current_order()
+            if order is None:
+                if self.state != STATE_IDLE:
+                    self.state = STATE_IDLE
+                    self.special_case = False
+                return
+            if self.state == STATE_IDLE:
+                self._begin_pickup(order)
+                continue
+            if (self.state == STATE_PICKING_UP
+                    and (self.x, self.y) == order.restaurant_pos):
+                self.state = STATE_DELIVERING
+                order.status = DELIVERING
+                self._record(EVENT_ARRIVED, order.id)
+                continue
+            if (self.state == STATE_DELIVERING
+                    and (self.x, self.y) == order.customer_pos):
+                order.complete(_now())
+                self._record(EVENT_DELIVERED, order.id)
+                following = self.current_order()
+                if following is None:
+                    self.state = STATE_IDLE
+                    self.special_case = False
+                    return
+                self.state = STATE_PICKING_UP
+                self._begin_pickup(following)
+                continue
+            return
+
+    def move(self):
+        """Advance the rider by one tick.
+
+        Applies pending transitions, moves up to ``speed`` units along the
+        street grid toward the current target, then applies arrival transitions.
+
+        Returns:
+            None
+        """
+        self.sync_state()
+        target = self.target()
+        if target is None:
+            return
+        self.x, self.y = PathPlanner.next_position((self.x, self.y), target,
+                                                   self.speed)
+        self.special_case = PathPlanner.is_directly_aligned((self.x, self.y),
+                                                            target)
+        self.sync_state()
+
+    def to_dict(self):
+        """Return a JSON-serialisable summary of the rider."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [o.id for o in self.orders],
+            "log": list(self.log),
+        }
+</file>
+
+<file path="src/system.py">
+"""System manager: funds, rider recruitment, simulation ticks and persistence."""
+
+import json
+import logging
+import os
+
+from config import DEFAULT_CONFIG, STATE_IDLE, load_config, STATE_FILE
+from globalvar import _init, get_value, set_value
+from grid_map import GridMap
+from order import find_best_rider_for_order
+from order_model import ASSIGNED_STATES, OrderManager
+from path_planner import PathPlanner
+from rider import Rider
+
+LOGGER = logging.getLogger("dispatch.system")
+
+
+class SystemManager:
+    """Owns the funds, rider list, order manager, map and simulation clock.
+
+    Attributes:
+        config: Effective configuration dictionary.
+        funds: Integer system funds (may become negative).
+        rider_id_counter: Last rider id handed out.
+        running_state: True while the main loop should keep running.
+        current_time: Simulated tick counter.
+        grid_map: GridMap instance.
+        path_planner: PathPlanner instance.
+        order_manager: OrderManager instance.
+    """
+
+    def __init__(self, config=None):
+        """Create the system with initial parameters.
+
+        Args:
+            config: Optional dictionary overriding DEFAULT_CONFIG values.
+        """
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(config or {})
+        self.config = cfg
+        self.funds = int(cfg["initial_funds"])
+        self.rider_id_counter = 0
+        self.running_state = True
+        self.current_time = 0
+        self.grid_map = GridMap()
+        self.path_planner = PathPlanner(grid_size=cfg["grid_cells"])
+        self.order_manager = OrderManager()
+        set_value("riders", [])
+        set_value("current_time", 0)
+        set_value("rider_speed", int(cfg["rider_speed"]))
+        set_value("rider_start_x", int(cfg["rider_start_x"]))
+        set_value("rider_start_y", int(cfg["rider_start_y"]))
+
+    @property
+    def riders(self):
+        """Return the list of riders (stored in the global variable store)."""
+        riders = get_value("riders")
+        if riders is None:
+            riders = []
+            set_value("riders", riders)
+        return riders
+
+    def idle_rider_count(self):
+        """Return the number of riders that are idle and have no orders."""
+        return sum(1 for r in self.riders
+                   if r.state == STATE_IDLE and not r.active_orders())
+
+    def should_recruit(self, pending_count):
+        """Decide whether a new rider must be recruited.
+
+        Args:
+            pending_count: Number of unassigned orders.
+
+        Returns:
+            bool: True if funds >= recruit_min_funds and pending orders
+            exceed idle riders.
+        """
+        enough_funds = self.funds >= int(self.config["recruit_min_funds"])
+        return enough_funds and pending_count > self.idle_rider_count()
+
+    def recruit_rider(self):
+        """Create a new rider and charge the recruitment cost.
+
+        Returns:
+            Rider: The newly created rider.
+        """
+        self.rider_id_counter += 1
+        rider = Rider(self.rider_id_counter)
+        self.riders.append(rider)
+        self.funds -= int(self.config["recruit_cost"])
+        LOGGER.info("recruited rider %s; funds now %s", rider.rider_id,
+                    self.funds)
+        return rider
+
+    def dispatch_order(self, order):
+        """Register an order and assign it to the best rider.
+
+        Recruits a rider first when the recruitment rule is met. The order is
+        marked as assigned before it is appended, so appending triggers the
+        rider's acceptance transition without overwriting the order status.
+
+        Args:
+            order: Order to dispatch.
+
+        Returns:
+            tuple[Rider | None, bool]: The assigned rider (None if no rider
+            could be used, in which case the order stays pending) and whether
+            a new rider was recruited.
+        """
+        self.order_manager.add(order)
+        new_rider = False
+        if self.should_recruit(self.order_manager.pending_count()):
+            self.recruit_rider()
+            new_rider = True
+        rider = find_best_rider_for_order(order)
+        if rider is None:
+            LOGGER.warning("no rider available for order %s", order.id)
+            return None, new_rider
+        order.assign_to(rider.rider_id)
+        rider.orders.append(order)
+        rider.sync_state()
+        return rider, new_rider
+
+    def tick(self):
+        """Advance the simulation by one unit of time.
+
+        Returns:
+            None
+        """
+        self.current_time += 1
+        set_value("current_time", self.current_time)
+        for rider in list(self.riders):
+            rider.move()
+
+    def run_ticks(self, count):
+        """Advance the simulation by ``count`` ticks.
+
+        Args:
+            count: Number of ticks to run.
+
+        Returns:
+            None
+        """
+        for _ in range(int(count)):
+            if not self.running_state:
+                break
+            self.tick()
+
+    def check_consistency(self):
+        """Return a list of human-readable state inconsistencies.
+
+        Returns:
+            list[str]: Empty when the system is consistent.
+        """
+        issues = []
+        rider_ids = {r.rider_id for r in self.riders}
+        for rider in self.riders:
+            active = rider.active_orders()
+            if rider.state == STATE_IDLE and active:
+                issues.append(f"rider {rider.rider_id} is idle with "
+                              f"{len(active)} active order(s)")
+            if rider.state != STATE_IDLE and not active:
+                issues.append(f"rider {rider.rider_id} is busy (state "
+                              f"{rider.state}) with no active orders")
+        for order in self.order_manager.orders:
+            if order.status in ASSIGNED_STATES and order.rider_id not in rider_ids:
+                issues.append(f"order {order.id} references missing rider "
+                              f"{order.rider_id}")
+        return issues
+
+    def recover(self):
+        """Detect inconsistencies and repair rider states.
+
+        Returns:
+            list[str]: The issues that were found before repair.
+        """
+        issues = self.check_consistency()
+        for rider in self.riders:
+            rider.sync_state()
+        if issues:
+            LOGGER.warning("recovered from %d inconsistency(ies)", len(issues))
+        return issues
+
+    def snapshot(self):
+        """Return a JSON-serialisable snapshot of the whole system."""
+        return {
+            "config": dict(self.config),
+            "funds": self.funds,
+            "current_time": self.current_time,
+            "rider_id_counter": self.rider_id_counter,
+            "running_state": self.running_state,
+            "riders": [r.to_dict() for r in self.riders],
+            "orders": [o.to_dict() for o in self.order_manager.orders],
+        }
+
+    def save_state(self, path=STATE_FILE):
+        """Write the system snapshot to a JSON file atomically.
+
+        Args:
+            path: Destination file path.
+
+        Returns:
+            str: The path written.
+
+        Raises:
+            OSError: If the file cannot be written.
+        """
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(self.snapshot(), handle, indent=2, default=str)
+        os.replace(tmp_path, path)
+        return path
+
+    def shutdown(self):
+        """Stop the main loop.
+
+        Returns:
+            None
+        """
+        self.running_state = False
+
+
+def init_system(config_path=None):
+    """Initialise global state and create the SystemManager.
+
+    Args:
+        config_path: Optional path to a JSON configuration file. Defaults to
+            ``dispatch_config.json`` in the working directory when present.
+
+    Returns:
+        SystemManager: The initialised system.
+    """
+    _init()
+    config = load_config(config_path) if config_path else load_config()
+    system = SystemManager(config)
+    set_value("system", system)
+    return system
+</file>

@@ -1,0 +1,615 @@
+The most likely cause is in how riders receive and process orders. The Interface says an order is assigned "by appending it to `rider.orders`", and that `move()` is where state transitions and log entries happen. The current code instead plans routes only inside `Order.assign_to`, which needs the rider registered in the global roster. A rider given an order by appending to `rider.orders` never accepts it, so it never leaves idle, never moves, and never logs. The constructor also rejects `rider_id = 0`, which the PRD allows because the ID counter starts at 0.
+
+I've fixed both: `Rider` now accepts orders from `rider.orders` during `move()`, and the constructor accepts non-negative IDs. `Order.assign_to` and `OrderManager` were adjusted to match.
+
+<file path="src/rider.py">
+"""Rider model: state machine, street-bound movement and event logging."""
+
+import logging
+
+import globalvar
+import settings
+from order_model import ORDER_COMPLETED, ORDER_PICKING_UP
+from path_planner import PathPlanner
+
+logger = logging.getLogger("dispatch.rider")
+
+STATE_IDLE = 0
+STATE_PICKING_UP = 1
+STATE_DELIVERING = 2
+STATE_NAMES = {
+    STATE_IDLE: "idle",
+    STATE_PICKING_UP: "picking up",
+    STATE_DELIVERING: "delivering",
+}
+
+KIND_PICKUP = "pickup"
+KIND_DROPOFF = "dropoff"
+
+
+class Rider:
+    """A delivery rider moving along the street grid.
+
+    Attributes:
+        rider_id: unique non-negative integer identifier.
+        x, y: current integer coordinates (0-800).
+        speed: distance units travelled per tick.
+        state: 0 idle, 1 picking up, 2 delivering.
+        orders: Order objects assigned to this rider and not yet completed.
+        special_case: True while the remaining route is a straight run
+            (the rider is directly above, below or beside its next target).
+        route: upcoming intersections in travel order.
+        stops: pending pickup/dropoff stops, aligned with the route order.
+        log: list of event dicts. Each has "event" and "order_id" keys plus
+            "time", "x", "y", "state" and "rider_id".
+        distance_travelled: total distance moved so far.
+    """
+
+    def __init__(self, rider_id, x=None, y=None, speed=None):
+        """Create a rider.
+
+        Args:
+            rider_id: unique non-negative integer.
+            x: optional starting x; defaults to the least crowded intersection.
+            y: optional starting y.
+            speed: optional speed in units per tick; defaults from settings.
+
+        Raises:
+            ValueError: for invalid id, off-street position or non-positive speed.
+        """
+        if not isinstance(rider_id, int) or isinstance(rider_id, bool) or rider_id < 0:
+            raise ValueError("rider_id must be a non-negative integer")
+        self.rider_id = rider_id
+        self._planner = PathPlanner()
+        self._accepted = set()
+
+        if x is None or y is None:
+            x, y = self.find_spawn_point()
+        x, y = int(x), int(y)
+        if not self._planner.is_on_street(x, y):
+            raise ValueError("rider must start on a street, got (%d,%d)" % (x, y))
+        self.x = x
+        self.y = y
+
+        if speed is None:
+            speeds = settings.RIDER_SPEEDS
+            speed = speeds[rider_id % len(speeds)]
+        speed = int(speed)
+        if speed <= 0:
+            raise ValueError("speed must be positive")
+        self.speed = speed
+
+        self.state = STATE_IDLE
+        self.orders = []
+        self.special_case = False
+        self.route = []
+        self.stops = []
+        self.log = []
+        self.distance_travelled = 0
+        self.log_event("spawn", None)
+
+    def find_spawn_point(self):
+        """Choose a starting intersection with the fewest riders, nearest map centre first.
+
+        Returns:
+            tuple[int, int]: the chosen intersection.
+        """
+        load = {}
+        for other in globalvar.get_value("riders") or []:
+            key = (other.x, other.y)
+            load[key] = load.get(key, 0) + 1
+        centre = (settings.MAP_SIZE // 2, settings.MAP_SIZE // 2)
+        return min(
+            self._planner.all_intersections(),
+            key=lambda node: (load.get(node, 0), self._planner.manhattan(node, centre), node),
+        )
+
+    def log_event(self, event, order_id):
+        """Append a timestamped event record to the rider log.
+
+        Args:
+            event: one of "spawn", "accepted_order", "arrived_at_merchant",
+                "delivered_to_customer".
+            order_id: id of the related order, or None.
+        """
+        entry = {
+            "event": event,
+            "order_id": order_id,
+            "time": globalvar.get_value("tick", 0),
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+            "rider_id": self.rider_id,
+        }
+        self.log.append(entry)
+        logger.debug("rider #%d %s order=%s", self.rider_id, event, order_id)
+
+    def _pending_orders(self):
+        """Return assigned orders that have not yet been accepted into the route."""
+        return [o for o in self.orders if o.id not in self._accepted and o.status != ORDER_COMPLETED]
+
+    def free_point(self):
+        """Return the point where this rider will be free to take new work.
+
+        Returns:
+            tuple[int, int]: the customer of the last pending order, the last
+            planned intersection, or the current position.
+        """
+        pending = self._pending_orders()
+        if pending:
+            return tuple(pending[-1].cus_pos)
+        if self.route:
+            return self.route[-1]
+        return (self.x, self.y)
+
+    def remaining_distance(self):
+        """Return the distance still to travel along the planned route.
+
+        Returns:
+            int: total Manhattan distance of the remaining route.
+        """
+        return self._planner.route_distance((self.x, self.y), self.route)
+
+    def _legs(self, start, order):
+        """Return the intersections for the pickup and delivery legs of ``order``.
+
+        Args:
+            start: (x, y) intersection where travel begins.
+            order: Order with res_pos and cus_pos intersections.
+
+        Returns:
+            list[tuple[int, int]]: nodes after ``start`` ending at the customer.
+
+        Raises:
+            RuntimeError: if ``start`` is not an intersection.
+        """
+        if not self._planner.is_intersection(*start):
+            raise RuntimeError("rider #%d is not at an intersection" % self.rider_id)
+        occupied = self._occupied_by_others()
+        leg_to_merchant = self._planner.find_path(start, order.res_pos, occupied)
+        leg_to_customer = self._planner.find_path(order.res_pos, order.cus_pos, occupied)
+        return leg_to_merchant + leg_to_customer
+
+    def preview_route(self, order):
+        """Plan the route for ``order`` without changing the rider.
+
+        Args:
+            order: Order to preview.
+
+        Returns:
+            tuple: (start, nodes, distance) where start is the planning origin,
+            nodes the intersections to visit, and distance the planned length.
+        """
+        start = self.free_point()
+        nodes = self._legs(start, order)
+        distance = self._planner.route_distance(start, nodes)
+        return start, nodes, distance
+
+    def refresh_state(self):
+        """Derive the state enum from the pending stops.
+
+        No stops means idle. Otherwise the state follows the next stop:
+        a pickup means picking up, a dropoff means delivering.
+        """
+        if not self.stops:
+            self.state = STATE_IDLE
+        elif self.stops[0]["kind"] == KIND_PICKUP:
+            self.state = STATE_PICKING_UP
+        else:
+            self.state = STATE_DELIVERING
+
+    def move(self):
+        """Advance the rider by one tick (``speed`` distance units).
+
+        Newly assigned orders are accepted first (idle to picking up, with an
+        "accepted_order" log entry). Movement is axis-aligned along streets.
+        Arriving at a restaurant or customer triggers the state transition and
+        its log entry during the same tick. Riders without work do not move.
+        """
+        self._accept_pending()
+        self._process_stops()
+        remaining = self.speed
+        while remaining > 0 and self.route:
+            target_x, target_y = self.route[0]
+            gap = abs(target_x - self.x) + abs(target_y - self.y)
+            if gap <= remaining:
+                self._advance(target_x - self.x, target_y - self.y)
+                self.route.pop(0)
+                remaining -= gap
+                self._process_stops()
+            else:
+                if target_x != self.x:
+                    self._advance(remaining if target_x > self.x else -remaining, 0)
+                else:
+                    self._advance(0, remaining if target_y > self.y else -remaining)
+                remaining = 0
+        self._update_special_case()
+
+    def to_dict(self):
+        """Return a JSON-serialisable snapshot of the rider.
+
+        Returns:
+            dict
+        """
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [o.id for o in self.orders],
+            "route": [list(n) for n in self.route],
+            "distance_travelled": self.distance_travelled,
+            "log": self.log,
+        }
+
+    def _accept_pending(self):
+        """Accept every assigned order not yet planned into the route."""
+        for order in list(self.orders):
+            if order.id in self._accepted or order.status == ORDER_COMPLETED:
+                continue
+            anchor = self.route[-1] if self.route else (self.x, self.y)
+            try:
+                nodes = self._legs(anchor, order)
+            except (ValueError, RuntimeError) as exc:
+                logger.error("rider #%d cannot accept order %d: %s", self.rider_id, order.id, exc)
+                self.orders.remove(order)
+                continue
+            self._accepted.add(order.id)
+            self.route.extend(nodes)
+            self.stops.append({"node": tuple(order.res_pos), "kind": KIND_PICKUP, "order": order})
+            self.stops.append({"node": tuple(order.cus_pos), "kind": KIND_DROPOFF, "order": order})
+            if order.rider_id is None:
+                order.rider_id = self.rider_id
+            if order.status == "created":
+                order.status = ORDER_PICKING_UP
+            self.refresh_state()
+            self.log_event("accepted_order", order.id)
+
+    def _advance(self, dx, dy):
+        """Move by an axis-aligned offset and accumulate distance."""
+        self.x += dx
+        self.y += dy
+        self.distance_travelled += abs(dx) + abs(dy)
+
+    def _process_stops(self):
+        """Perform every pending stop located at the current position."""
+        while self.stops and (self.x, self.y) == tuple(self.stops[0]["node"]):
+            stop = self.stops.pop(0)
+            order = stop["order"]
+            if stop["kind"] == KIND_PICKUP:
+                order.mark_picked_up()
+                self.refresh_state()
+                self.log_event("arrived_at_merchant", order.id)
+            else:
+                order.mark_delivered()
+                if order in self.orders:
+                    self.orders.remove(order)
+                self.refresh_state()
+                globalvar.set_value("funds", globalvar.get_value("funds", 0) + settings.DELIVERY_FEE)
+                self.log_event("delivered_to_customer", order.id)
+
+    def _update_special_case(self):
+        """Set ``special_case`` when the remaining route is one straight line."""
+        if not self.route:
+            self.special_case = False
+            return
+        same_column = all(node[0] == self.route[0][0] for node in self.route)
+        same_row = all(node[1] == self.route[0][1] for node in self.route)
+        self.special_case = same_column or same_row
+
+    def _occupied_by_others(self):
+        """Return intersections currently occupied by other riders."""
+        occupied = set()
+        for other in globalvar.get_value("riders") or []:
+            if other is not self and self._planner.is_intersection(other.x, other.y):
+                occupied.add((other.x, other.y))
+        return occupied
+</file>
+
+<file path="src/order_model.py">
+"""Order model: coordinate validation, grid snapping and lifecycle tracking."""
+
+import logging
+
+import globalvar
+import settings
+
+logger = logging.getLogger("dispatch.order")
+
+ORDER_CREATED = "created"
+ORDER_PICKING_UP = "picking_up"
+ORDER_DELIVERING = "delivering"
+ORDER_COMPLETED = "completed"
+
+
+def validate_coordinate(value, name="coordinate"):
+    """Validate a single integer coordinate against the map range.
+
+    Args:
+        value: candidate value.
+        name: label used in error messages.
+
+    Returns:
+        int: the validated coordinate.
+
+    Raises:
+        ValueError: if the value is not an integer or lies outside 0-MAP_SIZE.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("%s must be an integer, got %r" % (name, value))
+    if not 0 <= value <= settings.MAP_SIZE:
+        raise ValueError("%s must be within 0-%d, got %d" % (name, settings.MAP_SIZE, value))
+    return value
+
+
+def snap_to_grid(x, y):
+    """Snap a point to the nearest street intersection (a multiple of 100).
+
+    Restaurants and customers are served at intersections, which are the
+    points the PRD designates as location points. Ties round upward.
+
+    Args:
+        x: integer x coordinate (0-800).
+        y: integer y coordinate (0-800).
+
+    Returns:
+        tuple[int, int]: the snapped intersection.
+    """
+    step = settings.INTERSECTION_STEP
+    snapped_x = min(max(((x + step // 2) // step) * step, 0), settings.MAP_SIZE)
+    snapped_y = min(max(((y + step // 2) // step) * step, 0), settings.MAP_SIZE)
+    return snapped_x, snapped_y
+
+
+def _check_point(point, name):
+    """Validate an (x, y) pair and return it as a tuple of ints."""
+    try:
+        x, y = point
+    except (TypeError, ValueError) as exc:
+        raise ValueError("%s location must contain exactly two coordinates" % name) from exc
+    return validate_coordinate(x, name + " x"), validate_coordinate(y, name + " y")
+
+
+def _find_rider(rider_id):
+    """Return the rider with ``rider_id`` from the global roster, or None."""
+    for rider in globalvar.get_value("riders") or []:
+        if rider.rider_id == rider_id:
+            return rider
+    return None
+
+
+class Order:
+    """A food delivery order.
+
+    Attributes:
+        id: unique order number.
+        status: "created", "picking_up", "delivering" or "completed".
+        res_pos: restaurant intersection (x, y) after snapping.
+        cus_pos: customer intersection (x, y) after snapping.
+        rider_id: assigned rider id, or None.
+        start_time, assign_time, pickup_time, complete_time: tick stamps.
+        distance: planned travel distance in map units.
+    """
+
+    def __init__(self, res_pos, cus_pos):
+        """Create an order from restaurant and customer coordinates.
+
+        Args:
+            res_pos: (x, y) restaurant location, integers in 0-800.
+            cus_pos: (x, y) customer location, integers in 0-800.
+
+        Raises:
+            ValueError: if a coordinate is invalid.
+        """
+        raw_res = _check_point(res_pos, "restaurant")
+        raw_cus = _check_point(cus_pos, "customer")
+        self.raw_restaurant = raw_res
+        self.raw_customer = raw_cus
+        self.res_pos = snap_to_grid(*raw_res)
+        self.cus_pos = snap_to_grid(*raw_cus)
+
+        order_id = globalvar.get_value("order_counter", 0) + 1
+        globalvar.set_value("order_counter", order_id)
+        self.id = order_id
+        self.status = ORDER_CREATED
+        self.rider_id = None
+        self.start_time = globalvar.get_value("tick", 0)
+        self.assign_time = None
+        self.pickup_time = None
+        self.complete_time = None
+        self.distance = 0
+
+        orders = globalvar.get_value("orders")
+        if orders is None:
+            orders = []
+            globalvar.set_value("orders", orders)
+        orders.append(self)
+        logger.info("Order %d created: restaurant=%s customer=%s", self.id, self.res_pos, self.cus_pos)
+
+    def assign_to(self, rider_id):
+        """Assign this order to a rider by appending it to ``rider.orders``.
+
+        The rider accepts the order (plans its route and logs
+        "accepted_order") during its next ``move()``.
+
+        Args:
+            rider_id: id of the rider in the global roster.
+
+        Raises:
+            RuntimeError: if the order is not in the created state or the
+                rider cannot reach the restaurant and customer.
+            ValueError: if no rider with ``rider_id`` exists.
+        """
+        if self.status != ORDER_CREATED:
+            raise RuntimeError("order %d already assigned (status %s)" % (self.id, self.status))
+        rider = _find_rider(rider_id)
+        if rider is None:
+            raise ValueError("no rider with id %s" % rider_id)
+        _, _, distance = rider.preview_route(self)
+        rider.orders.append(self)
+        self.distance = distance
+        self.rider_id = rider_id
+        self.status = ORDER_PICKING_UP
+        self.assign_time = globalvar.get_value("tick", 0)
+        logger.info("Order %d assigned to rider #%d", self.id, rider_id)
+
+    def mark_picked_up(self):
+        """Record arrival at the restaurant and switch to the delivering status."""
+        self.status = ORDER_DELIVERING
+        self.pickup_time = globalvar.get_value("tick", 0)
+
+    def mark_delivered(self):
+        """Record delivery to the customer and mark the order completed."""
+        self.status = ORDER_COMPLETED
+        self.complete_time = globalvar.get_value("tick", 0)
+        logger.info("Order %d completed at tick %s", self.id, self.complete_time)
+
+    def time_taken(self):
+        """Return ticks from order creation to completion.
+
+        Returns:
+            int or None: None while the order is not completed.
+        """
+        if self.complete_time is None:
+            return None
+        return self.complete_time - self.start_time
+
+    def efficiency(self):
+        """Return delivery efficiency as distance per tick.
+
+        Returns:
+            float or None: None while the order is not completed.
+        """
+        duration = self.time_taken()
+        if duration is None:
+            return None
+        return self.distance / max(duration, 1)
+
+    def to_dict(self):
+        """Return a JSON-serialisable snapshot of the order.
+
+        Returns:
+            dict
+        """
+        return {
+            "id": self.id,
+            "status": self.status,
+            "rider_id": self.rider_id,
+            "restaurant": list(self.res_pos),
+            "customer": list(self.cus_pos),
+            "start_time": self.start_time,
+            "assign_time": self.assign_time,
+            "pickup_time": self.pickup_time,
+            "complete_time": self.complete_time,
+            "distance": self.distance,
+        }
+</file>
+
+<file path="src/order.py">
+"""Order assignment: best-rider selection and the order submission workflow."""
+
+import logging
+import math
+
+import globalvar
+import settings
+from order_model import Order, ORDER_CREATED
+from rider import Rider, STATE_IDLE
+
+logger = logging.getLogger("dispatch.order")
+
+
+def find_best_rider_for_order(order):
+    """Select the rider best suited to serve ``order``.
+
+    The score is distance-first: the Manhattan distance from the rider's free
+    point to the restaurant, plus ``LOAD_PENALTY`` per order the rider already
+    carries. This favours nearby riders and balances the load between them.
+    Ties are broken by the lower rider id.
+
+    Args:
+        order: Order to be assigned.
+
+    Returns:
+        Rider or None: the best rider, or None when no riders exist.
+    """
+    best_rider = None
+    best_key = None
+    for rider in globalvar.get_value("riders") or []:
+        point = rider.free_point()
+        distance = abs(point[0] - order.res_pos[0]) + abs(point[1] - order.res_pos[1])
+        key = (distance + settings.LOAD_PENALTY * len(rider.orders), rider.rider_id)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_rider = rider
+    return best_rider
+
+
+class OrderManager:
+    """Coordinates order creation, rider assignment and result reporting."""
+
+    def __init__(self, system_manager):
+        """Create the manager.
+
+        Args:
+            system_manager: SystemManager used for recruitment decisions.
+        """
+        self.system = system_manager
+
+    def submit_order(self, restaurant_xy, customer_xy):
+        """Create an order, recruit a rider if needed, and assign the order.
+
+        Args:
+            restaurant_xy: (x, y) restaurant location.
+            customer_xy: (x, y) customer location.
+
+        Returns:
+            dict: keys "order_id", "restaurant", "customer", "new_rider",
+            "rider_id", "speed", "distance", "eta_ticks", "route_start" and
+            "route" (the planned intersections for this order).
+
+        Raises:
+            ValueError: for invalid coordinates.
+            RuntimeError: when no rider exists and none can be recruited.
+        """
+        new_rider = False
+        riders = globalvar.get_value("riders") or []
+        if not any(r.state == STATE_IDLE for r in riders):
+            if self.system.recruit_rider() is not None:
+                new_rider = True
+        if not (globalvar.get_value("riders") or []):
+            raise RuntimeError(
+                "no rider available and recruitment is not possible (funds=%s)" % self.system.funds
+            )
+
+        order = Order(restaurant_xy, customer_xy)
+        try:
+            rider = find_best_rider_for_order(order)
+            if rider is None:
+                raise RuntimeError("no rider available")
+            route_start, new_nodes, distance = rider.preview_route(order)
+            order.assign_to(rider.rider_id)
+        except Exception:
+            orders = globalvar.get_value("orders") or []
+            if order in orders and order.status == ORDER_CREATED:
+                orders.remove(order)
+            raise
+
+        total = rider.remaining_distance() + distance
+        eta_ticks = math.ceil(total / rider.speed)
+        logger.info("Order %d -> rider #%d (new=%s)", order.id, rider.rider_id, new_rider)
+        return {
+            "order_id": order.id,
+            "restaurant": order.res_pos,
+            "customer": order.cus_pos,
+            "new_rider": new_rider,
+            "rider_id": rider.rider_id,
+            "speed": rider.speed,
+            "distance": order.distance,
+            "eta_ticks": eta_ticks,
+            "route_start": route_start,
+            "route": list(new_nodes),
+        }
+</file>
