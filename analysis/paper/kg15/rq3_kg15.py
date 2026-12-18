@@ -70,9 +70,12 @@ for r in rows: print(r)
 # trajectory: pass rate after each round (both pipelines, all defects)
 traj = []
 for rnd in range(6):
-    traj.append(dict(round=rnd, L2=round(point(arr(L2, DEF, PIPES, 'round', rnd))*100, 1), L3=round(point(arr(L3, DEF, PIPES, 'round', rnd))*100, 1)))
+    a2r, a3r = arr(L2, DEF, PIPES, 'round', rnd), arr(L3, DEF, PIPES, 'round', rnd)
+    ti = rng.integers(0, T, (B, T)); b2, b3 = draws(a2r, ti), draws(a3r, ti)
+    traj.append(dict(round=rnd, L2=round(point(a2r)*100, 1), L2_lo=ci(b2)[0], L2_hi=ci(b2)[1],
+                     L3=round(point(a3r)*100, 1), L3_lo=ci(b3)[0], L3_hi=ci(b3)[1]))
 with open(f"{OUT}/rq3_kg15_rounds.csv", 'w', newline='') as f:
-    w = csv.DictWriter(f, fieldnames=['round', 'L2', 'L3']); w.writeheader(); w.writerows(traj)
+    w = csv.DictWriter(f, fieldnames=list(traj[0])); w.writeheader(); w.writerows(traj)
 print(traj)
 
 # per condition
