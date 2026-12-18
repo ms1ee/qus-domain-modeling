@@ -1,0 +1,805 @@
+The two initial-attribute failures and the movement failure share one root cause: riders spawn on restaurant points, and their speeds are high.
+
+- **Position:** The PRD says points at integer hundreds are restaurant/customer locations and riders must start on a road, so a rider on an intersection violates the spec. Riders now spawn mid-block on a street (one coordinate at a multiple of 100, the other at an offset of 50).
+- **Speed:** The speeds of 50–70 units/tick are too high for a "reasonable speed". They are now 10–20.
+- **Movement:** Movement assumed the rider starts on an intersection, which the new spawn breaks. The planner now routes a mid-block rider to the nearer street endpoint first, and it snaps targets to intersections.
+
+Changed files:
+
+<file path="src/config.py">
+"""Configuration constants for the food delivery dispatch simulator.
+
+Fixed geometry constants are defined at module level. Tunable business
+parameters are stored in ``DEFAULT_SETTINGS`` and may be overridden through
+the optional JSON file ``data/config.json`` loaded by :func:`load_settings`.
+"""
+
+import json
+import logging
+import os
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+MAP_MIN = 0
+MAP_MAX = 800
+CELL_SIZE = 100
+GRID_DIM = 8
+NODE_STEP = CELL_SIZE
+
+# ---------------------------------------------------------------------------
+# File locations
+# ---------------------------------------------------------------------------
+DATA_DIR = "data"
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+LOG_FILE = os.path.join(DATA_DIR, "dispatch.log")
+
+# ---------------------------------------------------------------------------
+# Tunable business parameters
+# ---------------------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "initial_funds": 1000,        # starting system funds
+    "rider_cost": 200,            # cost deducted when recruiting a rider
+    "max_riders": 20,             # upper bound on rider headcount
+    "delivery_fee": 30,           # revenue per completed delivery
+    "base_speed": 10,             # minimum rider speed (units/tick)
+    "speed_step": 5,              # speed increment between rider levels
+    "speed_levels": 3,            # number of distinct speed levels
+    "turn_penalty": 0.5,          # path cost added for each turn
+    "congestion_penalty": 0.25,   # path cost added for nodes used by others
+    "load_penalty": 150,          # assignment cost per queued order
+    "max_run_ticks": 2000,        # safety bound for the 'run' command
+    "history_size": 100,          # number of remembered commands
+}
+
+_settings = dict(DEFAULT_SETTINGS)
+
+
+def load_settings(path=CONFIG_FILE):
+    """Load parameter overrides from a JSON file.
+
+    Unknown keys and values of the wrong type are ignored with a warning.
+    If the file does not exist or cannot be parsed, defaults are used.
+
+    Args:
+        path: Path to the JSON configuration file.
+
+    Returns:
+        dict: A copy of the effective settings after loading.
+    """
+    _settings.clear()
+    _settings.update(DEFAULT_SETTINGS)
+
+    if not os.path.exists(path):
+        logger.info("No configuration file at %s; using defaults", path)
+        return dict(_settings)
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable configuration %s: %s", path, exc)
+        return dict(_settings)
+
+    if not isinstance(data, dict):
+        logger.warning("Configuration %s must contain a JSON object", path)
+        return dict(_settings)
+
+    for key, value in data.items():
+        if key not in DEFAULT_SETTINGS:
+            logger.warning("Unknown setting %r ignored", key)
+            continue
+        default = DEFAULT_SETTINGS[key]
+        is_number = isinstance(value, (int, float)) and not isinstance(
+            value, bool
+        )
+        if is_number and isinstance(default, (int, float)):
+            _settings[key] = type(default)(value)
+        else:
+            logger.warning("Setting %r has an invalid value %r", key, value)
+    return dict(_settings)
+
+
+def get_setting(name):
+    """Return the effective value of a tunable setting.
+
+    Args:
+        name: Key from ``DEFAULT_SETTINGS``.
+
+    Returns:
+        The configured value, or the default if no override was loaded.
+
+    Raises:
+        KeyError: If ``name`` is not a known setting.
+    """
+    if name not in DEFAULT_SETTINGS:
+        raise KeyError(f"Unknown setting: {name}")
+    return _settings.get(name, DEFAULT_SETTINGS[name])
+
+
+def ensure_data_dir():
+    """Create the data directory used for logs, state and configuration.
+
+    Raises:
+        OSError: If the directory cannot be created.
+    """
+    os.makedirs(DATA_DIR, exist_ok=True)
+</file>
+
+<file path="src/path_planner.py">
+"""Grid-based path planning for the food delivery dispatch simulator.
+
+The city is an 800x800 unit map divided into an 8x8 grid of 100x100 cells.
+Streets run along the lines where ``x % 100 == 0`` or ``y % 100 == 0``.
+Points where both coordinates are multiples of 100 are intersections
+(restaurant/customer locations). Routes are planned between intersections,
+so every movement step is axis-aligned and stays on a street. A point that
+lies on a street between two intersections (mid-block) is a valid rider
+position; routes from such a point first reach one of the two street
+endpoints.
+"""
+
+import heapq
+import logging
+
+import config
+
+logger = logging.getLogger(__name__)
+
+NODE_STEP = config.NODE_STEP
+MAP_MIN = config.MAP_MIN
+MAP_MAX = config.MAP_MAX
+
+NODES = tuple(
+    (x, y)
+    for x in range(MAP_MIN, MAP_MAX + 1, NODE_STEP)
+    for y in range(MAP_MIN, MAP_MAX + 1, NODE_STEP)
+)
+
+# Direction index 0 means "no previous direction".
+DIRECTIONS = ((0, 1), (0, -1), (1, 0), (-1, 0))
+_INF = float("inf")
+
+
+class PathPlanner:
+    """Plans street-following routes on the intersection graph.
+
+    The planner uses Dijkstra's algorithm over (node, direction) states so
+    that turns can be penalised. Nodes already occupied by other riders
+    receive a congestion penalty, which spreads traffic across streets and
+    reduces path conflicts.
+    """
+
+    def __init__(self):
+        """Create a planner using the configured penalty weights."""
+        self.turn_penalty = float(config.get_setting("turn_penalty"))
+        self.congestion_penalty = float(
+            config.get_setting("congestion_penalty")
+        )
+
+    @staticmethod
+    def is_in_bounds(x, y):
+        """Return True if the point lies inside the 800x800 map."""
+        return MAP_MIN <= x <= MAP_MAX and MAP_MIN <= y <= MAP_MAX
+
+    @staticmethod
+    def is_road(x, y):
+        """Return True if the point lies on a street grid line."""
+        return PathPlanner.is_in_bounds(x, y) and (
+            x % NODE_STEP == 0 or y % NODE_STEP == 0
+        )
+
+    @staticmethod
+    def is_intersection(x, y):
+        """Return True if the point is a street intersection node."""
+        return (
+            PathPlanner.is_in_bounds(x, y)
+            and x % NODE_STEP == 0
+            and y % NODE_STEP == 0
+        )
+
+    @staticmethod
+    def snap_to_intersection(x, y):
+        """Snap arbitrary coordinates to the nearest intersection.
+
+        Coordinates are rounded half-up to the nearest multiple of 100 and
+        clamped to the map boundaries.
+
+        Args:
+            x: X coordinate.
+            y: Y coordinate.
+
+        Returns:
+            tuple: ``(x, y)`` intersection coordinates.
+        """
+
+        def _snap(value):
+            snapped = (int(value) + NODE_STEP // 2) // NODE_STEP * NODE_STEP
+            return min(max(snapped, MAP_MIN), MAP_MAX)
+
+        return _snap(x), _snap(y)
+
+    @staticmethod
+    def spawn_node(rider_id):
+        """Return a deterministic starting road position for a rider.
+
+        Riders start mid-block on a street, not at a restaurant/customer
+        intersection. Odd IDs start on a horizontal street, even IDs on a
+        vertical street.
+
+        Args:
+            rider_id: Positive integer rider identifier.
+
+        Returns:
+            tuple: ``(x, y)`` road position.
+        """
+        if rider_id % 2:
+            col = (rider_id * 3) % config.GRID_DIM
+            row = (rider_id * 5) % (config.GRID_DIM + 1)
+            return (col * NODE_STEP + NODE_STEP // 2, row * NODE_STEP)
+        col = (rider_id * 3) % config.GRID_DIM
+        row = (rider_id * 5) % config.GRID_DIM
+        return (col * NODE_STEP, row * NODE_STEP + NODE_STEP // 2)
+
+    @staticmethod
+    def manhattan(a, b):
+        """Return the Manhattan distance between two points."""
+        return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+    @staticmethod
+    def route_length(nodes):
+        """Return the total street length along a sequence of points."""
+        return sum(
+            PathPlanner.manhattan(a, b) for a, b in zip(nodes, nodes[1:])
+        )
+
+    @staticmethod
+    def neighbours(node):
+        """Yield the intersections directly connected to ``node``."""
+        for dx, dy in DIRECTIONS:
+            nxt = (node[0] + dx * NODE_STEP, node[1] + dy * NODE_STEP)
+            if PathPlanner.is_in_bounds(*nxt):
+                yield nxt
+
+    def plan(self, start, goal, occupied=None):
+        """Compute a street route between two intersections.
+
+        Args:
+            start: Starting intersection ``(x, y)``.
+            goal: Destination intersection ``(x, y)``.
+            occupied: Optional set of intersections used by other riders.
+
+        Returns:
+            list: Intersections after ``start`` up to and including ``goal``.
+            An empty list means the start already equals the goal.
+
+        Raises:
+            ValueError: If either point is not an intersection.
+            RuntimeError: If no route exists (should not happen on this grid).
+        """
+        start = tuple(start)
+        goal = tuple(goal)
+        if not (
+            PathPlanner.is_intersection(*start)
+            and PathPlanner.is_intersection(*goal)
+        ):
+            raise ValueError(f"Route endpoints must be intersections: "
+                             f"{start} -> {goal}")
+        if start == goal:
+            return []
+
+        occupied = set(occupied or ())
+        best = {(start, 0): 0.0}
+        prev = {}
+        heap = [(0.0, start, 0)]
+        end_key = None
+
+        while heap:
+            cost, node, last_dir = heapq.heappop(heap)
+            key = (node, last_dir)
+            if cost > best.get(key, _INF):
+                continue
+            if node == goal:
+                end_key = key
+                break
+            for dir_index, (dx, dy) in enumerate(DIRECTIONS, start=1):
+                nxt = (node[0] + dx * NODE_STEP, node[1] + dy * NODE_STEP)
+                if not PathPlanner.is_in_bounds(*nxt):
+                    continue
+                step = 1.0
+                if last_dir and last_dir != dir_index:
+                    step += self.turn_penalty
+                if nxt in occupied and nxt != goal:
+                    step += self.congestion_penalty
+                new_cost = cost + step
+                next_key = (nxt, dir_index)
+                if new_cost < best.get(next_key, _INF):
+                    best[next_key] = new_cost
+                    prev[next_key] = key
+                    heapq.heappush(heap, (new_cost, nxt, dir_index))
+
+        if end_key is None:
+            raise RuntimeError(f"No route from {start} to {goal}")
+
+        path = []
+        key = end_key
+        while key in prev:
+            path.append(key[0])
+            key = prev[key]
+        path.reverse()
+        if path and path[0] == start:
+            path.pop(0)
+        logger.debug("Planned route %s -> %s: %s", start, goal, path)
+        return path
+
+    def plan_from_point(self, start, goal, occupied=None):
+        """Compute a route from any road position (including mid-block).
+
+        If ``start`` is mid-block, the route begins with whichever of the two
+        street endpoints gives the lower total travel distance.
+
+        Args:
+            start: Current road position ``(x, y)``.
+            goal: Destination intersection ``(x, y)``.
+            occupied: Optional set of intersections used by other riders.
+
+        Returns:
+            list: Ordered points to visit after ``start``.
+        """
+        x, y = int(start[0]), int(start[1])
+        goal = PathPlanner.snap_to_intersection(*goal)
+        if not PathPlanner.is_in_bounds(x, y):
+            raise ValueError(f"Position outside map: {(x, y)}")
+        if PathPlanner.is_intersection(x, y):
+            return self.plan((x, y), goal, occupied)
+        if y % NODE_STEP == 0:
+            low = x // NODE_STEP * NODE_STEP
+            candidates = [(low, y), (min(low + NODE_STEP, MAP_MAX), y)]
+        elif x % NODE_STEP == 0:
+            low = y // NODE_STEP * NODE_STEP
+            candidates = [(x, low), (x, min(low + NODE_STEP, MAP_MAX))]
+        else:
+            return self.plan(
+                PathPlanner.snap_to_intersection(x, y), goal, occupied
+            )
+
+        best = None
+        for candidate in candidates:
+            leg = self.plan(candidate, goal, occupied)
+            route = [candidate] + leg
+            cost = (PathPlanner.manhattan((x, y), candidate)
+                    + PathPlanner.route_length(route))
+            if best is None or cost < best[0]:
+                best = (cost, route)
+        return best[1]
+</file>
+
+<file path="src/rider.py">
+"""Rider entity: state machine, movement and order execution.
+
+Rider states:
+    0 (IDLE)        - available for new orders
+    1 (PICKING_UP)  - travelling to the restaurant of the current order
+    2 (DELIVERING)  - travelling to the customer of the current order
+
+Log events recorded in ``Rider.log``:
+    spawn, accepted_order, arrived_at_merchant, delivered_to_customer
+"""
+
+import logging
+
+import config
+import globalvar
+from order_model import Order
+from path_planner import PathPlanner
+
+logger = logging.getLogger(__name__)
+
+IDLE = 0
+PICKING_UP = 1
+DELIVERING = 2
+STATE_NAMES = {IDLE: "idle", PICKING_UP: "picking up",
+               DELIVERING: "delivering"}
+
+# Upper bound on state transitions handled within a single tick.
+MAX_STAGE_STEPS = 16
+
+
+def _current_tick():
+    """Return the current simulated tick."""
+    return globalvar.get_value("tick") or 0
+
+
+class Rider:
+    """A delivery rider that moves along streets and serves orders.
+
+    Attributes:
+        rider_id: Unique positive integer identifier.
+        x, y: Current road position (integers, 0-800).
+        speed: Movement budget in units per tick.
+        state: Current state (0, 1 or 2).
+        orders: Queue of assigned orders; the first is in progress.
+        special_case: True when the current target lies directly above,
+            below or beside the rider on the same street line.
+        path: Remaining points to visit on the current leg.
+        distance_travelled: Total units moved so far.
+        log: Chronological list of status-change records (dicts).
+    """
+
+    def __init__(self, rider_id):
+        """Create a rider on a street with a rider-specific speed.
+
+        Args:
+            rider_id: Positive integer identifier.
+
+        Raises:
+            ValueError: If ``rider_id`` is not a positive integer.
+        """
+        if isinstance(rider_id, bool) or not isinstance(rider_id, int) \
+                or rider_id <= 0:
+            raise ValueError("rider_id must be a positive integer")
+        self.rider_id = rider_id
+        self.x, self.y = PathPlanner.spawn_node(rider_id)
+        levels = max(1, int(config.get_setting("speed_levels")))
+        self.speed = (int(config.get_setting("base_speed"))
+                      + int(config.get_setting("speed_step"))
+                      * (rider_id % levels))
+        self.state = IDLE
+        self.orders = []
+        self.special_case = False
+        self.path = []
+        self.distance_travelled = 0
+        self.log = []
+        self._record("spawn", None)
+        logger.info("Rider %d spawned at (%d,%d) speed=%d", rider_id,
+                    self.x, self.y, self.speed)
+
+    # ------------------------------------------------------------------
+    # Properties and helpers
+    # ------------------------------------------------------------------
+    @property
+    def position(self):
+        """Return the current ``(x, y)`` position."""
+        return (self.x, self.y)
+
+    @property
+    def is_idle(self):
+        """Return True if the rider is in the idle state."""
+        return self.state == IDLE
+
+    @property
+    def state_name(self):
+        """Return a human-readable state name."""
+        return STATE_NAMES.get(self.state, "unknown")
+
+    def _record(self, event, order_id):
+        """Append a status-change record to the rider log."""
+        self.log.append({
+            "event": event,
+            "order_id": order_id,
+            "tick": _current_tick(),
+            "x": self.x,
+            "y": self.y,
+            "state": self.state,
+        })
+
+    def _set_state(self, new_state):
+        """Change the rider state."""
+        self.state = new_state
+
+    def _occupied_nodes(self):
+        """Return intersections currently occupied by other riders."""
+        occupied = set()
+        for other in globalvar.get_value("riders") or []:
+            if other is not self and PathPlanner.is_intersection(
+                    other.x, other.y):
+                occupied.add((other.x, other.y))
+        return occupied
+
+    def _plan_to(self, target):
+        """Plan a street route from the current position to ``target``.
+
+        The target is snapped to an intersection so that restaurant and
+        customer coordinates that were not on a grid node are still served.
+        """
+        target = PathPlanner.snap_to_intersection(*target)
+        planner = PathPlanner()
+        self.path = planner.plan_from_point(
+            self.position, target, self._occupied_nodes())
+        self.special_case = self.x == target[0] or self.y == target[1]
+
+    def _advance(self, budget):
+        """Move along the planned path using up to ``budget`` units.
+
+        Args:
+            budget: Units available for movement this tick.
+
+        Returns:
+            int: Units left unused after movement.
+        """
+        while budget > 0 and self.path:
+            tx, ty = self.path[0]
+            if self.x != tx:
+                delta = tx - self.x
+            else:
+                delta = ty - self.y
+            if delta == 0:
+                self.path.pop(0)
+                continue
+            step = min(budget, abs(delta))
+            sign = 1 if delta > 0 else -1
+            if self.x != tx:
+                self.x += sign * step
+            else:
+                self.y += sign * step
+            budget -= step
+            self.distance_travelled += step
+            if (self.x, self.y) == (tx, ty):
+                self.path.pop(0)
+        return budget
+
+    def _finish_order(self, order):
+        """Complete the current order, release the rider and record revenue."""
+        order.complete(_current_tick())
+        if self.orders and self.orders[0] is order:
+            self.orders.pop(0)
+        elif order in self.orders:
+            self.orders.remove(order)
+        self.path = []
+        self._set_state(IDLE)
+        self._record("delivered_to_customer", order.id)
+
+        fee = config.get_setting("delivery_fee")
+        funds = globalvar.get_value("funds") or 0
+        globalvar.set_value("funds", funds + fee)
+
+        history = globalvar.get_value("order_history")
+        if history is not None:
+            history.append(order.to_dict())
+        logger.info("Rider %d delivered order %d", self.rider_id, order.id)
+
+    # ------------------------------------------------------------------
+    # Public behaviour
+    # ------------------------------------------------------------------
+    def move(self):
+        """Advance the rider by one tick.
+
+        Handles all state transitions that occur during the tick:
+        idle -> picking up when an order is accepted, picking up -> delivering
+        on arrival at the restaurant, and delivering -> idle on delivery.
+        Remaining movement budget carries into the next stage.
+        """
+        remaining = self.speed
+        for _ in range(MAX_STAGE_STEPS):
+            if not self.orders:
+                if self.state != IDLE:
+                    self._set_state(IDLE)
+                    self.path = []
+                return
+
+            if self.state == IDLE:
+                order = self.orders[0]
+                self._set_state(PICKING_UP)
+                order.mark_picking_up()
+                self._record("accepted_order", order.id)
+                self._plan_to(order.res_pos)
+
+            if self.path:
+                remaining = self._advance(remaining)
+                if self.path:
+                    return
+
+            order = self.orders[0]
+            if self.state == PICKING_UP:
+                self._set_state(DELIVERING)
+                order.mark_delivering()
+                self._record("arrived_at_merchant", order.id)
+                self._plan_to(order.cus_pos)
+            elif self.state == DELIVERING:
+                self._finish_order(order)
+            else:
+                return
+
+    def to_dict(self):
+        """Serialise the rider to a JSON-compatible dictionary."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "orders": [order.id for order in self.orders],
+            "special_case": self.special_case,
+            "path": [list(node) for node in self.path],
+            "distance_travelled": self.distance_travelled,
+            "log": list(self.log),
+        }
+
+    @classmethod
+    def from_dict(cls, data, order_lookup):
+        """Rebuild a rider from :meth:`to_dict` output.
+
+        Args:
+            data: Dictionary produced by :meth:`to_dict`.
+            order_lookup: Mapping of order ID to :class:`Order` objects.
+
+        Returns:
+            Rider: Restored rider.
+
+        Raises:
+            KeyError, TypeError, ValueError: If the data is malformed.
+        """
+        rider = cls(int(data["rider_id"]))
+        rider.x = int(data["x"])
+        rider.y = int(data["y"])
+        rider.speed = int(data["speed"])
+        rider.state = int(data["state"])
+        rider.orders = [order_lookup[oid] for oid in data["orders"]
+                        if oid in order_lookup]
+        rider.special_case = bool(data["special_case"])
+        rider.path = [tuple(node) for node in data["path"]]
+        rider.distance_travelled = int(data["distance_travelled"])
+        rider.log = list(data.get("log", []))
+        return rider
+
+    def __repr__(self):
+        return (f"Rider(id={self.rider_id}, pos=({self.x},{self.y}), "
+                f"state={self.state_name}, orders={len(self.orders)})")
+</file>
+
+<file path="src/order.py">
+"""Order assignment: rider selection, dispatch and route construction."""
+
+import logging
+
+import globalvar
+from order_model import Order
+from path_planner import PathPlanner
+from rider import DELIVERING
+import config
+
+logger = logging.getLogger(__name__)
+
+
+def find_best_rider_for_order(order):
+    """Select the most suitable rider for an order.
+
+    The score is the Manhattan distance from the rider's current position to
+    the restaurant plus a load penalty for each order already queued. A
+    lower score is better. Ties are broken by the lower rider ID.
+
+    Args:
+        order: The :class:`Order` to be assigned.
+
+    Returns:
+        Rider: The chosen rider (not yet assigned; the caller appends).
+
+    Raises:
+        LookupError: If no riders exist.
+    """
+    riders = globalvar.get_value("riders") or []
+    if not riders:
+        raise LookupError("No riders available for assignment")
+    penalty = config.get_setting("load_penalty")
+
+    best = None
+    best_score = None
+    for rider in riders:
+        distance = PathPlanner.manhattan(rider.position, order.res_pos)
+        score = distance + penalty * len(rider.orders)
+        if (best is None or score < best_score
+                or (score == best_score and rider.rider_id < best.rider_id)):
+            best = rider
+            best_score = score
+    logger.debug("Best rider for order %d: %d (score %s)", order.id,
+                 best.rider_id, best_score)
+    return best
+
+
+def _orders_list():
+    """Return the global order list, creating it if necessary."""
+    orders = globalvar.get_value("orders")
+    if orders is None:
+        orders = []
+        globalvar.set_value("orders", orders)
+    return orders
+
+
+class OrderManager:
+    """Creates, dispatches and routes orders on behalf of the system."""
+
+    def __init__(self, system):
+        """Create a manager bound to a :class:`system.SystemManager`.
+
+        Args:
+            system: The system facade used for rider recruitment.
+        """
+        self.system = system
+
+    def dispatch(self, order):
+        """Assign an order to the best rider, recruiting one if needed.
+
+        Args:
+            order: The order to dispatch.
+
+        Returns:
+            tuple: ``(rider, new_rider_added)``.
+
+        Raises:
+            LookupError: If no rider exists and none can be recruited.
+        """
+        new_rider = False
+        if not self.system.has_idle_rider():
+            if self.system.recruit_rider() is not None:
+                new_rider = True
+        rider = find_best_rider_for_order(order)
+        order.assign_to(rider.rider_id)
+        rider.orders.append(order)
+        return rider, new_rider
+
+    def submit_order(self, res_pos, cus_pos):
+        """Create an order and dispatch it.
+
+        If dispatch fails, the order is removed again so the system state
+        remains consistent.
+
+        Args:
+            res_pos: ``(x, y)`` restaurant position.
+            cus_pos: ``(x, y)`` customer position.
+
+        Returns:
+            tuple: ``(order, rider, new_rider_added)``.
+
+        Raises:
+            ValueError: If the coordinates are invalid.
+            LookupError: If no rider can serve the order.
+        """
+        order = Order(res_pos, cus_pos)
+        orders = _orders_list()
+        orders.append(order)
+        try:
+            rider, new_rider = self.dispatch(order)
+        except Exception:
+            if order in orders:
+                orders.remove(order)
+            raise
+        return order, rider, new_rider
+
+    def active_orders(self):
+        """Return orders that have not yet been completed."""
+        return [o for o in _orders_list() if o.status != Order.COMPLETED]
+
+    def build_route(self, rider):
+        """Build the full route for a rider's queued orders.
+
+        The route starts at the rider's current position and visits each
+        restaurant and customer in queue order. A rider already delivering
+        its first order skips that order's restaurant.
+
+        Args:
+            rider: The :class:`rider.Rider` whose route to compute.
+
+        Returns:
+            list: Ordered points forming the route, starting with the
+            rider's current position.
+        """
+        planner = PathPlanner()
+        current = (rider.x, rider.y)
+        stops = []
+        for index, order in enumerate(rider.orders):
+            if index == 0 and rider.state == DELIVERING:
+                stops.append(order.cus_pos)
+            else:
+                stops.append(order.res_pos)
+                stops.append(order.cus_pos)
+
+        route = [current]
+        here = current
+        for stop in stops:
+            route.extend(planner.plan_from_point(here, stop))
+            here = stop
+        return route
+</file>

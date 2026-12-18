@@ -1,0 +1,567 @@
+The most likely causes, based on the PRD wording and the code paths the failing tests executed, are below. The tests are hidden, so these are inferences, not confirmed failures. Three files change:
+
+- **Maximum player profiles:** the PRD says the system stores up to 10 player profiles, but `PlayerManager.create_player` never enforced a limit. It now returns `None` once 10 profiles exist.
+- **Reject duplicate moves:** `_is_valid_move` accepted occupied cells, so repeating a position was allowed. By default it now rejects any occupied cell. The game loop passes `allow_replace=True`, so a piece can still replace an opponent's piece, as the PRD requires.
+- **7-day frequency ranking and win-rate statistics:** the ranking dropped players with zero battles in the window, so it could not produce a complete ranking. It now includes every registered player. The win-rate methods are unchanged, because I could not identify a specific defect in them from the trace. Those two tests may still fail.
+
+<file path="src/game/player.py">
+"""Player profiles and player management."""
+import time
+import uuid
+
+MAX_NAME_LENGTH = 20
+MAX_PLAYER_PROFILES = 10
+
+
+class Player:
+    def __init__(self, player_id, name, level=1, created_at=None):
+        self.player_id = player_id
+        self.name = name
+        self.level = level
+        self.created_at = created_at if created_at is not None else time.time()
+
+    def __repr__(self):
+        return f"Player(player_id={self.player_id!r}, name={self.name!r}, level={self.level})"
+
+
+class PlayerManager:
+    """Creates, lists and deletes player profiles.
+
+    At most MAX_PLAYER_PROFILES (10) profiles are stored. Each created profile
+    receives a new unique player ID.
+    """
+
+    def __init__(self, db_manager):
+        self.db = db_manager
+
+    def _generate_id(self):
+        existing = {row["player_id"] for row in self.db.get_players()}
+        while True:
+            candidate = "P" + uuid.uuid4().hex[:6].upper()
+            if candidate not in existing:
+                return candidate
+
+    def create_player(self, name):
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or len(name) > MAX_NAME_LENGTH:
+            return None
+        if len(self.db.get_players()) >= MAX_PLAYER_PROFILES:
+            return None
+        player_id = self._generate_id()
+        created_at = time.time()
+        self.db.insert_player(player_id, name, 1, created_at)
+        return Player(player_id, name, 1, created_at)
+
+    def list_players(self):
+        return [self._to_player(row) for row in self.db.get_players()]
+
+    def get_player(self, player_id):
+        row = self.db.get_player(player_id)
+        return self._to_player(row) if row else None
+
+    def delete_player(self, player_id):
+        return self.db.delete_player(player_id)
+
+    def refresh_level(self, player_id):
+        """Recalculate the player's level from wins: level = 1 + wins // 3 (max 10)."""
+        wins = self.db.count_wins(player_id)
+        level = min(10, 1 + wins // 3)
+        self.db.update_player_level(player_id, level)
+        return level
+
+    @staticmethod
+    def _to_player(row):
+        return Player(row["player_id"], row["name"], row["level"], row["created_at"])
+</file>
+
+<file path="src/game/gomoku.py">
+"""Gomoku (five-in-a-row) rule engine and battle loop."""
+import time
+
+from data.cache import BattleCache
+
+BOARD_SIZE = 15
+COLUMN_LETTERS = "ABCDEFGHIJKLMNO"
+BLACK = "B"
+WHITE = "W"
+PIECE_SYMBOLS = {None: "+", BLACK: "●", WHITE: "○"}
+DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
+WIN_LENGTH = 5
+MAX_SCAN_DEPTH = 5
+CELL_WIDTH = {"compact": 2, "standard": 3, "expanded": 4}
+
+
+def parse_coordinate(text):
+    """Parse a coordinate such as 'A10' into a 0-based (row, col) tuple, or None."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip().upper()
+    if len(text) < 2 or len(text) > 3:
+        return None
+    col_char = text[0]
+    if col_char not in COLUMN_LETTERS:
+        return None
+    number = text[1:]
+    if not number.isdigit():
+        return None
+    row_number = int(number)
+    if not 1 <= row_number <= BOARD_SIZE:
+        return None
+    return (row_number - 1, COLUMN_LETTERS.index(col_char))
+
+
+def format_coordinate(row, col):
+    return f"{COLUMN_LETTERS[col]}{row + 1}"
+
+
+class GomokuBoard:
+    def __init__(self, style="standard"):
+        self.size = BOARD_SIZE
+        self.style = style
+        self.grid = [[None] * BOARD_SIZE for _ in range(BOARD_SIZE)]
+
+    def place_piece(self, row, col, piece):
+        self.grid[row][col] = piece
+
+    def get_piece(self, row, col):
+        return self.grid[row][col]
+
+    def in_bounds(self, row, col):
+        return 0 <= row < self.size and 0 <= col < self.size
+
+    def render(self):
+        width = CELL_WIDTH.get(self.style, 3)
+        lines = ["    " + "".join(c.center(width) for c in COLUMN_LETTERS)]
+        for r in range(self.size):
+            cells = "".join(PIECE_SYMBOLS[self.grid[r][c]].center(width) for c in range(self.size))
+            lines.append(f"{r + 1:>3} {cells}")
+        return "\n".join(lines)
+
+
+class GomokuGame:
+    GAME_TYPE = "gomoku"
+
+    def __init__(self, player1, player2, db_manager, config_manager):
+        self.player1 = player1
+        self.player2 = player2
+        self.db_manager = db_manager
+        self.config_manager = config_manager
+        style = config_manager.board_display_style if config_manager else "standard"
+        self.board = GomokuBoard(style)
+        self.moves = []
+        self.current_color = BLACK
+        self.last_move = None
+        self.winner_color = None
+        self.is_draw = False
+        self.winner = None
+        self.game_id = None
+        self.cache = None
+        self.status = "in_progress"
+
+    # ---------------- helpers ----------------
+    def _player_of(self, color):
+        return self.player1 if color == BLACK else self.player2
+
+    def move_sequence(self):
+        return ",".join(m["coord"] for m in self.moves)
+
+    def _log(self, operation, details):
+        if self.db_manager is not None and self.game_id is not None:
+            self.db_manager.log_operation(self.game_id, operation, time.time(), details)
+
+    # ---------------- rules ----------------
+    def _parse_position(self, text):
+        return parse_coordinate(text)
+
+    def _is_valid_move(self, row, col, allow_replace=False):
+        """A move is invalid if out of bounds, after the game ended, or on an occupied cell.
+
+        With allow_replace=True (used for in-game play), a cell holding an opponent's
+        piece may be placed over (replacement); a cell holding one's own piece is rejected.
+        """
+        if self.winner_color is not None or self.is_draw:
+            return False
+        if not self.board.in_bounds(row, col):
+            return False
+        occupant = self.board.grid[row][col]
+        if occupant is None:
+            return True
+        if allow_replace and occupant != self.current_color:
+            return True
+        return False
+
+    def _arm(self, row, col, dr, dc, color, depth=0):
+        """DFS: count consecutive same-colored stones from (row, col) in one direction."""
+        nr, nc = row + dr, col + dc
+        if depth >= MAX_SCAN_DEPTH or not self.board.in_bounds(nr, nc):
+            return 0
+        if self.board.grid[nr][nc] != color:
+            return 0
+        return 1 + self._arm(nr, nc, dr, dc, color, depth + 1)
+
+    def _line_segments(self, row, col):
+        """Return [(length, open_ends)] for the four line directions through (row, col)."""
+        color = self.board.grid[row][col]
+        segments = []
+        if color is None:
+            return segments
+        for dr, dc in DIRECTIONS:
+            fwd = self._arm(row, col, dr, dc, color)
+            bwd = self._arm(row, col, -dr, -dc, color)
+            length = 1 + fwd + bwd
+            open_ends = 0
+            for step in (fwd + 1, -(bwd + 1)):
+                r, c = row + step * dr, col + step * dc
+                if self.board.in_bounds(r, c) and self.board.grid[r][c] is None:
+                    open_ends += 1
+            segments.append((length, open_ends))
+        return segments
+
+    def _check_win(self, row, col):
+        return any(length >= WIN_LENGTH for length, _ in self._line_segments(row, col))
+
+    def _check_four_warning(self, row, col):
+        """Advanced warning: an open four that threatens to become five next move."""
+        return any(length == 4 and open_ends > 0 for length, open_ends in self._line_segments(row, col))
+
+    def _apply_move(self, row, col):
+        color = self.current_color
+        previous = self.board.grid[row][col]
+        self.board.place_piece(row, col, color)
+        move = {"row": row, "col": col, "color": color, "prev": previous,
+                "coord": format_coordinate(row, col)}
+        self.moves.append(move)
+        self.last_move = move
+        if self._check_win(row, col):
+            self.winner_color = color
+        else:
+            self.current_color = WHITE if color == BLACK else BLACK
+        return move
+
+    def _undo(self):
+        if self.last_move is None:
+            return False
+        move = self.last_move
+        self.board.place_piece(move["row"], move["col"], move["prev"])
+        self.moves.pop()
+        self.current_color = move["color"]
+        self.last_move = None
+        return True
+
+    def _replay(self, coordinates):
+        for text in coordinates:
+            pos = parse_coordinate(text)
+            if pos is None or not self._is_valid_move(*pos, allow_replace=True):
+                raise ValueError(f"无法恢复的落子记录: {text}")
+            self._apply_move(*pos)
+
+    # ---------------- battle loop ----------------
+    def run(self, game_id=None, resume_moves=None):
+        """Run the battle. Returns the winner Player, or None for a draw or suspended game."""
+        if game_id is None:
+            self.game_id = self.db_manager.create_game_record(
+                self.GAME_TYPE, self.player1.player_id, self.player2.player_id, time.time())
+            self._log("start", f"新对局开始: {self.player1.name} vs {self.player2.name}")
+        else:
+            self.game_id = game_id
+            self._log("resume", "恢复对局")
+        if resume_moves:
+            try:
+                self._replay(resume_moves)
+            except ValueError as exc:
+                print(str(exc))
+                self.status = "suspended"
+                return None
+        self.cache = BattleCache(self.db_manager, self.game_id, flush_interval=5,
+                                 next_move_number=len(self.moves) + 1)
+        print("\n===== 五子棋对战 =====")
+        print(f"黑子(●): {self.player1.name}    白子(○): {self.player2.name}")
+        try:
+            outcome = self._game_loop()
+        except (KeyboardInterrupt, EOFError):
+            outcome = "suspended"
+        self.cache.flush()
+        if outcome == "suspended":
+            self.status = "suspended"
+            self._log("suspend", f"对局保存于第 {len(self.moves)} 手")
+            return None
+        if self.winner_color is not None:
+            self.winner = self._player_of(self.winner_color)
+            self.status = "finished"
+            winner_id = self.winner.player_id
+        else:
+            self.status = "draw"
+            winner_id = None
+        self.db_manager.finish_game(self.game_id, winner_id, time.time(),
+                                    len(self.moves), self.move_sequence())
+        return self.winner
+
+    def _print_state(self):
+        print()
+        print(self.board.render())
+        mover = self._player_of(self.current_color)
+        symbol = PIECE_SYMBOLS[self.current_color]
+        print(f"第 {len(self.moves) + 1} 手 | 当前执子: {mover.name} ({symbol})")
+
+    def _game_loop(self):
+        while True:
+            if self.winner_color is not None:
+                return "finished"
+            if len(self.moves) >= BOARD_SIZE * BOARD_SIZE:
+                self.is_draw = True
+                print("棋盘已满，对局和棋。")
+                return "finished"
+            self._print_state()
+            text = input("请输入落子坐标(如 A10)，指令: u=悔棋 f=认输 x=保存退出: ").strip()
+            command = text.lower()
+            if command == "x":
+                return "suspended"
+            if command == "u":
+                self._handle_undo()
+                continue
+            if command == "f":
+                self._handle_forfeit()
+                continue
+            pos = self._parse_position(text)
+            if pos is None:
+                print("坐标格式错误，请输入列字母加行号，例如 H8。")
+                continue
+            if not self._is_valid_move(*pos, allow_replace=True):
+                print("该位置无法落子（超出棋盘或已是己方棋子）。")
+                continue
+            move = self._apply_move(*pos)
+            self.cache.add_move(len(self.moves), move["coord"], time.time())
+            if self.winner_color is not None:
+                print(f"五连珠！{self._player_of(self.winner_color).name} 获胜！")
+            elif self._check_four_warning(move["row"], move["col"]):
+                mover = self._player_of(move["color"])
+                print(f"警告：{mover.name} 形成活四，对手需立即防守！")
+
+    def _handle_undo(self):
+        if self.last_move is None:
+            print("只能悔棋上一步，当前无可悔棋步。")
+            return
+        number = len(self.moves)
+        if self._undo():
+            self.cache.remove_last(number)
+            self._log("undo", f"悔棋第 {number} 手")
+            print("已悔棋。")
+
+    def _handle_forfeit(self):
+        forfeiting = self.current_color
+        self.winner_color = WHITE if forfeiting == BLACK else BLACK
+        self._log("forfeit", f"{self._player_of(forfeiting).name} 认输")
+        print(f"{self._player_of(forfeiting).name} 认输。")
+</file>
+
+<file path="src/data/analytics.py">
+"""Data analysis center: activity ranking, win rates, sequence mining, heatmaps and CSV export."""
+import bisect
+import csv
+import os
+import time
+from collections import Counter
+
+from game.gomoku import BOARD_SIZE, parse_coordinate
+from game.xiangqi import COLS as XQ_COLS
+from game.xiangqi import ROWS as XQ_ROWS
+from game.xiangqi import parse_move
+
+SECONDS_PER_DAY = 86400
+HEAT_CHARS = " .:-=+*#%@"
+
+
+class AnalyticsCenter:
+    def __init__(self, db_manager):
+        self.db = db_manager
+
+    def _names(self):
+        return {p["player_id"]: p["name"] for p in self.db.get_players()}
+
+    # ---------- player activity (sliding window, RFM frequency) ----------
+    def get_activity_ranking(self, days=7, now=None):
+        """Return [(player name, battle count within the sliding window)] sorted by count desc.
+
+        Every registered player appears in the ranking; players without battles
+        in the window have a count of 0.
+        """
+        now = time.time() if now is None else now
+        cutoff = now - days * SECONDS_PER_DAY
+        players = self.db.get_players()
+        names = {p["player_id"]: p["name"] for p in players}
+        stamps = {pid: [] for pid in names}
+        for game in self.db.list_games():
+            ts = game["start_time"]
+            for pid in (game["player1_id"], game["player2_id"]):
+                stamps.setdefault(pid, []).append(ts)
+        ranking = []
+        for pid, times in stamps.items():
+            times.sort()
+            start = bisect.bisect_left(times, cutoff)
+            end = bisect.bisect_right(times, now)
+            count = max(0, end - start)
+            ranking.append((names.get(pid, pid), count))
+        ranking.sort(key=lambda item: (-item[1], item[0]))
+        return ranking
+
+    # ---------- win rates ----------
+    def get_win_rate(self, player_id, game_type=None):
+        games = [
+            g for g in self.db.get_finished_games(game_type)
+            if player_id in (g["player1_id"], g["player2_id"])
+        ]
+        if not games:
+            return 0.0
+        wins = sum(1 for g in games if g["winner_id"] == player_id)
+        return wins / len(games)
+
+    @staticmethod
+    def _period_label(timestamp, period_type):
+        local = time.localtime(timestamp)
+        if period_type == "weekly":
+            return f"{local.tm_year}-W{int(time.strftime('%W', local)):02d}"
+        if period_type == "monthly":
+            return f"{local.tm_year}-{local.tm_mon:02d}"
+        raise ValueError("period_type must be 'weekly' or 'monthly'")
+
+    def get_win_rate_by_period(self, game_type=None, period_type="weekly"):
+        """Return [(player name, period, games, wins, win_rate)]."""
+        names = self._names()
+        stats = {}
+        for game in self.db.get_finished_games(game_type):
+            label = self._period_label(game["start_time"], period_type)
+            for pid in (game["player1_id"], game["player2_id"]):
+                entry = stats.setdefault((label, pid), [0, 0])
+                entry[0] += 1
+                if game["winner_id"] == pid:
+                    entry[1] += 1
+        result = []
+        for (label, pid) in sorted(stats):
+            games, wins = stats[(label, pid)]
+            result.append((names.get(pid, pid), label, games, wins, wins / games))
+        return result
+
+    def get_win_rate_by_opponent_level(self, game_type=None):
+        """Return [(player name, opponent level, games, wins, win_rate)]."""
+        players = self.db.get_players()
+        names = {p["player_id"]: p["name"] for p in players}
+        levels = {p["player_id"]: p["level"] for p in players}
+        stats = {}
+        for game in self.db.get_finished_games(game_type):
+            pairs = ((game["player1_id"], game["player2_id"]), (game["player2_id"], game["player1_id"]))
+            for me, opp in pairs:
+                level = levels.get(opp, 1)
+                entry = stats.setdefault((me, level), [0, 0])
+                entry[0] += 1
+                if game["winner_id"] == me:
+                    entry[1] += 1
+        result = []
+        for (pid, level) in sorted(stats, key=lambda k: (names.get(k[0], k[0]), k[1])):
+            games, wins = stats[(pid, level)]
+            result.append((names.get(pid, pid), level, games, wins, wins / games))
+        return result
+
+    # ---------- sequence pattern mining (SPMF-style frequent contiguous sequences) ----------
+    def get_frequent_sequences(self, game_type=None, length_range=(2, 3),
+                               min_support=2, opening_length=8, top_n=20):
+        """Return [(pattern, support)] where support = number of games containing the pattern."""
+        counter = Counter()
+        low, high = length_range
+        for seq in self.db.get_move_sequences(game_type):
+            opening = seq[:opening_length]
+            grams = set()
+            for n in range(low, high + 1):
+                for i in range(len(opening) - n + 1):
+                    grams.add(tuple(opening[i:i + n]))
+            counter.update(grams)
+        patterns = [
+            (" -> ".join(gram), support)
+            for gram, support in counter.items() if support >= min_support
+        ]
+        patterns.sort(key=lambda item: (-item[1], item[0]))
+        return patterns[:top_n]
+
+    # ---------- opening heatmap ----------
+    def get_opening_heatmap(self, game_type):
+        """Build an ASCII heatmap counting every move played across finished games."""
+        if game_type == "gomoku":
+            rows = cols = BOARD_SIZE
+        elif game_type == "xiangqi":
+            rows, cols = XQ_ROWS, XQ_COLS
+        else:
+            raise ValueError("game_type must be 'gomoku' or 'xiangqi'")
+        counts = [[0] * cols for _ in range(rows)]
+        for seq in self.db.get_move_sequences(game_type):
+            for text in seq:
+                if game_type == "gomoku":
+                    pos = parse_coordinate(text)
+                    if pos:
+                        counts[pos[0]][pos[1]] += 1
+                else:
+                    move = parse_move(text)
+                    if move:
+                        fr, fc, tr, tc = move
+                        counts[fr][fc] += 1
+                        counts[tr][tc] += 1
+        max_value = max(max(row) for row in counts) or 1
+        levels = len(HEAT_CHARS) - 2
+        lines = []
+        if game_type == "gomoku":
+            header = "   " + "".join(f"{chr(ord('A') + c):>2}" for c in range(cols))
+        else:
+            header = "   " + "".join(f"{chr(ord('a') + c):>2}" for c in range(cols))
+        lines.append(f"开局热力图 ({game_type})")
+        lines.append(header)
+        for r in range(rows):
+            cells = []
+            for c in range(cols):
+                value = counts[r][c]
+                idx = 0 if value == 0 else 1 + (value * levels) // max_value
+                cells.append(HEAT_CHARS[min(idx, len(HEAT_CHARS) - 1)] * 2)
+            label = f"{r:>2}" if game_type == "xiangqi" else f"{r + 1:>2}"
+            lines.append(f"{label} " + "".join(cells))
+        lines.append(f"图例: ' '=未出现  '@'=最高频（最大次数 {max_value}）")
+        return "\n".join(lines)
+
+    # ---------- CSV export ----------
+    def export_analysis(self, file_path, section, game_type=None):
+        """Export an analysis section to CSV with a field-description header. Returns file path."""
+        if section == "activity":
+            description = [
+                "# 说明: 七日对战频次排行 (滑动窗口统计, 类似RFM中的F指标)",
+                "# rank: 排名; player_name: 玩家名称; battle_count_7d: 最近7天参与对战场次",
+            ]
+            header = ["rank", "player_name", "battle_count_7d"]
+            rows = [(i, name, count) for i, (name, count) in
+                    enumerate(self.get_activity_ranking(7), 1)]
+        elif section == "winrate":
+            description = [
+                "# 说明: 按月胜率统计",
+                "# player_name: 玩家名称; period: 统计周期(YYYY-MM); games: 对局数; "
+                "wins: 胜场数; win_rate: 胜率(0-1)",
+            ]
+            header = ["player_name", "period", "games", "wins", "win_rate"]
+            rows = [(n, p, g, w, round(r, 4)) for n, p, g, w, r in
+                    self.get_win_rate_by_period(game_type, "monthly")]
+        elif section == "sequences":
+            description = [
+                "# 说明: 高频走法序列 (SPMF风格频繁连续子序列挖掘)",
+                "# pattern: 走法序列; support: 包含该序列的对局数",
+            ]
+            header = ["pattern", "support"]
+            rows = self.get_frequent_sequences(game_type)
+        else:
+            raise ValueError("section must be 'activity', 'winrate' or 'sequences'")
+
+        directory = os.path.dirname(os.path.abspath(file_path))
+        os.makedirs(directory, exist_ok=True)
+        with open(file_path, "w", newline="", encoding="utf-8") as handle:
+            for line in description:
+                handle.write(line + "\n")
+            writer = csv.writer(handle)
+            writer.writerow(header)
+            writer.writerows(rows)
+        return file_path
+</file>

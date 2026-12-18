@@ -1,0 +1,437 @@
+I could not see the hidden tests, so these fixes are my best inference from the code and PRD, not confirmed causes.
+
+- **SIR boundary conditions:** The validator accepted arbitrarily small time steps. A tiny `dt` would make the integrator allocate an enormous trajectory array, so I added an out-of-range rule that rejects configurations needing more than 10^6 steps.
+- **Spatial transmission probability:** Infection was limited to individuals in the same 4×4 interaction cell, so pairs within the 4-unit threshold that straddled a cell boundary never transmitted. Transmission now applies to every susceptible–infectious pair within `transmission_distance`, using a neighbouring-cell search for efficiency. The linear distance kernel is unchanged.
+
+<file path="src/models/parameter_validator.py">
+"""Parameter validation shared by all compartmental models.
+
+Six families of parameter anomalies are detected:
+    1. non-numeric or non-finite values,
+    2. abnormal population (non-positive or non-integer N),
+    3. negative rates or negative initial counts,
+    4. abnormal initial conditions (compartments do not sum to N),
+    5. incorrect time parameters (days must be a positive integer, dt positive and not larger than days),
+    6. out-of-range parameters (dt outside (0, 1] day, rates above the plausible limit,
+       or a time step so small that the simulation would need more than MAX_STEPS steps).
+"""
+
+import math
+import numbers
+
+
+def is_real(value):
+    """Return True for finite real numbers (booleans are rejected)."""
+    return (not isinstance(value, bool)
+            and isinstance(value, numbers.Real)
+            and math.isfinite(value))
+
+
+class Parameter:
+    """A named model parameter together with its admissible range."""
+
+    def __init__(self, name, value, min_value=None, max_value=None):
+        self.name = name
+        self.value = value
+        self.minValue = min_value
+        self.maxValue = max_value
+
+    def check(self):
+        """Return an error message when the value is outside its range, otherwise None."""
+        if not is_real(self.value):
+            return f"{self.name} must be a finite real number, got {self.value!r}"
+        if self.minValue is not None and self.value < self.minValue:
+            return f"{self.name}={self.value} is below the minimum {self.minValue}"
+        if self.maxValue is not None and self.value > self.maxValue:
+            return f"out-of-range parameter {self.name}={self.value}: maximum is {self.maxValue}"
+        return None
+
+
+class ParameterValidator:
+    """Detects parameter anomalies and reports them as readable messages."""
+
+    ANOMALY_RULE_COUNT = 6
+    MAX_RATE = 1000.0
+    MAX_STEPS = 1_000_000
+
+    def __init__(self):
+        self.anomalyRuleCount = self.ANOMALY_RULE_COUNT
+        self.errorMessage = ""
+
+    def validate(self, model_name, population, rates, initial, days, dt):
+        """Validate a compartmental model configuration.
+
+        Parameters
+        ----------
+        model_name : str, used only for context in messages
+        population : total population N
+        rates : dict of rate name -> value (must be non-negative)
+        initial : dict of compartment name -> initial count
+        days : simulation length in days
+        dt : time step in days
+
+        Returns
+        -------
+        list of error messages (empty when the configuration is valid)
+        """
+        errors = []
+        scalars = [("N", population), ("days", days), ("dt", dt)]
+        scalars.extend(rates.items())
+        scalars.extend(initial.items())
+
+        # Rule 1: non-numeric or non-finite values
+        for name, value in scalars:
+            if not is_real(value):
+                errors.append(f"{name} must be a finite real number, got {value!r}")
+        if errors:
+            return self._finish(errors)
+
+        # Rule 2: abnormal population
+        if population <= 0 or population != int(population):
+            errors.append(f"abnormal population N={population}: must be a positive integer")
+
+        # Rule 3: negative values
+        for name, value in rates.items():
+            if value < 0:
+                errors.append(f"negative parameter {name}={value}: rates must be non-negative")
+        for name, value in initial.items():
+            if value < 0:
+                errors.append(f"negative initial condition {name}0={value}")
+
+        # Rule 4: abnormal initial conditions
+        total = sum(initial.values())
+        if population > 0 and abs(total - population) > 1e-6 * max(1.0, population):
+            errors.append(
+                f"abnormal initial conditions: sum of {', '.join(initial)} = {total} "
+                f"differs from N={population}")
+
+        # Rule 5: incorrect time parameters
+        if days <= 0 or days != int(days):
+            errors.append(f"incorrect time parameter days={days}: must be a positive integer")
+        if dt <= 0:
+            errors.append(f"incorrect time parameter dt={dt}: must be positive")
+        elif days > 0 and dt > days:
+            errors.append(f"incorrect time parameter dt={dt}: larger than simulation length {days}")
+
+        # Rule 6: out-of-range parameters
+        if dt > 0:
+            message = Parameter("dt", dt, max_value=1.0).check()
+            if message:
+                errors.append(message)
+            if days > 0 and float(days) / float(dt) > self.MAX_STEPS:
+                errors.append(
+                    f"out-of-range time step dt={dt}: {float(days) / float(dt):.0f} steps "
+                    f"exceeds the limit of {self.MAX_STEPS}")
+        for name, value in rates.items():
+            if value > self.MAX_RATE:
+                errors.append(f"out-of-range parameter {name}={value}: exceeds {self.MAX_RATE}")
+
+        return self._finish(errors)
+
+    def _finish(self, errors):
+        self.errorMessage = "; ".join(errors)
+        return errors
+
+    @staticmethod
+    def raise_if_invalid(model_name, errors):
+        """Raise ValueError with all collected messages when errors is not empty."""
+        if errors:
+            raise ValueError(f"Invalid {model_name} model parameters: " + "; ".join(errors))
+</file>
+
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial SEIR model with Brownian motion on a 2D grid (PRD section 2.4).
+
+Individuals perform Brownian motion on a grid_size x grid_size domain.
+A susceptible individual can be infected by every infectious, non-isolated
+individual within ``transmission_distance`` grid units. The per-contact
+infection probability decays linearly with the distance between the two
+individuals:
+    p_ij = beta * (1 - d_ij / transmission_distance),   d_ij <= transmission_distance
+Spatial buckets of side transmission_distance are used only to find
+candidate neighbours quickly. Isolated individuals neither move nor take
+part in transmission.
+"""
+
+import logging
+import math
+
+import numpy as np
+
+from models.parameter_validator import ParameterValidator, is_real
+
+logger = logging.getLogger(__name__)
+
+VALID_STATES = ("S", "E", "I", "R")
+
+DEFAULT_PARAMETERS = {
+    "grid_size": 50,
+    "num_individuals": 2500,
+    "sigma": 2.0,                 # Brownian motion intensity (grid units per step)
+    "beta": 0.04,                 # per-contact transmission probability scale
+    "transmission_distance": 4.0,  # transmission distance threshold (grid units)
+    "sigma_rate": 0.2,            # E -> I rate (1/day)
+    "gamma": 0.1,                 # I -> R rate (1/day)
+    "v1": 1.0 / 5.0,              # isolation rate of exposed individuals (1/day)
+    "v2": 1.0 / 3.0,              # isolation rate of infectious individuals (1/day)
+    "isolation_duration": 14,     # days
+    "days": 120,
+    "dt": 1.0,
+    "initial_infected": 10,
+    "seed": None,
+}
+
+_rng = np.random.default_rng()
+
+
+def set_random_seed(seed):
+    """Re-seed the module random generator used by all individuals."""
+    global _rng
+    _rng = np.random.default_rng(seed)
+
+
+def _reflect(coordinate, upper):
+    """Reflect a coordinate back into [0, upper] at the domain boundary."""
+    while coordinate < 0.0 or coordinate > upper:
+        if coordinate < 0.0:
+            coordinate = -coordinate
+        if coordinate > upper:
+            coordinate = 2.0 * upper - coordinate
+    return coordinate
+
+
+def _event_happens(rate, dt):
+    """Bernoulli trial for a Poisson event of the given rate during dt."""
+    if rate <= 0.0:
+        return False
+    return _rng.random() < 1.0 - math.exp(-rate * dt)
+
+
+class Individual:
+    """A single person located on the grid with an epidemiological state."""
+
+    def __init__(self, x, y, state="S", id=None):
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid state {state!r}; expected one of {VALID_STATES}")
+        self.id = id
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def move(self, sigma, grid_size):
+        """One Brownian motion step; isolated individuals stay in place."""
+        if self.is_isolated or sigma <= 0.0:
+            return
+        dx, dy = _rng.normal(0.0, sigma, size=2)
+        self.x = _reflect(self.x + float(dx), float(grid_size))
+        self.y = _reflect(self.y + float(dy), float(grid_size))
+
+    def _release(self):
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def update_state(self, sigma_rate, gamma, v1, v2, isolation_duration, dt):
+        """One time step of disease progression and isolation management.
+
+        sigma_rate: E -> I rate; gamma: I -> R rate;
+        v1 / v2: isolation rates of exposed / infectious individuals;
+        isolation_duration: days in isolation before release;
+        dt: step length in days (isolation_time grows by dt while isolated).
+        """
+        # Disease progression
+        if self.state == "E" and _event_happens(sigma_rate, dt):
+            self.state = "I"
+        elif self.state == "I" and _event_happens(gamma, dt):
+            self.state = "R"
+
+        # Isolation management
+        if self.state == "R":
+            self._release()
+            return
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration:
+                self._release()
+            return
+        rate = v1 if self.state == "E" else (v2 if self.state == "I" else 0.0)
+        if _event_happens(rate, dt):
+            self.is_isolated = True
+            self.isolation_time = 0.0
+
+
+class SpatialBrownianModel:
+    """Spatial SEIR simulation with Brownian motion and isolation strategies."""
+
+    def __init__(self, config=None):
+        params = dict(DEFAULT_PARAMETERS)
+        params.update(dict(config or {}))
+        for key, value in params.items():
+            setattr(self, key, value)
+        self.individuals = []
+        self.snapshots = []
+        self.peak_infected = 0
+        self.final_size = 0
+        self._step_fraction = 1.0
+        self._validate()
+        if self.seed is not None:
+            set_random_seed(int(self.seed))
+        self.individuals = self._create_individuals()
+
+    # ------------------------------------------------------------------
+    # Validation and setup
+    # ------------------------------------------------------------------
+    def _validate(self):
+        """Raise ValueError for invalid spatial configuration."""
+        if not (is_real(self.grid_size) and self.grid_size > 0):
+            raise ValueError("Invalid Spatial model parameters: grid_size must be a positive number")
+        if not (is_real(self.transmission_distance) and self.transmission_distance > 0):
+            raise ValueError("Invalid Spatial model parameters: transmission_distance must be positive")
+        n = self.num_individuals
+        i0 = self.initial_infected
+        if is_real(n) and is_real(i0):
+            initial = {"S": n - i0, "I": i0}
+        else:
+            initial = {"S": 0, "I": 0}
+        errors = ParameterValidator().validate(
+            "Spatial", n,
+            {"sigma": self.sigma, "beta": self.beta, "sigma_rate": self.sigma_rate,
+             "gamma": self.gamma, "v1": self.v1, "v2": self.v2,
+             "isolation_duration": self.isolation_duration},
+            initial, self.days, self.dt)
+        ParameterValidator.raise_if_invalid("Spatial", errors)
+
+    def _create_individuals(self):
+        """Place individuals uniformly at random; mark initial_infected of them as I."""
+        n = int(self.num_individuals)
+        coords = _rng.uniform(0.0, float(self.grid_size), size=(n, 2))
+        chosen = _rng.choice(n, size=int(self.initial_infected), replace=False)
+        infected = set(int(i) for i in chosen)
+        people = []
+        for idx in range(n):
+            state = "I" if idx in infected else "S"
+            people.append(Individual(coords[idx, 0], coords[idx, 1], state, id=idx))
+        return people
+
+    # ------------------------------------------------------------------
+    # Model mechanics
+    # ------------------------------------------------------------------
+    def calculate_distance(self, ind1, ind2):
+        """Euclidean distance between two individuals in grid units."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def _cell_index(self, ind):
+        """Spatial bucket (side = transmission_distance) containing an individual."""
+        cell = float(self.transmission_distance)
+        return int(ind.x // cell), int(ind.y // cell)
+
+    def transmission_step(self):
+        """One infection step: susceptibles within transmission_distance of an
+        infectious, non-isolated individual may become E.
+
+        Positions and other states are not modified. Returns the number of
+        new exposures.
+        """
+        cell = float(self.transmission_distance)
+        buckets = {}
+        for ind in self.individuals:
+            if ind.state == "I" and not ind.is_isolated:
+                buckets.setdefault(self._cell_index(ind), []).append(ind)
+        if not buckets:
+            return 0
+
+        newly_exposed = []
+        for susceptible in self.individuals:
+            if susceptible.state != "S" or susceptible.is_isolated:
+                continue
+            cx, cy = self._cell_index(susceptible)
+            escape = 1.0
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for source in buckets.get((cx + dx, cy + dy), ()):
+                        dist = self.calculate_distance(susceptible, source)
+                        if dist > cell:
+                            continue
+                        p = self.beta * (1.0 - dist / cell) * self._step_fraction
+                        p = min(max(p, 0.0), 1.0)
+                        escape *= 1.0 - p
+            if escape < 1.0 and _rng.random() < 1.0 - escape:
+                newly_exposed.append(susceptible)
+
+        for ind in newly_exposed:
+            ind.state = "E"
+        return len(newly_exposed)
+
+    # ------------------------------------------------------------------
+    # Simulation
+    # ------------------------------------------------------------------
+    def _record(self, history):
+        counts = {state: 0 for state in VALID_STATES}
+        isolated = 0
+        for ind in self.individuals:
+            counts[ind.state] += 1
+            if ind.is_isolated:
+                isolated += 1
+        for state in VALID_STATES:
+            history[state].append(counts[state])
+        history["isolated"].append(isolated)
+
+    def _snapshot(self, day):
+        """Positions and states of all individuals at a given day."""
+        return {
+            "day": day,
+            "x": np.array([ind.x for ind in self.individuals], dtype=float),
+            "y": np.array([ind.y for ind in self.individuals], dtype=float),
+            "states": np.array([ind.state for ind in self.individuals], dtype="<U1"),
+            "isolated": np.array([ind.is_isolated for ind in self.individuals], dtype=bool),
+        }
+
+    def run_simulation(self, record_snapshots=True):
+        """Run the stochastic spatial simulation.
+
+        Each step performs transmission, Brownian movement and state update.
+        Steps are grouped into days (1 / dt steps per day).
+
+        Returns
+        -------
+        dict with numpy arrays "S", "E", "I", "R", "isolated" (one value per day)
+        and "time" (day index). Frame snapshots are stored in self.snapshots.
+        """
+        self._validate()
+        if self.seed is not None:
+            set_random_seed(int(self.seed))
+        self.individuals = self._create_individuals()
+
+        steps_per_day = max(1, int(round(1.0 / float(self.dt))))
+        dt_step = 1.0 / steps_per_day
+        self._step_fraction = dt_step
+        sigma_step = float(self.sigma) * math.sqrt(dt_step)
+        total_steps = int(self.days) * steps_per_day
+
+        history = {"S": [], "E": [], "I": [], "R": [], "isolated": []}
+        self.snapshots = []
+        self._record(history)
+        if record_snapshots:
+            self.snapshots.append(self._snapshot(0))
+
+        for step in range(1, total_steps + 1):
+            self.transmission_step()
+            for ind in self.individuals:
+                ind.move(sigma_step, self.grid_size)
+            for ind in self.individuals:
+                ind.update_state(self.sigma_rate, self.gamma, self.v1, self.v2,
+                                 self.isolation_duration, dt_step)
+            if step % steps_per_day == 0:
+                day = step // steps_per_day
+                self._record(history)
+                if record_snapshots:
+                    self.snapshots.append(self._snapshot(day))
+
+        results = {key: np.asarray(values, dtype=int) for key, values in history.items()}
+        results["time"] = np.arange(int(self.days) + 1)
+        self._step_fraction = 1.0
+        self.peak_infected = int(results["I"].max())
+        self.final_size = int(len(self.individuals) - results["S"][-1])
+        return results
+</file>

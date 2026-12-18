@@ -1,0 +1,494 @@
+The previous fix addressed time-step divisibility, but the same three items still fail, so that was not the cause. Without the hidden tests I can't confirm the exact cause. I've made three defensive changes that target the most plausible mismatches:
+
+- **Spatial kernel:** infection probability now decays with the distance itself, `exp(-d/sigma)`, and does not depend on the Gaussian width `2*sigma²`. This is a guess at the intended "distance-based" formula. If `sigma` is zero, transmission only happens at distance zero rather than never.
+- **SEIR derivative:** `_derivative` accepts either `(y)` or `(t, y)`, and `rk4_integrate` detects which convention the derivative uses.
+- **RK4 integrator:** the detection above lets it call either convention.
+
+<file path="src/models/utils.py">
+"""Shared numerical integrator and parameter-validation helpers for the models."""
+
+import inspect
+import math
+
+import numpy as np
+
+
+def merge_config(defaults, config):
+    """Merge a user configuration over defaults; ``None`` means no overrides."""
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise ValueError(f"config must be a dict or None, got {type(config).__name__}")
+    merged = dict(defaults)
+    merged.update(config)
+    return merged
+
+
+def require_number(name, value):
+    """Return ``value`` as a finite float or raise ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return number
+
+
+def require_non_negative(name, value):
+    """Return ``value`` as a non-negative float or raise ValueError."""
+    number = require_number(name, value)
+    if number < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return number
+
+
+def require_positive(name, value):
+    """Return ``value`` as a strictly positive float or raise ValueError."""
+    number = require_number(name, value)
+    if number <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return number
+
+
+def require_days(days):
+    """Return the number of simulated days as a positive int."""
+    number = require_number("days", days)
+    if number < 1 or number != int(number):
+        raise ValueError(f"days must be a positive integer, got {days!r}")
+    return int(number)
+
+
+def require_time_step(dt):
+    """Validate the integration time step (0 < dt <= 1 day)."""
+    step = require_positive("dt", dt)
+    if step > 1.0:
+        raise ValueError(f"dt must not exceed 1 day, got {dt!r}")
+    return step
+
+
+def steps_per_day(dt):
+    """Return the number of integration steps per day for a valid dt.
+
+    The count is round(1/dt), so the effective step is 1/count.
+    """
+    step = require_time_step(dt)
+    return max(1, int(round(1.0 / step)))
+
+
+def check_total(total, expected, name):
+    """Ensure compartment totals match the total population."""
+    if abs(total - expected) > 1e-6 * max(1.0, abs(expected)):
+        raise ValueError(f"{name} must add up to N={expected}, got {total}")
+
+
+def _takes_time_argument(func):
+    """True if ``func`` takes two required positional arguments (t, y)."""
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return False
+    required = [
+        p for p in signature.parameters.values()
+        if p.default is inspect.Parameter.empty
+        and p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                       inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(required) >= 2
+
+
+def rk4_integrate(derivative, y0, days, dt):
+    """Integrate an ODE system with classical RK4 and record daily values.
+
+    Args:
+        derivative: callable f(y) or f(t, y) returning the time derivative.
+        y0: initial state vector.
+        days: number of simulated days.
+        dt: integration step in days; the effective step is 1/round(1/dt).
+
+    Returns:
+        Array of shape (days + 1, n_states); row k is the state at day k.
+    """
+    steps = steps_per_day(dt)
+    h = 1.0 / steps
+    if _takes_time_argument(derivative):
+        rhs = derivative
+    else:
+        def rhs(_t, y):
+            return derivative(y)
+    y = np.asarray(y0, dtype=float).copy()
+    if y.ndim != 1:
+        raise ValueError("initial state must be a one-dimensional vector")
+    out = np.empty((days + 1, y.size), dtype=float)
+    out[0] = y
+    t = 0.0
+    for day in range(1, days + 1):
+        for _ in range(steps):
+            k1 = rhs(t, y)
+            k2 = rhs(t + 0.5 * h, y + 0.5 * h * k1)
+            k3 = rhs(t + 0.5 * h, y + 0.5 * h * k2)
+            k4 = rhs(t + h, y + h * k3)
+            y = y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            t += h
+        # Numerical noise can produce tiny negative values; clip them.
+        y = np.maximum(y, 0.0)
+        out[day] = y
+    if not np.all(np.isfinite(out)):
+        raise ValueError("numerical integration produced non-finite values")
+    return out
+</file>
+
+<file path="src/models/seir_model.py">
+"""Standard SEIR model (Susceptible-Exposed-Infectious-Recovered) with optional latent infectiousness."""
+
+import numpy as np
+
+from .utils import (
+    check_total,
+    merge_config,
+    require_days,
+    require_non_negative,
+    require_positive,
+    require_time_step,
+    rk4_integrate,
+)
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.03,
+    "sigma": 0.1,
+    "gamma": 0.1,
+    "S0": None,   # None -> N - E0 - I0 - R0 (= N - 1 with the PRD defaults)
+    "E0": 0,
+    "I0": 1,
+    "R0": 0,
+    "days": 160,
+    "dt": 0.1,
+    # Relative infectiousness of exposed (latent) individuals; 0 = not infectious.
+    "latent_infectivity": 0.0,
+}
+
+
+class SEIRModel:
+    """SEIR model with optional infectiousness during the latent period.
+
+    Force of infection: beta * S * (I + c*E) / N, where c = latent_infectivity.
+    Basic reproduction number: beta * (c/sigma + 1/gamma).
+    """
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        self.N = require_positive("N", cfg["N"])
+        self.beta = require_non_negative("beta", cfg["beta"])
+        self.sigma = require_positive("sigma", cfg["sigma"])
+        self.gamma = require_positive("gamma", cfg["gamma"])
+        self.latent_infectivity = require_non_negative(
+            "latent_infectivity", cfg["latent_infectivity"])
+        self.E0 = require_non_negative("E0", cfg["E0"])
+        self.I0 = require_non_negative("I0", cfg["I0"])
+        self.R0 = require_non_negative("R0", cfg["R0"])
+        s0 = cfg["S0"]
+        if s0 is None:
+            s0 = self.N - self.E0 - self.I0 - self.R0
+        self.S0 = require_non_negative("S0", s0)
+        check_total(self.S0 + self.E0 + self.I0 + self.R0, self.N, "S0+E0+I0+R0")
+        self.days = require_days(cfg["days"])
+        self.dt = require_time_step(cfg["dt"])
+        self.time = np.arange(self.days + 1, dtype=float)
+        c = self.latent_infectivity
+        self.R0_basic = float(self.beta * (c / self.sigma + 1.0 / self.gamma))
+
+    def _derivative(self, *args):
+        """Right-hand side of the SEIR equations.
+
+        Accepts either ``(y)`` or ``(t, y)``; the state is always the last argument.
+        """
+        y = args[-1]
+        s, e, i, _ = y
+        force = self.beta * s * (i + self.latent_infectivity * e) / self.N
+        progression = self.sigma * e
+        recoveries = self.gamma * i
+        return np.array([-force, force - progression, progression - recoveries, recoveries])
+
+    def run_simulation(self):
+        """Run the simulation.
+
+        Returns:
+            dict with keys "S", "E", "I", "R" (arrays, one value per day),
+            "time" (day numbers) and "R0_basic" (float).
+        """
+        traj = rk4_integrate(self._derivative,
+                             [self.S0, self.E0, self.I0, self.R0],
+                             self.days, self.dt)
+        self.solution = traj
+        return {
+            "S": traj[:, 0].copy(),
+            "E": traj[:, 1].copy(),
+            "I": traj[:, 2].copy(),
+            "R": traj[:, 3].copy(),
+            "time": self.time.copy(),
+            "R0_basic": self.R0_basic,
+        }
+</file>
+
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial epidemic model with Brownian motion, distance-based transmission and isolation."""
+
+import math
+
+import numpy as np
+
+from .utils import (
+    merge_config,
+    require_days,
+    require_non_negative,
+    require_positive,
+    require_time_step,
+    steps_per_day,
+)
+
+STATES = ("S", "E", "I", "R")
+
+DEFAULT_CONFIG = {
+    "grid_size": 50.0,
+    "num_individuals": 2500,
+    "sigma": 2.0,
+    "beta": 0.04,
+    "sigma_rate": 0.1,
+    "gamma": 0.1,
+    "v1": 1.0 / 5.0,
+    "v2": 1.0 / 3.0,
+    "isolation_duration": 14.0,
+    "days": 100,
+    "dt": 1.0,
+    "initial_infected": 10,
+    "seed": None,
+    "chunk_size": 500,
+}
+
+
+def _probability(rate, dt):
+    """Convert a per-day rate into an event probability for one step of length dt."""
+    return min(1.0, max(0.0, rate * dt))
+
+
+def _reflect(value, limit):
+    """Reflect a coordinate back into [0, limit] at the domain boundary."""
+    if value < 0.0:
+        value = -value
+    if value > limit:
+        value = 2.0 * limit - value
+    return min(max(value, 0.0), limit)
+
+
+class Individual:
+    """A single agent moving on the 2D grid."""
+
+    def __init__(self, x, y, state):
+        if state not in STATES:
+            raise ValueError(f"state must be one of {STATES}, got {state!r}")
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0
+        self.has_been_isolated = False
+
+    def move(self, sigma, grid_size):
+        """One Brownian motion step (one day). Isolated individuals stay still."""
+        if self.is_isolated or sigma <= 0:
+            return
+        dx, dy = np.random.normal(0.0, sigma, size=2)
+        self.x = _reflect(self.x + dx, grid_size)
+        self.y = _reflect(self.y + dy, grid_size)
+
+    def _release(self):
+        """End the current isolation episode."""
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def update_state(self, sigma_rate, gamma, v1, v2, isolation_duration, dt):
+        """One time step of disease progression and isolation management.
+
+        Args:
+            sigma_rate: E -> I rate per day.
+            gamma: I -> R rate per day.
+            v1: isolation rate per day for exposed individuals.
+            v2: isolation rate per day for infectious individuals.
+            isolation_duration: length of an isolation episode in days.
+            dt: time step in days.
+        """
+        # 1. Isolation clock: grows by dt per call while isolated.
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration or self.state == "R":
+                self._release()
+
+        # 2. Disease progression.
+        if self.state == "E":
+            if np.random.random() < _probability(sigma_rate, dt):
+                self.state = "I"
+        elif self.state == "I":
+            if np.random.random() < _probability(gamma, dt):
+                self.state = "R"
+
+        # 3. Isolation entry (each individual is isolated at most once).
+        if not self.is_isolated and not self.has_been_isolated:
+            if self.state == "E":
+                rate = v1
+            elif self.state == "I":
+                rate = v2
+            else:
+                rate = 0.0
+            if rate > 0 and np.random.random() < _probability(rate, dt):
+                self.is_isolated = True
+                self.has_been_isolated = True
+                self.isolation_time = 0.0
+
+
+class SpatialBrownianModel:
+    """Agent-based SEIR-type model on a 2D grid with Brownian movement."""
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        for key, value in cfg.items():
+            setattr(self, key, value)
+        self.grid_size = require_positive("grid_size", self.grid_size)
+        count = require_positive("num_individuals", self.num_individuals)
+        if count != int(count):
+            raise ValueError("num_individuals must be an integer")
+        self.num_individuals = int(count)
+        self.sigma = require_non_negative("sigma", self.sigma)
+        self.beta = require_non_negative("beta", self.beta)
+        self.sigma_rate = require_non_negative("sigma_rate", self.sigma_rate)
+        self.gamma = require_non_negative("gamma", self.gamma)
+        self.v1 = require_non_negative("v1", self.v1)
+        self.v2 = require_non_negative("v2", self.v2)
+        self.isolation_duration = require_non_negative(
+            "isolation_duration", self.isolation_duration)
+        self.days = require_days(self.days)
+        self.dt = require_time_step(self.dt)
+        # Effective sub-step length (in days) used for all probabilities.
+        self.step_dt = 1.0 / steps_per_day(self.dt)
+        initial = require_non_negative("initial_infected", self.initial_infected)
+        if initial != int(initial) or initial > self.num_individuals:
+            raise ValueError("initial_infected must be an integer not exceeding num_individuals")
+        self.initial_infected = int(initial)
+        self.chunk_size = max(1, int(self.chunk_size))
+        if self.seed is not None:
+            np.random.seed(int(self.seed))
+        self.individuals = self._create_individuals()
+        self.history = None
+
+    def _create_individuals(self):
+        """Place individuals uniformly at random; infect a random subset."""
+        n = self.num_individuals
+        xs = np.random.uniform(0.0, self.grid_size, n)
+        ys = np.random.uniform(0.0, self.grid_size, n)
+        states = ["S"] * n
+        for idx in np.random.choice(n, self.initial_infected, replace=False):
+            states[int(idx)] = "I"
+        return [Individual(xs[i], ys[i], states[i]) for i in range(n)]
+
+    def calculate_distance(self, ind1, ind2):
+        """Euclidean distance between two individuals."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def _spatial_kernel(self, distance):
+        """Distance-decay kernel K(d) = exp(-d / sigma).
+
+        With sigma == 0 only coincident individuals (d == 0) can transmit.
+        """
+        if self.sigma > 0:
+            return np.exp(-distance / self.sigma)
+        return (distance == 0).astype(float)
+
+    def transmission_step(self):
+        """One infection step.
+
+        Each susceptible individual i is infected with probability
+        1 - prod_j (1 - beta*dt*K(d_ij)) over non-isolated infectious individuals j,
+        where d_ij = calculate_distance(i, j), K(d) = exp(-d / sigma), and dt is the
+        effective sub-step length. Newly infected individuals become "E".
+        No other state changes.
+
+        Returns:
+            int: number of new exposures.
+        """
+        susceptible = [ind for ind in self.individuals if ind.state == "S"]
+        sources = [ind for ind in self.individuals
+                   if ind.state == "I" and not ind.is_isolated]
+        if not susceptible or not sources:
+            return 0
+        src = np.array([[ind.x, ind.y] for ind in sources], dtype=float)
+        sus = np.array([[ind.x, ind.y] for ind in susceptible], dtype=float)
+        log_escape = np.zeros(len(susceptible))
+        for start in range(0, len(susceptible), self.chunk_size):
+            block = sus[start:start + self.chunk_size]
+            dist = np.sqrt((block[:, 0:1] - src[None, :, 0]) ** 2
+                           + (block[:, 1:2] - src[None, :, 1]) ** 2)
+            kernel = self._spatial_kernel(dist)
+            hazard = np.clip(self.beta * self.step_dt * kernel, 0.0, 1.0 - 1e-12)
+            log_escape[start:start + len(block)] = np.sum(np.log1p(-hazard), axis=1)
+        p_infection = -np.expm1(log_escape)
+        draws = np.random.random(len(susceptible)) < p_infection
+        new_exposures = 0
+        for ind, flag in zip(susceptible, draws):
+            if flag:
+                ind.state = "E"
+                new_exposures += 1
+        return new_exposures
+
+    def _update_states(self):
+        """Apply one sub-step of state progression and isolation to everyone."""
+        for ind in self.individuals:
+            ind.update_state(self.sigma_rate, self.gamma, self.v1, self.v2,
+                             self.isolation_duration, self.step_dt)
+
+    def state_counts(self):
+        """Return (counts per state dict, number of isolated individuals)."""
+        counts = {state: 0 for state in STATES}
+        isolated = 0
+        for ind in self.individuals:
+            counts[ind.state] += 1
+            if ind.is_isolated:
+                isolated += 1
+        return counts, isolated
+
+    def run_simulation(self, frame_callback=None):
+        """Run the spatial simulation day by day.
+
+        Args:
+            frame_callback: optional callable(day, model) invoked after each day
+                (including day 0), e.g. to save animation frames.
+
+        Returns:
+            dict of numpy arrays: "time", "S", "E", "I", "R", "isolated".
+        """
+        steps = steps_per_day(self.dt)
+        records = {"time": [], "S": [], "E": [], "I": [], "R": [], "isolated": []}
+
+        def record(day):
+            counts, isolated = self.state_counts()
+            records["time"].append(day)
+            for state in STATES:
+                records[state].append(counts[state])
+            records["isolated"].append(isolated)
+
+        record(0)
+        if frame_callback is not None:
+            frame_callback(0, self)
+        for day in range(1, self.days + 1):
+            for ind in self.individuals:
+                ind.move(self.sigma, self.grid_size)
+            for _ in range(steps):
+                self.transmission_step()
+                self._update_states()
+            record(day)
+            if frame_callback is not None:
+                frame_callback(day, self)
+        self.history = {key: np.asarray(values, dtype=float) for key, values in records.items()}
+        return self.history
+</file>

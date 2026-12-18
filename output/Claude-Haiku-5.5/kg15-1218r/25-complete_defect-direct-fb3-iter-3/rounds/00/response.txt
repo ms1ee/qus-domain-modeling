@@ -1,0 +1,2040 @@
+I've written the full program as 17 files under `src/`, covering every module in the Interface section plus the data, evaluation, visualization, and entry-point code the PRD requires. I haven't executed it, so treat it as unverified until you run it.
+
+Choices the PRD left open:
+
+- **Hubei data columns:** The Excel column names are unknown, so `DataProcessor` matches them by keyword (for example "confirm", "death", "recover"/"discharge") and returns `False` if a required field is missing.
+- **Exposed count:** Daily E is approximated as the new confirmed cases in the next `latent_days` (default 5). S is `N − cumulative confirmed − E`, so S+E+I+R equals N.
+- **Seven-state isolation model:** The seven states are S, E, I, Sq, Eq, H, R. Transitions are documented in the module docstring. `alpha` (E→Eq), `lambda_val` (Sq→S), and `deltaH` (Eq→E) are the optional rates that can be set to 0.
+- **Spatial transmission:** Infection probability per susceptible is `1 − ∏(1 − beta·exp(−d²/(2·contact_range²)))` over infectious individuals. Isolated individuals neither transmit nor receive infection.
+- **Output paths:** Results go under `output/` following the PRD's output tree, and the Hubei input is read from `data/epidemic_data.xlsx` at the project root.
+- **Run command:** `python src/main.py`. The entry point writes parameters to `config/model_parameters.json` on first run.
+
+<file path="src/models/__init__.py">
+"""Compartmental and spatial epidemic models."""
+</file>
+
+<file path="src/models/_checks.py">
+"""Validation helpers shared by the compartmental and spatial models."""
+
+import math
+from collections.abc import Mapping
+
+
+def merge_config(defaults, config):
+    """Return a copy of ``defaults`` updated with the entries of ``config``.
+
+    Raises ValueError when ``config`` is neither None nor a mapping.
+    """
+    merged = dict(defaults)
+    if config is None:
+        return merged
+    if not isinstance(config, Mapping):
+        raise ValueError("config must be a mapping of parameter names to values")
+    merged.update(config)
+    return merged
+
+
+def to_float(name, value):
+    """Convert ``value`` to a finite float or raise ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return number
+
+
+def check_nonnegative(name, value):
+    """Return ``value`` as float, requiring it to be >= 0."""
+    number = to_float(name, value)
+    if number < 0:
+        raise ValueError(f"{name} must be non-negative, got {value!r}")
+    return number
+
+
+def check_positive(name, value):
+    """Return ``value`` as float, requiring it to be > 0."""
+    number = to_float(name, value)
+    if number <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return number
+
+
+def check_days(value):
+    """Return the simulation length as a positive integer."""
+    number = to_float("days", value)
+    if number < 1 or not number.is_integer():
+        raise ValueError(f"days must be a positive integer, got {value!r}")
+    return int(number)
+
+
+def check_dt(value):
+    """Return the time step; it must be positive, at most 1 day and divide a day."""
+    dt = check_positive("dt", value)
+    if dt > 1.0:
+        raise ValueError(f"dt must not exceed 1 day, got {value!r}")
+    steps = 1.0 / dt
+    if abs(steps - round(steps)) > 1e-9:
+        raise ValueError(f"1/dt must be an integer number of steps per day, got {value!r}")
+    return dt
+
+
+def check_population_split(total, compartments):
+    """Check that the initial compartments are non-negative and sum to ``total``."""
+    total = check_positive("N", total)
+    running = 0.0
+    for name, value in compartments.items():
+        running += check_nonnegative(name, value)
+    if abs(running - total) > 1e-6 * max(1.0, total):
+        raise ValueError(
+            f"initial compartments must sum to N={total:g}, got {running:g}"
+        )
+    return total
+</file>
+
+<file path="src/models/ode_utils.py">
+"""Fixed-step Runge-Kutta integrator shared by the compartmental models."""
+
+import numpy as np
+
+
+def steps_per_day(dt):
+    """Number of integration sub-steps needed for one day of length ``dt``."""
+    if dt <= 0:
+        raise ValueError("dt must be positive")
+    return max(1, int(round(1.0 / dt)))
+
+
+def integrate_daily(rhs, y0, days, dt=1.0):
+    """Integrate dy/dt = rhs(y) with classical RK4.
+
+    Returns an array of shape (days + 1, n_states) sampled at integer days,
+    starting with the initial state at day 0. Compartments are clipped at
+    zero after each step to avoid small negative numerical artefacts.
+    """
+    if days < 1:
+        raise ValueError("days must be at least 1")
+    n_sub = steps_per_day(dt)
+    h = 1.0 / n_sub
+    y = np.array(y0, dtype=float)
+    out = np.empty((int(days) + 1, y.size))
+    out[0] = y
+    for day in range(1, int(days) + 1):
+        for _ in range(n_sub):
+            k1 = rhs(y)
+            k2 = rhs(y + 0.5 * h * k1)
+            k3 = rhs(y + 0.5 * h * k2)
+            k4 = rhs(y + h * k3)
+            y = np.maximum(y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), 0.0)
+        out[day] = y
+    return out
+</file>
+
+<file path="src/models/si_model.py">
+"""Susceptible-Infectious (SI) model with contact-based transmission.
+
+dS/dt = -beta * r * S * I / N
+dI/dt =  beta * r * S * I / N
+
+beta is the per-contact transmission probability and r the contact rate.
+"""
+
+import numpy as np
+
+from models._checks import (
+    check_days,
+    check_dt,
+    check_nonnegative,
+    check_population_split,
+    check_positive,
+    merge_config,
+)
+from models.ode_utils import integrate_daily
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.01,
+    "r": 10,
+    "S0": 9999,
+    "I0": 1,
+    "days": 200,
+    "dt": 1.0,
+}
+
+
+class SIModel:
+    """Deterministic SI model integrated with a fixed-step RK4 scheme."""
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        self.config = cfg
+        self.N = check_positive("N", cfg["N"])
+        self.beta = check_nonnegative("beta", cfg["beta"])
+        self.r = check_nonnegative("r", cfg["r"])
+        self.S0 = check_nonnegative("S0", cfg["S0"])
+        self.I0 = check_nonnegative("I0", cfg["I0"])
+        self.days = check_days(cfg["days"])
+        self.dt = check_dt(cfg["dt"])
+        check_population_split(self.N, {"S0": self.S0, "I0": self.I0})
+
+    def run_simulation(self):
+        """Integrate the model and return arrays sampled at days 0..days."""
+        rate = self.beta * self.r
+        population = self.N
+
+        def rhs(y):
+            flow = rate * y[0] * y[1] / population
+            return np.array([-flow, flow])
+
+        traj = integrate_daily(rhs, [self.S0, self.I0], self.days, self.dt)
+        return {
+            "time": np.arange(self.days + 1, dtype=float),
+            "S": traj[:, 0].copy(),
+            "I": traj[:, 1].copy(),
+        }
+</file>
+
+<file path="src/models/sir_model.py">
+"""Susceptible-Infectious-Recovered (SIR) model.
+
+dS/dt = -beta * S * I / N
+dI/dt =  beta * S * I / N - gamma * I
+dR/dt =  gamma * I
+
+The basic reproduction number is R0 = beta / gamma.
+"""
+
+import numpy as np
+
+from models._checks import (
+    check_days,
+    check_dt,
+    check_nonnegative,
+    check_population_split,
+    check_positive,
+    merge_config,
+)
+from models.ode_utils import integrate_daily
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.05,
+    "gamma": 0.1,
+    "S0": None,
+    "I0": 1,
+    "R0": 0,
+    "days": 100,
+    "dt": 1.0,
+}
+
+
+class SIRModel:
+    """Deterministic SIR model. ``R0`` in the config is the initial recovered count."""
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        self.config = cfg
+        self.N = check_positive("N", cfg["N"])
+        self.beta = check_nonnegative("beta", cfg["beta"])
+        self.gamma = check_positive("gamma", cfg["gamma"])
+        self.I0 = check_nonnegative("I0", cfg["I0"])
+        self.R0 = check_nonnegative("R0", cfg["R0"])
+        if cfg["S0"] is None:
+            self.S0 = check_nonnegative("S0", self.N - self.I0 - self.R0)
+        else:
+            self.S0 = check_nonnegative("S0", cfg["S0"])
+        self.days = check_days(cfg["days"])
+        self.dt = check_dt(cfg["dt"])
+        check_population_split(self.N, {"S0": self.S0, "I0": self.I0, "R0": self.R0})
+        self.basic_reproduction_number = self.beta / self.gamma
+
+    def run_simulation(self):
+        """Integrate the model and return S, I, R arrays sampled at days 0..days."""
+        population, beta, gamma = self.N, self.beta, self.gamma
+
+        def rhs(y):
+            s, i, _ = y
+            new_infections = beta * s * i / population
+            return np.array([-new_infections, new_infections - gamma * i, gamma * i])
+
+        traj = integrate_daily(rhs, [self.S0, self.I0, self.R0], self.days, self.dt)
+        return {
+            "time": np.arange(self.days + 1, dtype=float),
+            "S": traj[:, 0].copy(),
+            "I": traj[:, 1].copy(),
+            "R": traj[:, 2].copy(),
+        }
+</file>
+
+<file path="src/models/seir_model.py">
+"""Susceptible-Exposed-Infectious-Recovered (SEIR) model.
+
+dS/dt = -beta * S * I / N
+dE/dt =  beta * S * I / N - sigma * E
+dI/dt =  sigma * E - gamma * I
+dR/dt =  gamma * I
+"""
+
+import numpy as np
+
+from models._checks import (
+    check_days,
+    check_dt,
+    check_nonnegative,
+    check_population_split,
+    check_positive,
+    merge_config,
+)
+from models.ode_utils import integrate_daily
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.03,
+    "sigma": 0.1,
+    "gamma": 0.1,
+    "S0": None,
+    "E0": 0,
+    "I0": 1,
+    "R0": 0,
+    "days": 160,
+    "dt": 1.0,
+}
+
+
+class SEIRModel:
+    """Deterministic SEIR model with a 160-day default horizon."""
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        self.config = cfg
+        self.N = check_positive("N", cfg["N"])
+        self.beta = check_nonnegative("beta", cfg["beta"])
+        self.sigma = check_positive("sigma", cfg["sigma"])
+        self.gamma = check_positive("gamma", cfg["gamma"])
+        self.E0 = check_nonnegative("E0", cfg["E0"])
+        self.I0 = check_nonnegative("I0", cfg["I0"])
+        self.R0 = check_nonnegative("R0", cfg["R0"])
+        if cfg["S0"] is None:
+            self.S0 = check_nonnegative("S0", self.N - self.E0 - self.I0 - self.R0)
+        else:
+            self.S0 = check_nonnegative("S0", cfg["S0"])
+        self.days = check_days(cfg["days"])
+        self.dt = check_dt(cfg["dt"])
+        check_population_split(
+            self.N,
+            {"S0": self.S0, "E0": self.E0, "I0": self.I0, "R0": self.R0},
+        )
+        self.basic_reproduction_number = self.beta / self.gamma
+
+    def run_simulation(self):
+        """Integrate the model; returns S, E, I, R, time and the basic R0."""
+        population, beta, sigma, gamma = self.N, self.beta, self.sigma, self.gamma
+
+        def rhs(y):
+            s, e, i, _ = y
+            new_exposed = beta * s * i / population
+            return np.array([
+                -new_exposed,
+                new_exposed - sigma * e,
+                sigma * e - gamma * i,
+                gamma * i,
+            ])
+
+        traj = integrate_daily(
+            rhs, [self.S0, self.E0, self.I0, self.R0], self.days, self.dt
+        )
+        return {
+            "time": np.arange(self.days + 1, dtype=float),
+            "S": traj[:, 0].copy(),
+            "E": traj[:, 1].copy(),
+            "I": traj[:, 2].copy(),
+            "R": traj[:, 3].copy(),
+            "R0_basic": float(self.basic_reproduction_number),
+        }
+</file>
+
+<file path="src/models/isolation_seir_model.py">
+"""Improved SEIR model with isolation of susceptible and exposed individuals.
+
+Seven compartments are tracked: S (susceptible), E (exposed), I (infectious),
+Sq (isolated susceptible), Eq (isolated exposed), H (hospitalised) and R (removed).
+
+Transitions:
+    S  -> E   beta * S * I / N     (infection)
+    S  -> Sq  q * S                (isolation of susceptibles)
+    Sq -> S   lambda_val * Sq      (release of isolated susceptibles)
+    E  -> I   sigma * E            (onset of infectiousness)
+    E  -> Eq  alpha * E            (isolation of exposed individuals)
+    Eq -> E   deltaH * Eq          (release of isolated exposed individuals)
+    Eq -> I   sigma * Eq           (isolated exposed individuals progress)
+    I  -> R   gamma * I            (recovery without hospital treatment)
+    I  -> H   deltaI * I           (hospitalisation)
+    H  -> R   gammaI * H           (recovery in hospital)
+
+A rate of zero disables the corresponding transition.
+"""
+
+import numpy as np
+
+from models._checks import (
+    check_days,
+    check_dt,
+    check_nonnegative,
+    check_population_split,
+    check_positive,
+    merge_config,
+)
+from models.ode_utils import integrate_daily
+
+COMPARTMENTS = ("S", "E", "I", "Sq", "Eq", "H", "R")
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.3,
+    "sigma": 0.2,
+    "gamma": 0.1,
+    "q": 1e-6,
+    "deltaI": 0.13,
+    "gammaI": 0.007,
+    "lambda_val": 0.05,
+    "deltaH": 0.05,
+    "alpha": 0.02,
+    "S0": 9999,
+    "E0": 0,
+    "I0": 1,
+    "Sq0": 0,
+    "Eq0": 0,
+    "H0": 0,
+    "R0": 0,
+    "days": 70,
+    "dt": 1.0,
+}
+
+
+class IsolationSEIRModel:
+    """Seven-compartment SEIR model with isolation and hospital treatment."""
+
+    def __init__(self, config):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        self.config = cfg
+        self.N = check_positive("N", cfg["N"])
+        self.beta = check_nonnegative("beta", cfg["beta"])
+        self.sigma = check_nonnegative("sigma", cfg["sigma"])
+        self.gamma = check_nonnegative("gamma", cfg["gamma"])
+        self.q = check_nonnegative("q", cfg["q"])
+        self.deltaI = check_nonnegative("deltaI", cfg["deltaI"])
+        self.gammaI = check_nonnegative("gammaI", cfg["gammaI"])
+        self.lambda_val = check_nonnegative("lambda_val", cfg["lambda_val"])
+        self.deltaH = check_nonnegative("deltaH", cfg["deltaH"])
+        self.alpha = check_nonnegative("alpha", cfg["alpha"])
+        self.days = check_days(cfg["days"])
+        self.dt = check_dt(cfg["dt"])
+
+        self.initial = {
+            "S": check_nonnegative("S0", cfg["S0"]),
+            "E": check_nonnegative("E0", cfg["E0"]),
+            "I": check_nonnegative("I0", cfg["I0"]),
+            "Sq": check_nonnegative("Sq0", cfg["Sq0"]),
+            "Eq": check_nonnegative("Eq0", cfg["Eq0"]),
+            "H": check_nonnegative("H0", cfg["H0"]),
+            "R": check_nonnegative("R0", cfg["R0"]),
+        }
+        check_population_split(self.N, self.initial)
+
+        self.time = None
+        self.S = None
+        self.E = None
+        self.I = None
+        self.Sq = None
+        self.Eq = None
+        self.H = None
+        self.R = None
+
+    def _rhs(self, y):
+        """Right-hand side of the seven-compartment system; y follows COMPARTMENTS."""
+        s, e, i, sq, eq, h, r = y
+        infection = self.beta * s * i / self.N
+        iso_s = self.q * s
+        rel_s = self.lambda_val * sq
+        prog_e = self.sigma * e
+        iso_e = self.alpha * e
+        rel_e = self.deltaH * eq
+        prog_q = self.sigma * eq
+        recovery = self.gamma * i
+        hospitalisation = self.deltaI * i
+        hospital_recovery = self.gammaI * h
+
+        d_s = -infection - iso_s + rel_s
+        d_e = infection - prog_e - iso_e + rel_e
+        d_i = prog_e + prog_q - recovery - hospitalisation
+        d_sq = iso_s - rel_s
+        d_eq = iso_e - rel_e - prog_q
+        d_h = hospitalisation - hospital_recovery
+        d_r = recovery + hospital_recovery
+        return np.array([d_s, d_e, d_i, d_sq, d_eq, d_h, d_r])
+
+    def solve_ode(self):
+        """Integrate the system and store one value per day in the attributes."""
+        y0 = [self.initial[name] for name in COMPARTMENTS]
+        traj = integrate_daily(self._rhs, y0, self.days, self.dt)
+        self.time = np.arange(self.days + 1, dtype=float)
+        self.S = traj[:, 0].copy()
+        self.E = traj[:, 1].copy()
+        self.I = traj[:, 2].copy()
+        self.Sq = traj[:, 3].copy()
+        self.Eq = traj[:, 4].copy()
+        self.H = traj[:, 5].copy()
+        self.R = traj[:, 6].copy()
+</file>
+
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial SEIR-type model with Brownian motion on a 2D grid.
+
+Individuals live on a square grid. Each day they perform a Brownian motion step
+(unless isolated) and infection spreads between nearby individuals with a
+distance-dependent probability. Exposed and infectious individuals can be placed
+in isolation with per-day rates v1 (exposed) and v2 (infectious); isolated
+individuals stop moving, neither transmit nor receive infection, and are released
+after ``isolation_duration`` days.
+"""
+
+import math
+import random
+
+import numpy as np
+
+from models._checks import (
+    check_days,
+    check_dt,
+    check_nonnegative,
+    check_positive,
+    merge_config,
+    to_float,
+)
+
+STATE_CODES = {"S": 0, "E": 1, "I": 2, "R": 3}
+VALID_STATES = tuple(STATE_CODES)
+
+DEFAULT_CONFIG = {
+    "grid_size": 50,
+    "num_individuals": 2500,
+    "sigma": 2.0,
+    "beta": 0.04,
+    "sigma_rate": 0.2,
+    "gamma": 0.1,
+    "v1": 1.0 / 5.0,
+    "v2": 1.0 / 3.0,
+    "isolation_duration": 14,
+    "days": 100,
+    "dt": 1.0,
+    "initial_infected": 10,
+    "contact_range": 2.0,
+    "seed": 42,
+}
+
+ISOLATION_STRATEGIES = {
+    "no_isolation": {"v1": 0.0, "v2": 0.0},
+    "exposed_isolation": {"v1": 1.0 / 5.0, "v2": 0.0},
+    "infectious_isolation": {"v1": 0.0, "v2": 1.0 / 3.0},
+    "full_isolation": {"v1": 1.0 / 5.0, "v2": 1.0 / 3.0},
+}
+
+
+def _reflect(position, upper):
+    """Reflect a coordinate back into [0, upper] at the grid boundaries."""
+    if position < 0.0:
+        position = -position
+    if position > upper:
+        position = 2.0 * upper - position
+    return min(max(position, 0.0), upper)
+
+
+def _as_count(name, value, minimum=0):
+    """Convert ``value`` to an integer that is at least ``minimum``."""
+    number = to_float(name, value)
+    if number < minimum or not number.is_integer():
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    return int(number)
+
+
+class Individual:
+    """A single person with a position, an epidemic state and an isolation status."""
+
+    def __init__(self, x, y, state):
+        if state not in VALID_STATES:
+            raise ValueError(f"state must be one of {VALID_STATES}, got {state!r}")
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def move(self, sigma, grid_size):
+        """Apply one Brownian motion step; isolated individuals stay in place."""
+        if sigma < 0 or grid_size <= 0:
+            raise ValueError("sigma must be non-negative and grid_size positive")
+        if self.is_isolated:
+            return
+        self.x = _reflect(self.x + random.gauss(0.0, sigma), grid_size)
+        self.y = _reflect(self.y + random.gauss(0.0, sigma), grid_size)
+
+    def update_state(self, sigma_rate, gamma, v1, v2, isolation_duration, dt):
+        """One time step of isolation timing and epidemic progression.
+
+        E -> I occurs with rate sigma_rate; I -> R with rate gamma. Exposed
+        individuals are isolated with rate v1 and infectious ones with rate v2.
+        """
+        if dt <= 0:
+            raise ValueError("dt must be positive")
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration:
+                self._release()
+
+        if self.state == "E":
+            if random.random() < min(1.0, sigma_rate * dt):
+                self.state = "I"
+            elif not self.is_isolated and random.random() < min(1.0, v1 * dt):
+                self._isolate()
+        elif self.state == "I":
+            if random.random() < min(1.0, gamma * dt):
+                self.state = "R"
+                self._release()
+            elif not self.is_isolated and random.random() < min(1.0, v2 * dt):
+                self._isolate()
+
+    def _isolate(self):
+        self.is_isolated = True
+        self.isolation_time = 0.0
+
+    def _release(self):
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+
+class SpatialBrownianModel:
+    """Agent-based spatial epidemic model driven by Brownian motion."""
+
+    def __init__(self, config=None):
+        cfg = merge_config(DEFAULT_CONFIG, config)
+        # Every configuration value is also exposed under its own name.
+        for key, value in cfg.items():
+            setattr(self, key, value)
+        self.config = cfg
+        self.grid_size = check_positive("grid_size", cfg["grid_size"])
+        self.num_individuals = _as_count("num_individuals", cfg["num_individuals"], 1)
+        self.sigma = check_nonnegative("sigma", cfg["sigma"])
+        self.beta = check_nonnegative("beta", cfg["beta"])
+        self.sigma_rate = check_nonnegative("sigma_rate", cfg["sigma_rate"])
+        self.gamma = check_nonnegative("gamma", cfg["gamma"])
+        self.v1 = check_nonnegative("v1", cfg["v1"])
+        self.v2 = check_nonnegative("v2", cfg["v2"])
+        self.isolation_duration = check_nonnegative(
+            "isolation_duration", cfg["isolation_duration"]
+        )
+        self.days = check_days(cfg["days"])
+        self.dt = check_dt(cfg["dt"])
+        self.initial_infected = _as_count("initial_infected", cfg["initial_infected"], 0)
+        if self.initial_infected > self.num_individuals:
+            raise ValueError("initial_infected cannot exceed num_individuals")
+        self.contact_range = check_positive("contact_range", cfg["contact_range"])
+
+        self.time = 0
+        self.snapshots = []
+        seed = cfg.get("seed")
+        if seed is not None:
+            random.seed(_as_count("seed", seed, 0))
+        self.individuals = self._initialize_population()
+
+    def _initialize_population(self):
+        """Scatter individuals uniformly and seed the initial infectious cases."""
+        size = float(self.grid_size)
+        people = [
+            Individual(random.uniform(0.0, size), random.uniform(0.0, size), "S")
+            for _ in range(self.num_individuals)
+        ]
+        for index in random.sample(range(self.num_individuals), self.initial_infected):
+            people[index].state = "I"
+        return people
+
+    def calculate_distance(self, ind1, ind2):
+        """Euclidean distance between two individuals."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def transmission_step(self):
+        """Infect susceptibles near infectious individuals; returns the number of new cases.
+
+        Only non-isolated susceptibles and non-isolated infectious individuals take part.
+        The infection probability of a susceptible is 1 - prod(1 - p_ij), where
+        p_ij = beta * exp(-d_ij^2 / (2 * contact_range^2)).
+        """
+        susceptible = [
+            ind for ind in self.individuals if ind.state == "S" and not ind.is_isolated
+        ]
+        infectious = [
+            ind for ind in self.individuals if ind.state == "I" and not ind.is_isolated
+        ]
+        if not susceptible or not infectious:
+            return 0
+
+        ix = np.array([ind.x for ind in infectious])
+        iy = np.array([ind.y for ind in infectious])
+        scale = 2.0 * self.contact_range ** 2
+        new_cases = []
+        chunk = 500
+        for start in range(0, len(susceptible), chunk):
+            block = susceptible[start:start + chunk]
+            sx = np.array([ind.x for ind in block])
+            sy = np.array([ind.y for ind in block])
+            dx = sx[:, None] - ix[None, :]
+            dy = sy[:, None] - iy[None, :]
+            prob = self.beta * np.exp(-(dx * dx + dy * dy) / scale)
+            prob = np.minimum(prob, 1.0 - 1e-12)
+            escape = np.exp(np.sum(np.log1p(-prob), axis=1))
+            for ind, survive in zip(block, escape):
+                if random.random() < 1.0 - survive:
+                    new_cases.append(ind)
+        for ind in new_cases:
+            ind.state = "E"
+        return len(new_cases)
+
+    def _record(self, day, history):
+        """Store compartment counts and a snapshot of positions for the given day."""
+        states = [ind.state for ind in self.individuals]
+        counts = {state: states.count(state) for state in VALID_STATES}
+        isolated = np.array([ind.is_isolated for ind in self.individuals], dtype=bool)
+        xs = np.array([ind.x for ind in self.individuals])
+        ys = np.array([ind.y for ind in self.individuals])
+        codes = np.array([STATE_CODES[s] for s in states], dtype=int)
+
+        history["time"].append(day)
+        for state in VALID_STATES:
+            history[state].append(counts[state])
+        history["isolated"].append(int(isolated.sum()))
+        self.snapshots.append(
+            {"day": day, "x": xs, "y": ys, "state": codes, "isolated": isolated}
+        )
+
+    def run_simulation(self):
+        """Run the simulation for ``days`` days.
+
+        Returns a dict with arrays "time", "S", "E", "I", "R", "isolated" (one value per
+        day from day 0 to day ``days``) and "snapshots" (list of per-day position dicts).
+        """
+        self.snapshots = []
+        self.time = 0
+        history = {"time": [], "S": [], "E": [], "I": [], "R": [], "isolated": []}
+        self._record(0, history)
+
+        sub_steps = max(1, int(round(1.0 / self.dt)))
+        for day in range(1, self.days + 1):
+            self.transmission_step()
+            for _ in range(sub_steps):
+                for ind in self.individuals:
+                    ind.update_state(
+                        self.sigma_rate,
+                        self.gamma,
+                        self.v1,
+                        self.v2,
+                        self.isolation_duration,
+                        self.dt,
+                    )
+            for ind in self.individuals:
+                ind.move(self.sigma, self.grid_size)
+            self.time = day
+            self._record(day, history)
+
+        result = {key: np.array(values) for key, values in history.items()}
+        result["snapshots"] = self.snapshots
+        return result
+
+
+def summarize_result(result, total):
+    """Key epidemic metrics of a spatial simulation run."""
+    infected = np.asarray(result["I"], dtype=float)
+    peak_index = int(np.argmax(infected))
+    susceptible_end = float(result["S"][-1])
+    return {
+        "peak_infected": float(infected[peak_index]),
+        "peak_day": peak_index,
+        "attack_rate": float((total - susceptible_end) / total),
+        "final_recovered": float(result["R"][-1]),
+        "peak_isolated": float(np.max(result["isolated"])),
+    }
+
+
+def compare_isolation_strategies(base_config, strategies=None):
+    """Run the spatial model once per isolation strategy with identical initial conditions.
+
+    Returns a dict mapping strategy name to the run_simulation() result.
+    """
+    strategies = ISOLATION_STRATEGIES if strategies is None else strategies
+    results = {}
+    for name, overrides in strategies.items():
+        cfg = dict(base_config)
+        cfg.update(overrides)
+        model = SpatialBrownianModel(cfg)
+        results[name] = model.run_simulation()
+    return results
+</file>
+
+<file path="src/validation.py">
+"""Data validation: input integrity, parameter validity, result consistency and cleaning."""
+
+import math
+from collections.abc import Mapping
+
+import numpy as np
+import pandas as pd
+
+COMPARTMENT_KEYS = ("S", "E", "I", "Sq", "Eq", "H", "R")
+NUMERIC_FIELDS = ("cumulative_confirmed", "cumulative_deaths", "cumulative_recovered")
+
+
+def clean_cumulative_series(series):
+    """Coerce a cumulative count series to floats, fill gaps, clip negatives and enforce monotonicity."""
+    values = pd.to_numeric(series, errors="coerce").astype(float)
+    values = values.interpolate(limit_direction="both").fillna(0.0)
+    values = values.clip(lower=0.0)
+    return values.cummax()
+
+
+def check_raw_table(table):
+    """Return a list of human-readable integrity problems in the standardised raw table."""
+    issues = []
+    if table is None or table.empty:
+        return ["raw table is empty"]
+    if table["date"].isna().any():
+        issues.append("raw table contains missing dates")
+    if table["date"].duplicated().any():
+        issues.append("raw table contains duplicated dates")
+    for field in NUMERIC_FIELDS:
+        column = table[field]
+        missing = int(column.isna().sum())
+        if missing:
+            issues.append(f"{field} has {missing} missing or non-numeric values")
+        if (column < 0).any():
+            issues.append(f"{field} contains negative values")
+        if (column.diff().dropna() < 0).any():
+            issues.append(f"{field} is not monotonically non-decreasing")
+    return issues
+
+
+def check_parameter_values(params):
+    """Return issues for parameter values that are not finite or are negative."""
+    issues = []
+    if not isinstance(params, Mapping):
+        return ["parameters must be a mapping"]
+    for name, value in params.items():
+        if value is None:
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            issues.append(f"{name} is not numeric: {value!r}")
+            continue
+        if not math.isfinite(number):
+            issues.append(f"{name} is not finite: {value!r}")
+        elif number < 0:
+            issues.append(f"{name} is negative: {value!r}")
+    return issues
+
+
+def check_compartments(compartments, population, tolerance=1e-6):
+    """Check that compartment arrays are finite, non-negative and sum to the population."""
+    issues = []
+    arrays = {
+        key: np.asarray(value, dtype=float)
+        for key, value in compartments.items()
+        if key in COMPARTMENT_KEYS
+    }
+    if not arrays:
+        return ["no compartments supplied"]
+    total = sum(arrays.values())
+    for key, values in arrays.items():
+        if not np.all(np.isfinite(values)):
+            issues.append(f"{key} contains non-finite values")
+        if np.any(values < -tolerance):
+            issues.append(f"{key} contains negative values")
+    deviation = float(np.max(np.abs(total - population)))
+    if deviation > tolerance * max(float(population), 1.0):
+        issues.append(f"compartments deviate from N by up to {deviation:.6g}")
+    return issues
+
+
+def check_result_consistency(result, population, tolerance=1e-6):
+    """Consistency check for a simulation result dictionary."""
+    compartments = {key: result[key] for key in COMPARTMENT_KEYS if key in result}
+    return check_compartments(compartments, population, tolerance)
+</file>
+
+<file path="src/data_processing.py">
+"""Loading, cleaning and daily-compartment computation for Hubei COVID-19 data."""
+
+import logging
+import os
+
+import numpy as np
+import pandas as pd
+
+from models._checks import check_positive
+from validation import check_raw_table, clean_cumulative_series
+
+LOGGER = logging.getLogger(__name__)
+
+# field -> (keywords that must appear in the column name, keywords that must not)
+FIELD_RULES = {
+    "date": (("date", "日期", "time"), ()),
+    "cumulative_confirmed": (("confirm", "确诊"), ("新增", "new", "daily", "疑似", "suspect")),
+    "cumulative_deaths": (("death", "died", "死亡"), ("新增", "new", "daily")),
+    "cumulative_recovered": (
+        ("recover", "discharg", "cure", "出院", "治愈"),
+        ("新增", "new", "daily"),
+    ),
+}
+
+
+def _find_column(columns, keywords, excludes):
+    """Return the first column whose lower-cased name matches the keyword rules."""
+    for column in columns:
+        name = str(column).lower()
+        if any(key in name for key in keywords) and not any(ex in name for ex in excludes):
+            return column
+    return None
+
+
+class DataProcessor:
+    """Loads the Excel data set and derives daily S, E, I, R series."""
+
+    def __init__(self):
+        self.raw_data = None
+        self.compartments = None
+        self.column_map = {}
+
+    def load_raw_data(self, path):
+        """Load the Excel file. Returns False (raw_data stays None) if it cannot be loaded."""
+        self.raw_data = None
+        self.column_map = {}
+        try:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"file not found: {path}")
+            raw = pd.read_excel(path, engine="openpyxl")
+        except Exception as exc:  # any I/O or parsing problem is reported, not raised
+            LOGGER.error("cannot load raw data from %s: %s", path, exc)
+            return False
+        try:
+            table = self._standardize(raw)
+        except ValueError as exc:
+            LOGGER.error("raw data from %s has an unsupported layout: %s", path, exc)
+            return False
+        for issue in check_raw_table(table):
+            LOGGER.warning("data integrity: %s", issue)
+        self.raw_data = table
+        return True
+
+    def _standardize(self, raw):
+        """Map the source columns to the standard fields and convert types."""
+        if raw is None or raw.empty:
+            raise ValueError("raw table is empty")
+        columns = list(raw.columns)
+        mapping = {}
+        for field, (keywords, excludes) in FIELD_RULES.items():
+            column = _find_column(columns, keywords, excludes)
+            if column is None and field == "date":
+                column = columns[0]
+            if column is None:
+                raise ValueError(f"required field '{field}' not found among {columns}")
+            mapping[field] = column
+        self.column_map = mapping
+
+        table = pd.DataFrame({
+            "date": pd.to_datetime(raw[mapping["date"]], errors="coerce"),
+            "cumulative_confirmed": pd.to_numeric(
+                raw[mapping["cumulative_confirmed"]], errors="coerce"),
+            "cumulative_deaths": pd.to_numeric(
+                raw[mapping["cumulative_deaths"]], errors="coerce"),
+            "cumulative_recovered": pd.to_numeric(
+                raw[mapping["cumulative_recovered"]], errors="coerce"),
+        })
+        table = table.dropna(subset=["date"]).sort_values("date").reset_index(drop=True)
+        if len(table) < 2:
+            raise ValueError("at least two dated rows are required")
+        return table
+
+    def compute_daily_compartments(self, population, latent_days=5):
+        """Compute daily S, E, I, R values.
+
+        I = cumulative confirmed - deaths - recovered (active cases)
+        R = deaths + recovered
+        E = new confirmed cases within the next ``latent_days`` days (exposed proxy)
+        S = population - cumulative confirmed - E
+        Returns a DataFrame with columns date, S, E, I, R.
+        """
+        if self.raw_data is None:
+            raise ValueError("no raw data loaded; call load_raw_data first")
+        population = check_positive("population", population)
+        latent = int(latent_days)
+        if latent < 0:
+            raise ValueError("latent_days must be non-negative")
+
+        table = self.raw_data
+        confirmed = clean_cumulative_series(table["cumulative_confirmed"]).to_numpy()
+        deaths = clean_cumulative_series(table["cumulative_deaths"]).to_numpy()
+        recovered = clean_cumulative_series(table["cumulative_recovered"]).to_numpy()
+
+        n = len(table)
+        ahead = np.minimum(np.arange(n) + latent, n - 1)
+        exposed = np.clip(confirmed[ahead] - confirmed, 0.0, None)
+        infectious = np.clip(confirmed - deaths - recovered, 0.0, None)
+        removed = deaths + recovered
+        susceptible = np.clip(population - confirmed - exposed, 0.0, None)
+
+        self.compartments = pd.DataFrame({
+            "date": table["date"].to_numpy(),
+            "S": susceptible,
+            "E": exposed,
+            "I": infectious,
+            "R": removed,
+        })
+        return self.compartments.copy()
+
+    def save_daily_series(self, output_dir):
+        """Write s.txt, i.txt, r.txt and e.txt (tab-separated date and value).
+
+        Returns a dict mapping compartment name to the written file path.
+        """
+        if self.compartments is None:
+            raise ValueError("no compartments computed; call compute_daily_compartments first")
+        os.makedirs(output_dir, exist_ok=True)
+        dates = pd.to_datetime(self.compartments["date"]).dt.strftime("%Y-%m-%d")
+        paths = {}
+        for key, filename in (("S", "s.txt"), ("I", "i.txt"), ("R", "r.txt"), ("E", "e.txt")):
+            path = os.path.join(output_dir, filename)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(f"date\t{key}\n")
+                for day, value in zip(dates, self.compartments[key]):
+                    handle.write(f"{day}\t{float(value):.6f}\n")
+            paths[key] = path
+        return paths
+</file>
+
+<file path="src/config.py">
+"""Project paths, default model parameters and JSON configuration helpers."""
+
+import copy
+import json
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_INPUT_FILE = PROJECT_ROOT / "data" / "epidemic_data.xlsx"
+DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "output"
+DEFAULT_CONFIG_FILE = PROJECT_ROOT / "config" / "model_parameters.json"
+
+DEFAULT_PARAMETERS = {
+    "random_seed": 42,
+    "si": {
+        "N": 10000, "beta": 0.01, "r": 10, "S0": 9999, "I0": 1,
+        "days": 200, "dt": 1.0,
+    },
+    "sir": {
+        "N": 10000, "beta": 0.05, "gamma": 0.1, "S0": None, "I0": 1, "R0": 0,
+        "days": 100, "dt": 1.0,
+    },
+    "seir": {
+        "N": 10000, "beta": 0.03, "sigma": 0.1, "gamma": 0.1, "S0": 9999,
+        "E0": 0, "I0": 1, "R0": 0, "days": 160, "dt": 1.0,
+    },
+    "isolation": {
+        "N": 10000, "beta": 0.3, "sigma": 0.2, "gamma": 0.1, "q": 1e-6,
+        "deltaI": 0.13, "gammaI": 0.007, "lambda_val": 0.05, "deltaH": 0.05,
+        "alpha": 0.02, "S0": 9999, "E0": 0, "I0": 1, "Sq0": 0, "Eq0": 0,
+        "H0": 0, "R0": 0, "days": 70, "dt": 1.0,
+    },
+    "spatial": {
+        "grid_size": 50, "num_individuals": 2500, "sigma": 2.0, "beta": 0.04,
+        "sigma_rate": 0.2, "gamma": 0.1, "v1": 0.2, "v2": 0.3333333333,
+        "isolation_duration": 14, "days": 100, "dt": 1.0, "initial_infected": 10,
+        "contact_range": 2.0, "seed": 42, "frame_interval": 5,
+    },
+    "data": {"population": 58500000, "latent_days": 5},
+    "sensitivity": {"parameters": ["beta", "sigma", "gamma"], "base_beta": 0.3},
+    "latent": {"latent_factor": 0.5, "beta_values": [0.03, 0.3]},
+}
+
+
+def build_output_layout(root):
+    """Return the paths of the output directory tree (see PRD section 5.5)."""
+    root = Path(root)
+    return {
+        "root": root,
+        "images": root / "images",
+        "frames": root / "images" / "spatial_spread_frames",
+        "data": root / "data",
+        "results": root / "results",
+        "reports": root / "reports",
+        "config": PROJECT_ROOT / "config",
+    }
+
+
+def create_output_layout(root):
+    """Create every output directory and return the layout dictionary."""
+    layout = build_output_layout(root)
+    for key in ("images", "frames", "data", "results", "reports"):
+        os.makedirs(layout[key], exist_ok=True)
+    return layout
+
+
+def _deep_update(base, extra):
+    """Recursively merge ``extra`` into ``base`` and return ``base``."""
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_update(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+def load_parameters(path=None):
+    """Return the default parameters updated by the JSON file at ``path`` if it exists."""
+    params = copy.deepcopy(DEFAULT_PARAMETERS)
+    if path is None or not os.path.isfile(path):
+        return params
+    with open(path, encoding="utf-8") as handle:
+        user = json.load(handle)
+    if not isinstance(user, dict):
+        raise ValueError(f"configuration file {path} must contain a JSON object")
+    return _deep_update(params, user)
+
+
+def save_parameters(params, path):
+    """Write the parameter dictionary as formatted JSON."""
+    directory = os.path.dirname(str(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(params, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+</file>
+
+<file path="src/parameter_estimation.py">
+"""Parameter estimation for SI, SIR and SEIR models fitted to observed data.
+
+Fitting uses scipy.optimize.least_squares on the observed I and R series (SI fits I only)
+with the residuals normalised by the magnitude of each series. Several starting points
+are tried and the best fit is kept. Standard errors come from the Gauss-Newton
+approximation of the covariance matrix.
+"""
+
+import logging
+
+import numpy as np
+from scipy.optimize import least_squares
+
+from models.ode_utils import integrate_daily
+
+LOGGER = logging.getLogger(__name__)
+
+FIT_DT = 0.1
+SI_STARTS = ([0.05], [0.2], [0.6])
+SIR_STARTS = ([0.2, 0.05], [0.5, 0.1], [1.0, 0.3], [0.3, 0.2])
+SEIR_STARTS = ([0.5, 0.2, 0.1], [1.0, 0.3, 0.2], [0.3, 0.1, 0.05])
+
+
+def _fit_model(names, starts, lower, upper, simulate, observed):
+    """Least-squares fit of ``simulate(params)`` to the observed dict of series."""
+    keys = list(observed)
+    scales = {key: max(float(np.max(np.abs(observed[key]))), 1.0) for key in keys}
+
+    def residuals(params):
+        predicted = simulate(params)
+        return np.concatenate([(predicted[key] - observed[key]) / scales[key] for key in keys])
+
+    best = None
+    for start in starts:
+        try:
+            sol = least_squares(
+                residuals,
+                np.asarray(start, dtype=float),
+                bounds=(np.asarray(lower, float), np.asarray(upper, float)),
+            )
+        except (ValueError, RuntimeError, FloatingPointError) as exc:
+            LOGGER.warning("fit from start %s failed: %s", start, exc)
+            continue
+        if best is None or sol.cost < best.cost:
+            best = sol
+    if best is None:
+        raise RuntimeError("parameter fitting failed for every starting point")
+
+    predicted = simulate(best.x)
+    n_residuals = best.fun.size
+    dof = max(n_residuals - len(names), 1)
+    sigma2 = 2.0 * best.cost / dof
+    try:
+        covariance = np.linalg.pinv(best.jac.T @ best.jac) * sigma2
+        std_errors = np.sqrt(np.clip(np.diag(covariance), 0.0, None))
+    except np.linalg.LinAlgError:
+        std_errors = np.full(len(names), np.nan)
+
+    mse = {k: float(np.mean((predicted[k] - observed[k]) ** 2)) for k in keys}
+    mae = {k: float(np.mean(np.abs(predicted[k] - observed[k]))) for k in keys}
+    return {
+        "parameters": {name: float(v) for name, v in zip(names, best.x)},
+        "std_errors": {name: float(v) for name, v in zip(names, std_errors)},
+        "mse": mse,
+        "mae": mae,
+        "rmse": {k: float(np.sqrt(mse[k])) for k in keys},
+        "predicted": {k: np.asarray(predicted[k], dtype=float) for k in keys},
+        "observed": {k: np.asarray(observed[k], dtype=float) for k in keys},
+        "converged": bool(best.success),
+    }
+
+
+def fit_si(observed_i, population, init):
+    """Fit the SI contact-rate parameter k in dI/dt = k*S*I/N to observed infectious counts."""
+    days = len(observed_i) - 1
+
+    def simulate(params):
+        rate = params[0]
+
+        def rhs(y):
+            flow = rate * y[0] * y[1] / population
+            return np.array([-flow, flow])
+
+        traj = integrate_daily(rhs, [init["S"], init["I"]], days, FIT_DT)
+        return {"I": traj[:, 1]}
+
+    return _fit_model(
+        ["k"], SI_STARTS, [0.0], [50.0], simulate, {"I": np.asarray(observed_i, float)}
+    )
+
+
+def fit_sir(observed_i, observed_r, population, init):
+    """Fit beta and gamma of the SIR model to observed I and R."""
+    days = len(observed_i) - 1
+
+    def simulate(params):
+        beta, gamma = params
+
+        def rhs(y):
+            s, i, _ = y
+            new_infections = beta * s * i / population
+            return np.array([-new_infections, new_infections - gamma * i, gamma * i])
+
+        traj = integrate_daily(rhs, [init["S"], init["I"], init["R"]], days, FIT_DT)
+        return {"I": traj[:, 1], "R": traj[:, 2]}
+
+    observed = {"I": np.asarray(observed_i, float), "R": np.asarray(observed_r, float)}
+    result = _fit_model(["beta", "gamma"], SIR_STARTS, [0.0, 0.0], [20.0, 5.0],
+                        simulate, observed)
+    beta = result["parameters"]["beta"]
+    gamma = result["parameters"]["gamma"]
+    result["basic_reproduction_number"] = beta / gamma if gamma > 0 else float("nan")
+    return result
+
+
+def fit_seir(observed_i, observed_r, population, init):
+    """Fit beta, sigma and gamma of the SEIR model to observed I and R."""
+    days = len(observed_i) - 1
+
+    def simulate(params):
+        beta, sigma, gamma = params
+
+        def rhs(y):
+            s, e, i, _ = y
+            new_exposed = beta * s * i / population
+            return np.array([
+                -new_exposed,
+                new_exposed - sigma * e,
+                sigma * e - gamma * i,
+                gamma * i,
+            ])
+
+        traj = integrate_daily(
+            rhs, [init["S"], init["E"], init["I"], init["R"]], days, FIT_DT
+        )
+        return {"I": traj[:, 2], "R": traj[:, 3]}
+
+    observed = {"I": np.asarray(observed_i, float), "R": np.asarray(observed_r, float)}
+    result = _fit_model(
+        ["beta", "sigma", "gamma"], SEIR_STARTS, [0.0, 0.0, 0.0], [20.0, 5.0, 5.0],
+        simulate, observed,
+    )
+    beta = result["parameters"]["beta"]
+    gamma = result["parameters"]["gamma"]
+    result["basic_reproduction_number"] = beta / gamma if gamma > 0 else float("nan")
+    return result
+
+
+def estimate_parameters(observed, population):
+    """Fit SI, SIR and SEIR models. ``observed`` holds arrays S, E, I, R (one value per day)."""
+    s_arr = np.asarray(observed["S"], dtype=float)
+    e_arr = np.asarray(observed["E"], dtype=float)
+    i_arr = np.asarray(observed["I"], dtype=float)
+    r_arr = np.asarray(observed["R"], dtype=float)
+    if len(i_arr) < 3:
+        raise ValueError("at least three days of observations are required")
+    population = float(population)
+    init = {"S": s_arr[0], "E": e_arr[0], "I": i_arr[0], "R": r_arr[0]}
+    return {
+        "SI": fit_si(i_arr, population, init),
+        "SIR": fit_sir(i_arr, r_arr, population, init),
+        "SEIR": fit_seir(i_arr, r_arr, population, init),
+        "population": population,
+        "n_days": int(len(i_arr)),
+    }
+
+
+def format_estimation_lines(estimates):
+    """Human-readable lines describing the fitted parameters and errors."""
+    lines = [
+        f"Population N = {estimates['population']:.0f}",
+        f"Observation window = {estimates['n_days']} days",
+        "",
+    ]
+    for name in ("SI", "SIR", "SEIR"):
+        est = estimates[name]
+        lines.append(f"[{name}]")
+        for param, value in est["parameters"].items():
+            lines.append(f"  {param} = {value:.6g} +/- {est['std_errors'][param]:.3g}")
+        if "basic_reproduction_number" in est:
+            lines.append(
+                f"  basic reproduction number R0 = beta/gamma = "
+                f"{est['basic_reproduction_number']:.4f}"
+            )
+        for key in est["rmse"]:
+            lines.append(
+                f"  {key}: RMSE = {est['rmse'][key]:.6g}, MAE = {est['mae'][key]:.6g}"
+            )
+        lines.append(f"  converged = {est['converged']}")
+        lines.append("")
+    return lines
+
+
+def write_estimation_report(estimates, path):
+    """Write parameter_estimation.txt and return the lines written."""
+    lines = ["Parameter estimation results (Hubei Province COVID-19 data)", ""]
+    lines.extend(format_estimation_lines(estimates))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return lines
+</file>
+
+<file path="src/model_evaluation.py">
+"""Model evaluation: prediction accuracy, sensitivity analysis and latent-period comparison."""
+
+import numpy as np
+import pandas as pd
+
+from models._checks import check_nonnegative, merge_config
+from models.ode_utils import integrate_daily
+from models.seir_model import SEIRModel
+
+SENSITIVITY_FACTORS = (0.8, 0.9, 1.0, 1.1, 1.2)
+
+
+# ---------------------------------------------------------------- prediction accuracy
+def compare_model_predictions(estimates):
+    """Return one row per (model, variable) with MSE and MAE of the fitted predictions."""
+    rows = []
+    for name in ("SI", "SIR", "SEIR"):
+        est = estimates[name]
+        for variable in est["predicted"]:
+            observed = est["observed"][variable]
+            predicted = est["predicted"][variable]
+            error = predicted - observed
+            rows.append({
+                "model": name,
+                "variable": variable,
+                "MSE": float(np.mean(error ** 2)),
+                "MAE": float(np.mean(np.abs(error))),
+            })
+    return rows
+
+
+def write_model_comparison(rows, path):
+    """Write model_comparison.txt; returns the lines written (table and conclusions)."""
+    table = pd.DataFrame(rows)
+    lines = [
+        "Model prediction accuracy against Hubei Province data",
+        "",
+        table.to_string(index=False, float_format=lambda v: f"{v:.6g}"),
+        "",
+        "Best model (lowest MSE) per variable:",
+    ]
+    for variable, group in table.groupby("variable", sort=False):
+        best = group.loc[group["MSE"].idxmin()]
+        lines.append(
+            f"  {variable}: {best['model']} (MSE={best['MSE']:.6g}, MAE={best['MAE']:.6g})"
+        )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return lines
+
+
+# ---------------------------------------------------------------- sensitivity
+def _epidemic_metrics(result, population):
+    """Peak, timing, attack rate and final recovered count of an SEIR-type run."""
+    infected = np.asarray(result["I"], dtype=float)
+    peak_index = int(np.argmax(infected))
+    return {
+        "peak_infected": float(infected[peak_index]),
+        "peak_day": peak_index,
+        "attack_rate": float((population - result["S"][-1]) / population),
+        "final_recovered": float(result["R"][-1]),
+    }
+
+
+def run_sensitivity_analysis(base_config, parameters=("beta", "sigma", "gamma"),
+                             factors=SENSITIVITY_FACTORS):
+    """Vary each parameter by the given multiplicative factors and record SEIR outputs."""
+    base_model = SEIRModel(base_config)
+    base_cfg = dict(base_model.config)
+    factors = sorted(set(float(f) for f in factors) | {1.0})
+    rows = []
+    for param in parameters:
+        if param not in base_cfg:
+            raise ValueError(f"unknown sensitivity parameter: {param}")
+        for factor in factors:
+            cfg = dict(base_cfg)
+            cfg[param] = float(base_cfg[param]) * factor
+            model = SEIRModel(cfg)
+            result = model.run_simulation()
+            metrics = _epidemic_metrics(result, model.N)
+            rows.append({
+                "parameter": param,
+                "factor": factor,
+                "value": cfg[param],
+                **metrics,
+                "R0": result["R0_basic"],
+            })
+    return pd.DataFrame(rows)
+
+
+def compute_elasticities(table, metric):
+    """Central-difference elasticity of ``metric`` with respect to each parameter (±10%)."""
+    elasticities = {}
+    for param, group in table.groupby("parameter", sort=False):
+        base = group.loc[np.isclose(group["factor"], 1.0), metric]
+        low = group.loc[np.isclose(group["factor"], 0.9), metric]
+        high = group.loc[np.isclose(group["factor"], 1.1), metric]
+        if base.empty or low.empty or high.empty:
+            continue
+        base_value = float(base.iloc[0])
+        if abs(base_value) < 1e-12:
+            elasticities[param] = float("nan")
+        else:
+            change = (float(high.iloc[0]) - float(low.iloc[0])) / base_value
+            elasticities[param] = change / 0.2
+    return elasticities
+
+
+def write_sensitivity_outputs(table, csv_path, summary_path):
+    """Write sensitivity_analysis.csv and its summary; returns the summary lines."""
+    table.to_csv(csv_path, index=False)
+    lines = ["Sensitivity analysis of the SEIR model", ""]
+    lines.append("Elasticities (relative change of output per relative change of input, ±10%):")
+    for metric in ("attack_rate", "peak_infected", "final_recovered"):
+        values = compute_elasticities(table, metric)
+        lines.append(f"  {metric}:")
+        ranked = sorted(values.items(), key=lambda item: -abs(item[1]) if item[1] == item[1] else 0)
+        for param, value in ranked:
+            lines.append(f"    {param}: {value:.4f}")
+    lines.append("")
+    lines.append("Most influential parameter for attack rate: "
+                 + _most_influential(compute_elasticities(table, "attack_rate")))
+    with open(summary_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return lines
+
+
+def _most_influential(elasticities):
+    """Name of the parameter with the largest finite absolute elasticity."""
+    finite = {k: v for k, v in elasticities.items() if v == v}
+    if not finite:
+        return "undetermined"
+    return max(finite, key=lambda k: abs(finite[k]))
+
+
+# ---------------------------------------------------------------- latent period
+def simulate_latent_infectiousness(config, latent_factor=0.5):
+    """SEIR variant in which exposed individuals transmit with relative factor ``latent_factor``."""
+    factor = check_nonnegative("latent_factor", latent_factor)
+    model = SEIRModel(config)
+    population, beta, sigma, gamma = model.N, model.beta, model.sigma, model.gamma
+
+    def rhs(y):
+        s, e, i, _ = y
+        new_exposed = beta * s * (i + factor * e) / population
+        return np.array([
+            -new_exposed,
+            new_exposed - sigma * e,
+            sigma * e - gamma * i,
+            gamma * i,
+        ])
+
+    traj = integrate_daily(rhs, [model.S0, model.E0, model.I0, model.R0],
+                           model.days, model.dt)
+    return {
+        "time": np.arange(model.days + 1, dtype=float),
+        "S": traj[:, 0].copy(),
+        "E": traj[:, 1].copy(),
+        "I": traj[:, 2].copy(),
+        "R": traj[:, 3].copy(),
+    }
+
+
+def compare_latent_infectiousness(scenarios, latent_factor=0.5):
+    """Compare SEIR with non-infectious and infectious incubation for each scenario.
+
+    ``scenarios`` maps a label to an SEIR configuration dictionary.
+    """
+    rows = []
+    for label, config in scenarios.items():
+        model = SEIRModel(config)
+        standard = model.run_simulation()
+        latent = simulate_latent_infectiousness(model.config, latent_factor)
+        variants = (
+            ("non-infectious incubation", standard),
+            (f"infectious incubation (factor {latent_factor:g})", latent),
+        )
+        for variant, result in variants:
+            rows.append({
+                "scenario": label,
+                "variant": variant,
+                "R0": float(model.basic_reproduction_number),
+                **_epidemic_metrics(result, model.N),
+            })
+    return pd.DataFrame(rows)
+
+
+def write_latent_comparison(table, path):
+    """Write latent_period_comparison.txt; returns the lines written."""
+    lines = ["Comparison of models with and without infectiousness in the incubation period",
+             ""]
+    lines.append(table.to_string(index=False, float_format=lambda v: f"{v:.6g}"))
+    lines.append("")
+    for label, group in table.groupby("scenario", sort=False):
+        if len(group) < 2:
+            continue
+        base = group.iloc[0]
+        other = group.iloc[1]
+        if base["peak_infected"] > 0:
+            change = (other["peak_infected"] - base["peak_infected"]) / base["peak_infected"]
+        else:
+            change = float("nan")
+        lines.append(
+            f"{label}: peak infections change by {change * 100:+.2f}% and attack rate "
+            f"changes from {base['attack_rate']:.4f} to {other['attack_rate']:.4f} "
+            f"when incubating individuals are infectious."
+        )
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return lines
+
+
+def merged_seir_config(base, overrides=None):
+    """Return a complete SEIR configuration built from ``base`` and ``overrides``."""
+    cfg = merge_config(base, overrides)
+    return cfg
+</file>
+
+<file path="src/visualization.py">
+"""Matplotlib figures for the classic models, isolation model and spatial model."""
+
+import os
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402  (backend must be selected first)
+import numpy as np  # noqa: E402
+
+DPI = 150
+STATE_COLORS = {0: "tab:gray", 1: "tab:orange", 2: "tab:red", 3: "tab:blue"}
+STATE_LABELS = {0: "S", 1: "E", 2: "I", 3: "R"}
+
+
+def _save(fig, path, dpi=DPI):
+    """Save a figure, close it and return the path."""
+    directory = os.path.dirname(str(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+    return str(path)
+
+
+def plot_si_result(result, path):
+    """Time series of S and I for the SI model."""
+    fig, ax = plt.subplots(figsize=(8, 5))
+    t = result["time"]
+    ax.plot(t, result["S"], label="Susceptible (S)")
+    ax.plot(t, result["I"], label="Infectious (I)")
+    ax.set_xlabel("Time (days)")
+    ax.set_ylabel("Population")
+    ax.set_title("SI model")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    return _save(fig, path)
+
+
+def plot_sir_result(result, path):
+    """Phase diagram (S versus I) and time series of S, I and R for the SIR model."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    ax1.plot(result["S"], result["I"], color="tab:purple")
+    ax1.set_xlabel("Susceptible (S)")
+    ax1.set_ylabel("Infectious (I)")
+    ax1.set_title("SIR phase diagram")
+    ax1.grid(alpha=0.3)
+
+    t = result["time"]
+    ax2.plot(t, result["S"], label="S")
+    ax2.plot(t, result["I"], label="I")
+    ax2.plot(t, result["R"], label="R")
+    ax2.set_xlabel("Time (days)")
+    ax2.set_ylabel("Population")
+    ax2.set_title("SIR time series")
+    ax2.grid(alpha=0.3)
+    ax2.legend()
+    return _save(fig, path)
+
+
+def plot_seir_result(result, path):
+    """Multi-state time series of S, E, I and R for the SEIR model."""
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    t = result["time"]
+    for key, label in (("S", "Susceptible (S)"), ("E", "Exposed (E)"),
+                       ("I", "Infectious (I)"), ("R", "Recovered (R)")):
+        ax.plot(t, result[key], label=label)
+    ax.set_xlabel("Time (days)")
+    ax.set_ylabel("Population")
+    ax.set_title("SEIR model")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    return _save(fig, path)
+
+
+def plot_isolation_comparison(baseline, isolated, path):
+    """Transmission curves with and without isolation measures."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    t = baseline["time"]
+    ax1.plot(t, baseline["E"] + baseline["I"], "--", label="E+I without isolation")
+    ax1.plot(t, isolated["E"] + isolated["I"], label="E+I with isolation")
+    ax1.set_xlabel("Time (days)")
+    ax1.set_ylabel("Population")
+    ax1.set_title("Exposed + infectious")
+    ax1.grid(alpha=0.3)
+    ax1.legend()
+
+    ax2.plot(t, baseline["I"], "--", label="I without isolation")
+    ax2.plot(t, isolated["I"], label="I with isolation")
+    ax2.plot(t, isolated["H"], label="H with isolation (hospitalised)")
+    ax2.plot(t, isolated["Sq"] + isolated["Eq"], label="Sq+Eq (isolated)")
+    ax2.set_xlabel("Time (days)")
+    ax2.set_ylabel("Population")
+    ax2.set_title("Infectious, hospitalised and isolated")
+    ax2.grid(alpha=0.3)
+    ax2.legend()
+    return _save(fig, path)
+
+
+def plot_spatial_frames(snapshots, frame_dir, grid_size, interval=5):
+    """Save one PNG per ``interval`` days showing positions and infection states.
+
+    Files are named frame_<day>.png. Isolated individuals are drawn as hollow squares.
+    Returns the list of written file paths.
+    """
+    os.makedirs(frame_dir, exist_ok=True)
+    interval = max(1, int(interval))
+    paths = []
+    for snap in snapshots:
+        day = int(snap["day"])
+        if day % interval != 0:
+            continue
+        fig, ax = plt.subplots(figsize=(6.5, 6.5))
+        xs, ys = snap["x"], snap["y"]
+        states, isolated = snap["state"], snap["isolated"]
+        for code, color in STATE_COLORS.items():
+            free = (states == code) & (~isolated)
+            ax.scatter(xs[free], ys[free], s=10, color=color,
+                       label=STATE_LABELS[code])
+            held = (states == code) & isolated
+            ax.scatter(xs[held], ys[held], s=14, facecolors="none",
+                       edgecolors=color, marker="s")
+        ax.set_xlim(0, grid_size)
+        ax.set_ylim(0, grid_size)
+        ax.set_aspect("equal")
+        ax.set_title(f"Spatial spread, day {day}")
+        ax.legend(loc="upper right", markerscale=2)
+        path = os.path.join(frame_dir, f"frame_{day}.png")
+        paths.append(_save(fig, path, dpi=100))
+    return paths
+
+
+def plot_spatial_timeseries(results, path):
+    """Infectious counts and cumulative infections for each isolation strategy."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    for name, res in results.items():
+        t = res["time"]
+        total = res["S"] + res["E"] + res["I"] + res["R"]
+        ax1.plot(t, res["I"], label=name)
+        ax2.plot(t, total - res["S"], label=name)
+    ax1.set_xlabel("Time (days)")
+    ax1.set_ylabel("Infectious individuals")
+    ax1.set_title("Infectious count by isolation strategy")
+    ax1.grid(alpha=0.3)
+    ax1.legend()
+    ax2.set_xlabel("Time (days)")
+    ax2.set_ylabel("Cumulative infected")
+    ax2.set_title("Cumulative infections by isolation strategy")
+    ax2.grid(alpha=0.3)
+    ax2.legend()
+    return _save(fig, path)
+
+
+def array_or_empty(values):
+    """Helper returning a float numpy array (empty if values is None)."""
+    if values is None:
+        return np.array([], dtype=float)
+    return np.asarray(values, dtype=float)
+</file>
+
+<file path="src/report.py">
+"""Writes the brief analysis report (output/reports/analysis_summary.txt)."""
+
+import os
+
+
+def write_analysis_summary(path, sections):
+    """Write the report.
+
+    ``sections`` is a list of (title, lines) tuples; each line is a string.
+    Returns the list of text lines that were written.
+    """
+    lines = ["Analysis summary", "=" * 16, ""]
+    for index, (title, body) in enumerate(sections, start=1):
+        lines.append(f"{index}. {title}")
+        lines.append("-" * (len(title) + 3))
+        for line in body:
+            lines.append(f"  {line}" if line else "")
+        lines.append("")
+    directory = os.path.dirname(str(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return lines
+</file>
+
+<file path="src/main.py">
+"""Main entry point of the epidemic modelling project.
+
+Usage:
+    python src/main.py [--input FILE] [--output DIR] [--config FILE] [--log-level LEVEL]
+
+Each stage runs inside its own error handler so that one failing stage does not
+stop the others. The exit status is 0 only if every stage succeeded.
+"""
+
+import argparse
+import logging
+import sys
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+from config import (
+    DEFAULT_CONFIG_FILE,
+    DEFAULT_INPUT_FILE,
+    DEFAULT_OUTPUT_ROOT,
+    create_output_layout,
+    load_parameters,
+    save_parameters,
+)
+from data_processing import DataProcessor
+from model_evaluation import (
+    compare_latent_infectiousness,
+    compare_model_predictions,
+    run_sensitivity_analysis,
+    write_latent_comparison,
+    write_model_comparison,
+    write_sensitivity_outputs,
+)
+from models.isolation_seir_model import IsolationSEIRModel
+from models.seir_model import SEIRModel
+from models.si_model import SIModel
+from models.sir_model import SIRModel
+from models.spatial_brownian_model import (
+    ISOLATION_STRATEGIES,
+    compare_isolation_strategies,
+    summarize_result,
+)
+from parameter_estimation import estimate_parameters, write_estimation_report
+from report import write_analysis_summary
+from validation import check_parameter_values, check_compartments, check_result_consistency
+from visualization import (
+    plot_isolation_comparison,
+    plot_seir_result,
+    plot_si_result,
+    plot_sir_result,
+    plot_spatial_frames,
+    plot_spatial_timeseries,
+)
+
+LOGGER = logging.getLogger("epidemic")
+FULL_ISOLATION = "full_isolation"
+
+
+def run_step(name, func, *args, **kwargs):
+    """Run one stage, log failures and return (succeeded, result)."""
+    try:
+        value = func(*args, **kwargs)
+        LOGGER.info("stage finished: %s", name)
+        return True, value
+    except Exception as exc:  # keep the remaining stages running
+        LOGGER.error("stage failed: %s: %s", name, exc)
+        LOGGER.debug("%s", traceback.format_exc())
+        return False, None
+
+
+def _isolation_arrays(model):
+    """Dictionary of the arrays produced by IsolationSEIRModel.solve_ode()."""
+    return {key: getattr(model, key) for key in
+            ("time", "S", "E", "I", "Sq", "Eq", "H", "R")}
+
+
+def run_classic_models(params, layout):
+    """Simulate SI, SIR and SEIR models and save their figures and the SEIR summary."""
+    si_result = SIModel(params["si"]).run_simulation()
+    plot_si_result(si_result, layout["images"] / "SI_model_result.png")
+
+    sir_model = SIRModel(params["sir"])
+    sir_result = sir_model.run_simulation()
+    plot_sir_result(sir_result, layout["images"] / "SIR_model_result.png")
+
+    seir_model = SEIRModel(params["seir"])
+    seir_result = seir_model.run_simulation()
+    plot_seir_result(seir_result, layout["images"] / "SEIR_model_result.png")
+
+    for name, result, population in (
+        ("SI", si_result, params["si"]["N"]),
+        ("SIR", sir_result, sir_model.N),
+        ("SEIR", seir_result, seir_model.N),
+    ):
+        for issue in check_result_consistency(result, population):
+            LOGGER.warning("%s result consistency: %s", name, issue)
+
+    peak = int(np.argmax(seir_result["I"]))
+    summary_lines = [
+        f"N = {seir_model.N:.0f}, beta = {seir_model.beta}, sigma = {seir_model.sigma}, "
+        f"gamma = {seir_model.gamma}",
+        f"basic reproduction number R0 = beta/gamma = {seir_result['R0_basic']:.4f}",
+        f"peak infectious = {seir_result['I'][peak]:.4f} on day {peak}",
+        f"final susceptible = {seir_result['S'][-1]:.4f}, final recovered = "
+        f"{seir_result['R'][-1]:.4f}",
+    ]
+    with open(layout["data"] / "seir_summary.txt", "w", encoding="utf-8") as handle:
+        handle.write("\n".join(summary_lines) + "\n")
+
+    fit_lines = [
+        f"SI: final infectious = {si_result['I'][-1]:.2f} of N = {params['si']['N']}",
+        f"SIR: R0 = {sir_model.basic_reproduction_number:.4f}, final recovered = "
+        f"{sir_result['R'][-1]:.2f}",
+        f"SEIR: R0 = {seir_result['R0_basic']:.4f}, peak infectious = "
+        f"{seir_result['I'][peak]:.4f}",
+    ]
+    return {"fit_lines": fit_lines, "seir_lines": summary_lines}
+
+
+def run_data_modeling(params, layout, input_path):
+    """Load the Hubei data, write s/i/r/e files, estimate parameters and compare models."""
+    processor = DataProcessor()
+    if not processor.load_raw_data(str(input_path)):
+        raise RuntimeError(f"could not load raw data from {input_path}")
+    population = float(params["data"]["population"])
+    compartments = processor.compute_daily_compartments(
+        population, latent_days=int(params["data"]["latent_days"])
+    )
+    processor.save_daily_series(layout["data"])
+
+    observed = {key: compartments[key].to_numpy(dtype=float) for key in ("S", "E", "I", "R")}
+    for issue in check_compartments(observed, population):
+        LOGGER.warning("data consistency: %s", issue)
+
+    estimates = estimate_parameters(observed, population)
+    estimate_lines = write_estimation_report(
+        estimates, layout["results"] / "parameter_estimation.txt"
+    )
+    rows = compare_model_predictions(estimates)
+    comparison_lines = write_model_comparison(rows, layout["results"] / "model_comparison.txt")
+    return {
+        "estimate_lines": estimate_lines,
+        "comparison_lines": comparison_lines,
+        "rows": rows,
+        "estimates": estimates,
+    }
+
+
+def run_isolation(params, layout):
+    """Solve the isolation model with and without isolation measures and plot the comparison."""
+    iso_cfg = dict(params["isolation"])
+    model = IsolationSEIRModel(iso_cfg)
+    model.solve_ode()
+    baseline_cfg = dict(iso_cfg, q=0.0, alpha=0.0, lambda_val=0.0, deltaH=0.0)
+    baseline = IsolationSEIRModel(baseline_cfg)
+    baseline.solve_ode()
+
+    isolated_res = _isolation_arrays(model)
+    baseline_res = _isolation_arrays(baseline)
+    plot_isolation_comparison(baseline_res, isolated_res,
+                              layout["images"] / "isolation_comparison.png")
+
+    peak_base = float(np.max(baseline_res["E"] + baseline_res["I"]))
+    peak_iso = float(np.max(isolated_res["E"] + isolated_res["I"]))
+    reduction = (peak_base - peak_iso) / peak_base * 100.0 if peak_base > 0 else 0.0
+    lines = [
+        f"peak exposed+infectious without isolation = {peak_base:.2f}",
+        f"peak exposed+infectious with isolation = {peak_iso:.2f}",
+        f"peak reduction due to isolation measures = {reduction:.2f}%",
+        f"final recovered without isolation = {baseline_res['R'][-1]:.2f}, "
+        f"with isolation = {isolated_res['R'][-1]:.2f}",
+    ]
+    return {"lines": lines}
+
+
+def run_spatial(params, layout):
+    """Run the spatial model for each isolation strategy and save frames and time series."""
+    spatial_cfg = dict(params["spatial"])
+    results = compare_isolation_strategies(spatial_cfg, ISOLATION_STRATEGIES)
+    total = int(spatial_cfg["num_individuals"])
+    frames = plot_spatial_frames(
+        results[FULL_ISOLATION]["snapshots"],
+        str(layout["frames"]),
+        float(spatial_cfg["grid_size"]),
+        int(spatial_cfg.get("frame_interval", 5)),
+    )
+    plot_spatial_timeseries(results, layout["images"] / "spatial_brownian_timeseries.png")
+
+    summaries = {name: summarize_result(res, total) for name, res in results.items()}
+    for name, res in results.items():
+        for issue in check_result_consistency(res, total):
+            LOGGER.warning("spatial %s consistency: %s", name, issue)
+
+    base = summaries["no_isolation"]
+    lines = [f"frames written: {len(frames)}"]
+    for name, summary in summaries.items():
+        reduction = 0.0
+        if base["attack_rate"] > 0:
+            reduction = (base["attack_rate"] - summary["attack_rate"]) / base["attack_rate"]
+        lines.append(
+            f"{name}: peak infectious = {summary['peak_infected']:.0f} on day "
+            f"{summary['peak_day']}, attack rate = {summary['attack_rate']:.4f}, "
+            f"attack rate reduction vs no isolation = {reduction * 100:.2f}%"
+        )
+    return {"lines": lines, "summaries": summaries}
+
+
+def run_evaluation(params, layout):
+    """Sensitivity analysis and latent-period comparison."""
+    sens_cfg = params["sensitivity"]
+    base = dict(params["seir"])
+    base["beta"] = float(sens_cfg["base_beta"])
+    table = run_sensitivity_analysis(base, parameters=tuple(sens_cfg["parameters"]))
+    sensitivity_lines = write_sensitivity_outputs(
+        table,
+        layout["results"] / "sensitivity_analysis.csv",
+        layout["results"] / "sensitivity_analysis_summary.txt",
+    )
+
+    latent_cfg = params["latent"]
+    scenarios = {
+        f"beta={float(b):g}": dict(params["seir"], beta=float(b))
+        for b in latent_cfg["beta_values"]
+    }
+    latent_table = compare_latent_infectiousness(scenarios, float(latent_cfg["latent_factor"]))
+    latent_lines = write_latent_comparison(
+        latent_table, layout["results"] / "latent_period_comparison.txt"
+    )
+    return {"sensitivity_lines": sensitivity_lines, "latent_lines": latent_lines}
+
+
+def write_report(layout, classic, data_ctx, isolation, spatial, evaluation):
+    """Assemble and write output/reports/analysis_summary.txt from available stage results."""
+    sections = []
+    if classic:
+        sections.append(("Model fit assessment", classic["fit_lines"]))
+    if data_ctx:
+        sections.append(("Parameter estimation results", data_ctx["estimate_lines"]))
+        sections.append(("Prediction accuracy analysis", data_ctx["comparison_lines"]))
+    if evaluation:
+        sections.append(("Sensitivity analysis results", evaluation["sensitivity_lines"]))
+    if isolation:
+        sections.append(("Isolation measures", isolation["lines"]))
+    if spatial:
+        sections.append(("Spatial Brownian motion model", spatial["lines"]))
+    if evaluation:
+        sections.append(("Latent-period model comparison", evaluation["latent_lines"]))
+    write_analysis_summary(layout["reports"] / "analysis_summary.txt", sections)
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Infectious disease model pipeline")
+    parser.add_argument("--input", default=str(DEFAULT_INPUT_FILE),
+                        help="Excel file with Hubei COVID-19 data")
+    parser.add_argument("--output", default=str(DEFAULT_OUTPUT_ROOT),
+                        help="output root directory")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_FILE),
+                        help="JSON parameter file (created with defaults if missing)")
+    parser.add_argument("--log-level", default="INFO", help="logging level")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    """Run the whole pipeline. Returns the process exit status."""
+    args = parse_args(argv)
+    logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    try:
+        params = load_parameters(args.config)
+    except (OSError, ValueError) as exc:
+        LOGGER.error("cannot read configuration %s: %s; using defaults", args.config, exc)
+        params = load_parameters(None)
+    for issue in check_parameter_values(params["spatial"]):
+        LOGGER.warning("spatial parameter: %s", issue)
+    try:
+        save_parameters(params, args.config)
+    except OSError as exc:
+        LOGGER.warning("could not write configuration file: %s", exc)
+
+    layout = create_output_layout(args.output)
+    all_ok = True
+
+    ok, classic = run_step("classic models", run_classic_models, params, layout)
+    all_ok &= ok
+    ok, data_ctx = run_step("data modeling", run_data_modeling, params, layout,
+                            Path(args.input))
+    all_ok &= ok
+    ok, isolation = run_step("isolation model", run_isolation, params, layout)
+    all_ok &= ok
+    ok, spatial = run_step("spatial model", run_spatial, params, layout)
+    all_ok &= ok
+    ok, evaluation = run_step("evaluation", run_evaluation, params, layout)
+    all_ok &= ok
+    ok, _ = run_step("report", write_report, layout, classic, data_ctx, isolation,
+                     spatial, evaluation)
+    all_ok &= ok
+
+    LOGGER.info("pipeline finished %s", "successfully" if all_ok else "with errors")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</file>

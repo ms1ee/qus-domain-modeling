@@ -1,0 +1,27 @@
+"""Token buffer used by the parser."""
+
+
+class Buffer:
+    """A simple cursor over a list of tokens."""
+
+    def __init__(self, tokens):
+        self._tokens = list(tokens)
+        self._index = 0
+
+    def current(self):
+        """Return the next token without consuming it, or None at the end."""
+        if self._index < len(self._tokens):
+            return self._tokens[self._index]
+        return None
+
+    def pop(self):
+        """Consume and return the next token, or None at the end."""
+        if self._index < len(self._tokens):
+            token = self._tokens[self._index]
+            self._index += 1
+            return token
+        return None
+
+    def has_more(self):
+        """Return True if unconsumed tokens remain."""
+        return self._index < len(self._tokens)

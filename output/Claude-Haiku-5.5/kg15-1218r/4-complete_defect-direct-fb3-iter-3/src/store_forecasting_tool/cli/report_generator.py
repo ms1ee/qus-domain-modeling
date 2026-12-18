@@ -1,0 +1,203 @@
+"""Markdown feasibility report generation with a break-even chart."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from ..analysis.cost_analyzer import (  # noqa: E402
+    MAX_PAYBACK_MONTHS,
+    UNREACHABLE_VALUE,
+    compute_monthly_structure,
+    perform_sensitivity_analysis,
+)
+from ..core.project_models import INDUSTRY_BENCHMARKS, Project  # noqa: E402
+
+EVALUATION_DIR = Path(__file__).resolve().parents[3] / "evaluation"
+
+
+def _money(value: float) -> str:
+    return f"{value:,.2f}"
+
+
+def _scenario_rows(project: Project, max_daily: float, points: int = 60) -> list[tuple[float, float, float, float]]:
+    rows = []
+    for i in range(points + 1):
+        daily = max_daily * i / points
+        structure = compute_monthly_structure(project, daily)
+        rows.append(
+            (
+                daily,
+                structure["revenue"],
+                structure["variable_cost"] + structure["fixed_cost"],
+                structure["net_profit"],
+            )
+        )
+    return rows
+
+
+def draw_break_even_chart(project: Project, analysis_results: dict) -> Path:
+    """Draw revenue, cost and profit curves across order volume scenarios and save the PNG."""
+    EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    predicted = float(analysis_results["predicted_daily_orders"])
+    breakeven = float(analysis_results.get("breakeven_daily_orders", UNREACHABLE_VALUE))
+    reference = breakeven if breakeven < UNREACHABLE_VALUE else predicted
+    max_daily = max(predicted * 2.0, reference * 1.5, 10.0)
+
+    rows = _scenario_rows(project, max_daily)
+    xs = [row[0] for row in rows]
+    revenue = [row[1] for row in rows]
+    total_cost = [row[2] for row in rows]
+    net = [row[3] for row in rows]
+
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    ax.plot(xs, revenue, label="Monthly revenue", color="tab:blue")
+    ax.plot(xs, total_cost, label="Total cost (fixed + variable)", color="tab:red")
+    ax.plot(xs, net, label="Net profit", color="tab:green", linestyle="--")
+    ax.axhline(0, color="gray", linewidth=0.8)
+    ax.axvline(predicted, color="tab:orange", linestyle=":", label=f"Predicted orders ({predicted:.1f}/day)")
+    if breakeven < UNREACHABLE_VALUE and breakeven <= max_daily:
+        be_revenue = compute_monthly_structure(project, breakeven)["revenue"]
+        ax.scatter([breakeven], [be_revenue], color="black", zorder=5,
+                   label=f"Break-even ({breakeven:.1f}/day)")
+    ax.set_xlabel("Average daily orders")
+    ax.set_ylabel("Monthly amount")
+    ax.set_title(f"Break-even analysis: {project.name}")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+
+    chart_path = EVALUATION_DIR / f"{project.name}_break_even_chart.png"
+    fig.savefig(chart_path, dpi=120)
+    plt.close(fig)
+    return chart_path
+
+
+def _payback_text(payback: float) -> str:
+    if payback >= MAX_PAYBACK_MONTHS:
+        return "Not achieved within model horizon"
+    return f"{payback:.2f}"
+
+
+def generate_md_report(project: Project, analysis_results: dict) -> str:
+    """Write the feasibility report (Markdown) and break-even chart; return the Markdown file path."""
+    results = dict(analysis_results)
+    if "sensitivity_analysis" not in results or "suggestions" not in results:
+        results.update(perform_sensitivity_analysis(project, results))
+
+    EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    chart_path = draw_break_even_chart(project, results)
+    structure = results.get("cost_structure") or compute_monthly_structure(
+        project, float(results["predicted_daily_orders"])
+    )
+
+    category_rows = [f"| {key} | {value:.1%} |" for key, value in project.categories.items()]
+    if not category_rows:
+        category_rows = ["| - | - |"]
+
+    contributions = results.get("category_contributions", {})
+    contribution_rows = [f"| {key} | {value:,.2f} |" for key, value in contributions.items()]
+    if not contribution_rows:
+        contribution_rows = ["| - | - |"]
+
+    sensitivity_rows = [
+        f"| {rank} | {name} | {value:,.2f} |"
+        for rank, (name, value) in enumerate(results.get("sensitivity_analysis", []), start=1)
+    ] or ["| - | - | - |"]
+
+    suggestions = results.get("suggestions", []) or ["No suggestions."]
+
+    rent_lo, rent_hi = INDUSTRY_BENCHMARKS["rent_cost_ratio"]
+    labor_lo, labor_hi = INDUSTRY_BENCHMARKS["labor_cost_ratio"]
+    revenue = structure["revenue"]
+    rent_ratio = (project.monthly_rent / revenue) if revenue > 0 else 0.0
+    labor_ratio = (project.monthly_labor_cost / revenue) if revenue > 0 else 0.0
+    breakeven = float(results.get("breakeven_daily_orders", structure["breakeven_daily_orders"]))
+    breakeven_text = f"{breakeven:.2f}" if breakeven < UNREACHABLE_VALUE else "Unreachable"
+
+    lines = [
+        f"# Feasibility Analysis Report: {project.name}",
+        "",
+        "Generated by the Satellite Store Business Planning and Forecasting System.",
+        "",
+        "## 1. Project Overview",
+        "",
+        "| Item | Value |",
+        "| --- | --- |",
+        f"| City | {project.city} |",
+        f"| Region | {project.area} |",
+        f"| Business district type | {project.business_circle_type} |",
+        f"| Coordinates (longitude, latitude) | {project.longitude:.6f}, {project.latitude:.6f} |",
+        f"| Average item price | {project.avg_item_price:.2f} |",
+        f"| Daily customer exposure | {project.daily_customers:,.1f} |",
+        f"| Initial investment | {_money(project.initial_investment)} |",
+        "",
+        "### Category Composition",
+        "",
+        "| Category | Ratio |",
+        "| --- | --- |",
+        *category_rows,
+        "",
+        "## 2. Key Performance Indicators",
+        "",
+        "| KPI | Value |",
+        "| --- | --- |",
+        f"| Average daily orders | {results['predicted_daily_orders']:.2f} |",
+        f"| Customer unit price (after subsidy) | {results.get('customer_unit_price', project.avg_item_price):.2f} |",
+        f"| Gross profit margin (%) | {results['gross_profit_margin']:.2f} |",
+        f"| Monthly net profit | {_money(results['net_profit'])} |",
+        f"| Payback period (months) | {_payback_text(float(results['payback_period_months']))} |",
+        f"| Break-even daily orders | {breakeven_text} |",
+        "",
+        "## 3. Cost Structure (Monthly)",
+        "",
+        "| Item | Amount |",
+        "| --- | --- |",
+        f"| Revenue | {_money(structure['revenue'])} |",
+        f"| Ingredient cost | {_money(structure['ingredient_cost'])} |",
+        f"| Packaging cost | {_money(structure['packaging_cost'])} |",
+        f"| Commission | {_money(structure['commission_cost'])} |",
+        f"| Platform fee | {_money(structure['platform_fee'])} |",
+        f"| Rent | {_money(structure['rent'])} |",
+        f"| Labor | {_money(structure['labor'])} |",
+        f"| Marketing | {_money(structure['marketing'])} |",
+        f"| Depreciation | {_money(structure['depreciation'])} |",
+        f"| Net profit | {_money(structure['net_profit'])} |",
+        "",
+        f"Bulk ingredient discount applied: {structure['ingredient_discount']:.0%}; "
+        f"platform fee relief applied: {structure['platform_fee_relief']:.0%}.",
+        "",
+        "### Category Unit Contribution",
+        "",
+        "| Category | Contribution per order |",
+        "| --- | --- |",
+        *contribution_rows,
+        "",
+        "## 4. Break-even Analysis",
+        "",
+        f"![Break-even chart](./{chart_path.name})",
+        "",
+        f"- Rent-to-revenue ratio: {rent_ratio:.1%} (benchmark {rent_lo:.0%}-{rent_hi:.0%})",
+        f"- Labor-to-revenue ratio: {labor_ratio:.1%} (benchmark {labor_lo:.0%}-{labor_hi:.0%})",
+        "",
+        "## 5. Sensitivity Ranking",
+        "",
+        "Monthly net profit swing when each driver moves by +/-10%.",
+        "",
+        "| Rank | Driver | Net profit swing |",
+        "| --- | --- | --- |",
+        *sensitivity_rows,
+        "",
+        "## 6. Suggestions",
+        "",
+        *[f"- {text}" for text in suggestions],
+        "",
+    ]
+
+    md_path = EVALUATION_DIR / f"{project.name}_feasibility_report.md"
+    md_path.write_text("\n".join(lines), encoding="utf-8")
+    return str(md_path)

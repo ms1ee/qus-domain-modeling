@@ -1,0 +1,776 @@
+<file path="src/data_generator.py">
+"""Simulated multi-source data generator for high-value retail store analytics."""
+
+import numpy as np
+import pandas as pd
+
+
+BRANDS = [
+    "Luxora",
+    "Maison Verde",
+    "Aurelia",
+    "Noble Thread",
+    "Crestline",
+    "Velour & Co",
+    "Ember Lane",
+]
+ORG_REGIONS = ["East", "West", "North", "South", "Central"]
+PRIVATE_DOMAIN_TYPES = [
+    "WeChat Mini Program",
+    "Official Account",
+    "Enterprise WeChat",
+    "App Membership",
+    "Community Group",
+]
+BASE_OPENING_DATE = pd.Timestamp("2018-01-01")
+
+STORE_COLUMNS = [
+    "store_key",
+    "store_id",
+    "brand_name",
+    "org_path",
+    "private_domain_type",
+    "a_value_type",
+    "opening_date",
+]
+SALES_COLUMNS = ["trans_date", "store_key", "amount", "biz_id"]
+WAREHOUSE_COLUMNS = ["biz_id", "git_repo"]
+
+
+class DataGenerator:
+    """Generates simulated store dimension, sales detail and warehouse tables.
+
+    The generated data intentionally contains dirty records (NULL amounts,
+    non-positive amounts, transactions before opening date and duplicated rows)
+    so that the cleansing logic of DataProcessor can be exercised.
+    """
+
+    def __init__(self, seed=42):
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+
+    def generate_all_data(self, num_stores, num_sales):
+        """Return (store_df, sales_df, warehouse_df) as pandas DataFrames."""
+        num_stores = int(num_stores)
+        num_sales = int(num_sales)
+        if num_stores < 1:
+            raise ValueError("num_stores must be at least 1")
+        if num_sales < 1:
+            raise ValueError("num_sales must be at least 1")
+
+        store_df = self._generate_store_table(num_stores)
+        warehouse_df = self._generate_warehouse_table()
+        sales_df = self._generate_sales_table(store_df, warehouse_df, num_sales)
+        return store_df, sales_df, warehouse_df
+
+    def _generate_store_table(self, n):
+        rng = self.rng
+        rows = []
+        for i in range(n):
+            store_key = i + 1
+            store_id = f"S{store_key:04d}"
+            # The first store is always high value so that the pipeline never ends empty.
+            is_high = (i == 0) or (rng.random() < 0.5)
+            brand = BRANDS[int(rng.integers(len(BRANDS)))]
+            if rng.random() < 0.05:
+                brand = None  # missing brand, to be filled with a default later
+            region = ORG_REGIONS[int(rng.integers(len(ORG_REGIONS)))]
+            org_path = f"{region}/City{int(rng.integers(1, 8))}/{store_id}"
+            private_domain = PRIVATE_DOMAIN_TYPES[int(rng.integers(len(PRIVATE_DOMAIN_TYPES)))]
+            opening = BASE_OPENING_DATE + pd.Timedelta(days=int(rng.integers(0, 1000)))
+            rows.append(
+                {
+                    "store_key": store_key,
+                    "store_id": store_id,
+                    "brand_name": brand,
+                    "org_path": org_path,
+                    "private_domain_type": private_domain,
+                    "a_value_type": "High Value" if is_high else "Regular",
+                    "opening_date": opening,
+                }
+            )
+        return pd.DataFrame(rows, columns=STORE_COLUMNS)
+
+    def _generate_warehouse_table(self):
+        rows = []
+        for k in range(1, 6):
+            rows.append({"biz_id": f"BIZ{k:03d}", "git_repo": f"wh-repo-{k:02d}"})
+        return pd.DataFrame(rows, columns=WAREHOUSE_COLUMNS)
+
+    def _generate_sales_table(self, store_df, warehouse_df, n):
+        rng = self.rng
+        now = pd.Timestamp.now().normalize()
+
+        store_idx = rng.integers(0, len(store_df), size=n)
+        store_keys = store_df["store_key"].to_numpy()[store_idx]
+        opening = pd.to_datetime(store_df["opening_date"]).to_numpy()[store_idx]
+
+        span = np.maximum(
+            (np.datetime64(now.to_datetime64()) - opening).astype("timedelta64[D]").astype(int),
+            1,
+        )
+        offset = np.floor(rng.random(n) * span).astype(int)
+        trans = opening + offset.astype("timedelta64[D]")
+
+        # ~2% of transactions happen before the store opening date (outliers)
+        early = rng.random(n) < 0.02
+        back = rng.integers(1, 31, size=n).astype("timedelta64[D]")
+        trans = np.where(early, opening - back, trans)
+
+        raw = np.round(rng.uniform(50, 15000, n), 2)
+        # ~2% of amounts are non-positive (outliers)
+        negative = rng.random(n) < 0.02
+        amount = np.where(negative, -raw * rng.random(n), raw).astype(float)
+        # ~3% of amounts are NULL
+        null_mask = rng.random(n) < 0.03
+        amount[null_mask] = np.nan
+
+        wh_ids = warehouse_df["biz_id"].to_numpy()
+        biz_ids = wh_ids[rng.integers(0, len(wh_ids), size=n)]
+
+        sales = pd.DataFrame(
+            {
+                "trans_date": pd.to_datetime(trans),
+                "store_key": store_keys,
+                "amount": amount,
+                "biz_id": biz_ids,
+            }
+        )
+
+        # ~3% exact duplicate rows to exercise deduplication
+        dup_n = min(n, max(1, int(round(n * 0.03))))
+        dup_idx = rng.choice(n, size=dup_n, replace=False)
+        sales = pd.concat([sales, sales.iloc[dup_idx]], ignore_index=True)
+        sales = sales.sample(frac=1, random_state=self.seed).reset_index(drop=True)
+        return sales[SALES_COLUMNS]
+</file>
+<file path="src/data_processor.py">
+"""Data cleansing, feature engineering and RFM segmentation for high-value stores."""
+
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+
+DEFAULT_BRAND = "Unknown Brand"
+TARGET_VALUE_TYPE = "High Value"
+
+# Industry-style default thresholds (all configurable through DataProcessor).
+#   recency:   days since last transaction, smaller is better -> score 3 if <= high
+#   frequency: average monthly transactions, larger is better -> score 3 if >= high
+#   monetary:  average monthly transaction amount, larger is better -> score 3 if >= high
+DEFAULT_RFM_THRESHOLDS = {
+    "recency": {"high": 90, "mid": 365},
+    "frequency": {"high": 2.0, "mid": 1.0},
+    "monetary": {"high": 5000.0, "mid": 1000.0},
+}
+
+# Key: (R is high, F is high, M is high)
+SEGMENT_BY_FLAGS = {
+    (True, True, True): "High-Value Customer",
+    (False, True, True): "Important Retention Customer",
+    (True, False, True): "Important Development Customer",
+    (False, False, True): "Important Recovery Customer",
+    (True, True, False): "General Value Customer",
+    (False, True, False): "General Retained Customer",
+    (True, False, False): "General Development Customer",
+    (False, False, False): "General New Customer",
+}
+SEGMENT_NAMES = [
+    "High-Value Customer",
+    "Important Retention Customer",
+    "Important Development Customer",
+    "Important Recovery Customer",
+    "General Value Customer",
+    "General Retained Customer",
+    "General Development Customer",
+    "General New Customer",
+]
+
+RFM_COLUMNS = ["store_id", "recency", "frequency", "monetary"]
+DECOMP_COLUMNS = ["store_id", "trend", "seasonal", "residual"]
+TAG_COLUMNS = ["store_id", "value_tag"]
+SEGMENT_COLUMNS = ["R_score", "F_score", "M_score", "segment"]
+OUTPUT_EXTRA_COLUMNS = ["recency", "frequency", "monetary"] + SEGMENT_COLUMNS + ["value_tag", "detail_link"]
+DETAIL_LINK_BASE = "http://localhost/simulated/sales-detail"
+
+
+class DataProcessor:
+    """Loads simulated tables, cleanses them and computes RFM, STL and segment features."""
+
+    def __init__(self, rfm_thresholds=None, stl_period=12):
+        self.rfm_thresholds = self._merge_thresholds(rfm_thresholds)
+        self.stl_period = int(stl_period)
+        self.store_df = None
+        self.sales_df = None
+        self.warehouse_df = None
+
+    @staticmethod
+    def _merge_thresholds(custom):
+        merged = {k: dict(v) for k, v in DEFAULT_RFM_THRESHOLDS.items()}
+        if custom:
+            for key, value in custom.items():
+                if key in merged and isinstance(value, dict):
+                    merged[key].update(value)
+        return merged
+
+    # ------------------------------------------------------------------ #
+    # Loading
+    # ------------------------------------------------------------------ #
+    def load_data(self, store_df, sales_df, warehouse_df):
+        if store_df is None or sales_df is None or warehouse_df is None:
+            raise ValueError("store_df, sales_df and warehouse_df must all be provided")
+        self.store_df = store_df.copy()
+        self.sales_df = sales_df.copy()
+        self.warehouse_df = warehouse_df.copy()
+
+    def _require_loaded(self):
+        if self.store_df is None or self.sales_df is None or self.warehouse_df is None:
+            raise RuntimeError("No data loaded. Call load_data() first.")
+
+    # ------------------------------------------------------------------ #
+    # Cleansing and integration
+    # ------------------------------------------------------------------ #
+    def _clean_store_table(self):
+        stores = self.store_df.copy()
+        if "brand_name" in stores.columns:
+            stores["brand_name"] = stores["brand_name"].apply(
+                lambda v: DEFAULT_BRAND if pd.isna(v) or str(v).strip() == "" else v
+            )
+        stores = stores[stores["a_value_type"] == TARGET_VALUE_TYPE].copy()
+        stores["opening_date"] = pd.to_datetime(stores["opening_date"], errors="coerce")
+        return stores
+
+    def _clean_sales_table(self):
+        sales = self.sales_df.copy()
+        sales["trans_date"] = pd.to_datetime(sales["trans_date"], errors="coerce")
+        sales["amount"] = pd.to_numeric(sales["amount"], errors="coerce")
+        # Missing values: remove NULL amounts (and unparsable dates)
+        sales = sales.dropna(subset=["trans_date", "amount"])
+        # Outliers: non-positive amounts
+        sales = sales[sales["amount"] > 0].copy()
+        # store_id is taken from the store dimension table
+        if "store_id" in sales.columns:
+            sales = sales.drop(columns=["store_id"])
+        return sales
+
+    def data_integration(self):
+        """Join, filter, cleanse and deduplicate the loaded tables."""
+        self._require_loaded()
+        stores = self._clean_store_table()
+        sales = self._clean_sales_table()
+        warehouses = self.warehouse_df.drop_duplicates(subset=["biz_id"])
+
+        joined = sales.merge(stores, on="store_key", how="inner")
+        # Outliers: transactions earlier than the store opening date
+        joined = joined[joined["trans_date"] >= joined["opening_date"]]
+
+        # Deduplication on biz_id + trans_date + store_id, keep latest (sorted desc, first)
+        joined = joined.sort_values("trans_date", ascending=False, kind="mergesort")
+        joined = joined.drop_duplicates(subset=["biz_id", "trans_date", "store_id"], keep="first")
+
+        joined = joined.merge(warehouses, on="biz_id", how="inner")
+        joined = joined.sort_values(["biz_id", "trans_date"], kind="mergesort").reset_index(drop=True)
+        return joined
+
+    # ------------------------------------------------------------------ #
+    # RFM metrics
+    # ------------------------------------------------------------------ #
+    def calculate_rfm_metrics(self, df):
+        """Per-store recency (days), frequency (avg monthly transactions) and monetary (avg monthly amount)."""
+        if df is None or df.empty:
+            return pd.DataFrame(columns=RFM_COLUMNS)
+
+        data = df[["store_id", "trans_date", "amount"]].copy()
+        data["trans_date"] = pd.to_datetime(data["trans_date"])
+        data["amount"] = pd.to_numeric(data["amount"], errors="coerce")
+
+        grouped = data.groupby("store_id").agg(
+            first_date=("trans_date", "min"),
+            last_date=("trans_date", "max"),
+            tx_count=("amount", "count"),
+            total_amount=("amount", "sum"),
+        ).reset_index()
+
+        months = ((grouped["last_date"] - grouped["first_date"]).dt.days / 30.0).clip(lower=1.0)
+        now = pd.Timestamp(datetime.now())
+        recency = (now - grouped["last_date"]).dt.days.astype(int)
+
+        result = pd.DataFrame(
+            {
+                "store_id": grouped["store_id"],
+                "recency": recency,
+                "frequency": grouped["tx_count"] / months,
+                "monetary": grouped["total_amount"] / months,
+            }
+        )
+        return result.reset_index(drop=True)
+
+    # ------------------------------------------------------------------ #
+    # STL-style time series decomposition
+    # ------------------------------------------------------------------ #
+    def time_series_decomposition(self, df):
+        """Decompose each store's monthly transaction amount into trend, seasonal and residual.
+
+        The latest component values of each store are returned.
+        """
+        if df is None or df.empty:
+            return pd.DataFrame(columns=DECOMP_COLUMNS)
+
+        data = df[["store_id", "trans_date", "amount"]].copy()
+        data["trans_date"] = pd.to_datetime(data["trans_date"])
+        data["amount"] = pd.to_numeric(data["amount"], errors="coerce")
+        data["month"] = data["trans_date"].dt.to_period("M")
+
+        rows = []
+        for store_id, group in data.groupby("store_id"):
+            monthly = group.groupby("month")["amount"].sum().sort_index()
+            full_index = pd.period_range(monthly.index.min(), monthly.index.max(), freq="M")
+            series = monthly.reindex(full_index, fill_value=0.0).to_numpy(dtype=float)
+            trend, seasonal, residual = self._stl_decompose(series)
+            rows.append(
+                {
+                    "store_id": store_id,
+                    "trend": float(trend[-1]),
+                    "seasonal": float(seasonal[-1]),
+                    "residual": float(residual[-1]),
+                }
+            )
+        return pd.DataFrame(rows, columns=DECOMP_COLUMNS)
+
+    def _stl_decompose(self, y):
+        """Simplified STL: iterative centred moving-average trend and periodic seasonal means.
+
+        Only pandas and numpy are used. Seasonality is extracted only when at least two
+        full periods are available; otherwise the seasonal component is zero.
+        """
+        y = np.asarray(y, dtype=float)
+        n = len(y)
+        if n < 2:
+            return y.copy(), np.zeros(n), np.zeros(n)
+
+        period = max(self.stl_period, 1)
+        has_season = period > 1 and n >= 2 * period
+        window = period if has_season else max(2, min(3, n))
+        idx = np.arange(n) % period
+        seasonal = np.zeros(n)
+        trend = y.copy()
+
+        for _ in range(2):
+            deseasonalized = y - seasonal
+            trend = (
+                pd.Series(deseasonalized)
+                .rolling(window, center=True, min_periods=1)
+                .mean()
+                .to_numpy()
+            )
+            if has_season:
+                detrended = y - trend
+                pattern = np.array([detrended[idx == k].mean() for k in range(period)])
+                pattern = pattern - pattern.mean()
+                seasonal = pattern[idx]
+
+        residual = y - trend - seasonal
+        return trend, seasonal, residual
+
+    # ------------------------------------------------------------------ #
+    # Value tags
+    # ------------------------------------------------------------------ #
+    def generate_value_tags(self, rfm_df, decomp_df):
+        """Combine RFM monetary level and STL trend level into value_tag per store."""
+        if rfm_df is None or rfm_df.empty:
+            return pd.DataFrame(columns=TAG_COLUMNS)
+
+        base = rfm_df[["store_id", "monetary"]].copy()
+        if decomp_df is not None and not decomp_df.empty:
+            base = base.merge(decomp_df[["store_id", "trend"]], on="store_id", how="left")
+        else:
+            base["trend"] = np.nan
+        base["trend"] = base["trend"].fillna(base["monetary"])
+
+        safe_monetary = base["monetary"].where(base["monetary"] > 0)
+        ratio = (base["trend"] / safe_monetary).fillna(1.0).to_numpy()
+
+        tags = np.select(
+            [ratio >= 1.05, ratio >= 0.95],
+            ["Growth High Value", "Stable High Value"],
+            default="Potential High Value",
+        )
+        return pd.DataFrame({"store_id": base["store_id"].to_numpy(), "value_tag": tags})
+
+    # ------------------------------------------------------------------ #
+    # RFM segmentation
+    # ------------------------------------------------------------------ #
+    def rfm_segmentation(self, rfm_df):
+        """Score R, F, M into tiers 1-3 (3 = best) and assign one of 8 segments."""
+        out = rfm_df.copy()
+        th = self.rfm_thresholds
+
+        rec = out["recency"].to_numpy(dtype=float)
+        freq = out["frequency"].to_numpy(dtype=float)
+        mon = out["monetary"].to_numpy(dtype=float)
+
+        r_score = np.where(rec <= th["recency"]["high"], 3,
+                           np.where(rec <= th["recency"]["mid"], 2, 1)).astype(int)
+        f_score = np.where(freq >= th["frequency"]["high"], 3,
+                           np.where(freq >= th["frequency"]["mid"], 2, 1)).astype(int)
+        m_score = np.where(mon >= th["monetary"]["high"], 3,
+                           np.where(mon >= th["monetary"]["mid"], 2, 1)).astype(int)
+
+        out["R_score"] = r_score
+        out["F_score"] = f_score
+        out["M_score"] = m_score
+        out["segment"] = [
+            SEGMENT_BY_FLAGS[(bool(r == 3), bool(f == 3), bool(m == 3))]
+            for r, f, m in zip(r_score, f_score, m_score)
+        ]
+        return out
+
+    # ------------------------------------------------------------------ #
+    # Whole pipeline
+    # ------------------------------------------------------------------ #
+    def process_all(self):
+        """Run the complete pipeline; returns one row per transaction."""
+        self._require_loaded()
+        df = self.data_integration()
+        base_columns = list(df.columns)
+        output_columns = base_columns + [c for c in OUTPUT_EXTRA_COLUMNS if c not in base_columns]
+
+        if df.empty:
+            return pd.DataFrame(columns=output_columns)
+
+        rfm_input = df[["store_id", "trans_date", "amount"]]
+        rfm = self.calculate_rfm_metrics(rfm_input)
+        decomp = self.time_series_decomposition(rfm_input)
+        tags = self.generate_value_tags(rfm, decomp)
+        segmented = self.rfm_segmentation(rfm)
+
+        seg_cols = segmented[["store_id", "recency", "frequency", "monetary"] + SEGMENT_COLUMNS]
+        result = df.merge(seg_cols, on="store_id", how="left")
+        result = result.merge(tags, on="store_id", how="left")
+
+        dates = result["trans_date"].dt.strftime("%Y-%m-%d")
+        result["detail_link"] = [
+            f"{DETAIL_LINK_BASE}?store_id={s}&biz_id={b}&trans_date={d}"
+            for s, b, d in zip(result["store_id"], result["biz_id"], dates)
+        ]
+        result["trans_date"] = pd.to_datetime(result["trans_date"])
+        result = result.sort_values(["biz_id", "trans_date"], kind="mergesort").reset_index(drop=True)
+        return result
+</file>
+<file path="src/display.py">
+"""Command-line display and interactive filtering of processed store analytics."""
+
+import pandas as pd
+
+
+DISPLAY_COLUMNS = [
+    "biz_id",
+    "trans_date",
+    "store_id",
+    "brand_name",
+    "org_path",
+    "private_domain_type",
+    "segment",
+    "monetary",
+    "value_tag",
+    "detail_link",
+]
+DISPLAY_HEADERS = {
+    "biz_id": "biz_id",
+    "trans_date": "trans_date",
+    "store_id": "store_id",
+    "brand_name": "brand_name",
+    "org_path": "org_path",
+    "private_domain_type": "private_domain_type",
+    "segment": "rfm_segment",
+    "monetary": "avg_monthly_amount",
+    "value_tag": "value_tag",
+    "detail_link": "Data Detail Link",
+}
+REQUIRED_COLUMNS = ["store_id", "trans_date", "biz_id", "segment", "monetary", "value_tag", "detail_link"]
+SEGMENT_NAMES = [
+    "High-Value Customer",
+    "Important Retention Customer",
+    "Important Development Customer",
+    "Important Recovery Customer",
+    "General Value Customer",
+    "General Retained Customer",
+    "General Development Customer",
+    "General New Customer",
+]
+
+HELP_TEXT = """Commands:
+  show                          show all records (clears filters)
+  segments                      list RFM segment types with indexes
+  stats                         store-count and amount-contribution proportions per segment
+  segment <name|index>          filter by RFM segment type (e.g. "High-Value Customer")
+  dates <YYYY-MM-DD> <YYYY-MM-DD>  filter by transaction date range
+  reset                         clear all filters
+  help                          show this help
+  quit                          exit"""
+
+
+class DataDisplay:
+    """Renders processed data as a table and supports interactive filtering."""
+
+    def __init__(self):
+        self.data = None
+        self.segment_filter = None
+        self.start_date = None
+        self.end_date = None
+
+    # ------------------------------------------------------------------ #
+    # Loading and rendering
+    # ------------------------------------------------------------------ #
+    def load_processed_data(self, df):
+        if df is None:
+            raise ValueError("processed data is None")
+        missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+        if missing:
+            raise ValueError(f"processed data is missing columns: {missing}")
+        data = df.copy()
+        data["trans_date"] = pd.to_datetime(data["trans_date"])
+        self.data = data
+        self.segment_filter = None
+        self.start_date = None
+        self.end_date = None
+        self._render(self._apply_filters(), title="High-value store transactions")
+
+    def _apply_filters(self):
+        if self.data is None:
+            return pd.DataFrame()
+        view = self.data
+        if self.segment_filter is not None:
+            view = view[view["segment"] == self.segment_filter]
+        if self.start_date is not None:
+            view = view[view["trans_date"] >= self.start_date]
+        if self.end_date is not None:
+            view = view[view["trans_date"] <= self.end_date]
+        return view
+
+    def _format_table(self, df):
+        if df is None or df.empty:
+            return "(no records)"
+        cols = [c for c in DISPLAY_COLUMNS if c in df.columns]
+        view = df.sort_values(["biz_id", "trans_date"], kind="mergesort").copy()
+        view["trans_date"] = view["trans_date"].dt.strftime("%Y-%m-%d")
+        view["monetary"] = pd.to_numeric(view["monetary"], errors="coerce").round(2)
+        view = view[cols].rename(columns=DISPLAY_HEADERS)
+        return view.to_string(index=False)
+
+    def _render(self, df, title=""):
+        filters = []
+        if self.segment_filter is not None:
+            filters.append(f"segment={self.segment_filter}")
+        if self.start_date is not None or self.end_date is not None:
+            start = self.start_date.strftime("%Y-%m-%d") if self.start_date is not None else "*"
+            end = self.end_date.strftime("%Y-%m-%d") if self.end_date is not None else "*"
+            filters.append(f"dates={start}..{end}")
+        filter_text = ", ".join(filters) if filters else "none"
+        print()
+        print(f"== {title} | filters: {filter_text} | rows: {len(df)} ==")
+        print(self._format_table(df))
+        print()
+
+    # ------------------------------------------------------------------ #
+    # Filters
+    # ------------------------------------------------------------------ #
+    def available_segments(self):
+        if self.data is None:
+            return list(SEGMENT_NAMES)
+        present = [s for s in SEGMENT_NAMES if s in set(self.data["segment"])]
+        extra = sorted(set(self.data["segment"]) - set(SEGMENT_NAMES))
+        return present + extra
+
+    def _match_segment(self, name):
+        text = str(name).strip()
+        if text.isdigit():
+            idx = int(text) - 1
+            segments = self.available_segments()
+            if 0 <= idx < len(segments):
+                return segments[idx]
+            return None
+        for seg in SEGMENT_NAMES + self.available_segments():
+            if seg.lower() == text.lower():
+                return seg
+        return None
+
+    def filter_by_segment(self, segment):
+        """Filter the displayed records by RFM segment type; returns the filtered rows."""
+        matched = self._match_segment(segment)
+        if matched is None:
+            print(f"Unknown segment: {segment}. Use 'segments' to list valid types.")
+            return self._apply_filters()
+        self.segment_filter = matched
+        view = self._apply_filters()
+        self._render(view, title="Filtered by segment")
+        return view
+
+    def filter_by_date_range(self, start, end):
+        """Filter records by transaction date range (inclusive); returns the filtered rows."""
+        start_ts = pd.to_datetime(start, format="%Y-%m-%d", errors="coerce")
+        end_ts = pd.to_datetime(end, format="%Y-%m-%d", errors="coerce")
+        if pd.isna(start_ts) or pd.isna(end_ts):
+            print("Dates must be in YYYY-MM-DD format.")
+            return self._apply_filters()
+        if start_ts > end_ts:
+            print("Start date must not be later than end date.")
+            return self._apply_filters()
+        self.start_date = start_ts
+        self.end_date = end_ts
+        view = self._apply_filters()
+        self._render(view, title="Filtered by date range")
+        return view
+
+    def reset_filters(self):
+        self.segment_filter = None
+        self.start_date = None
+        self.end_date = None
+        view = self._apply_filters()
+        self._render(view, title="All records")
+        return view
+
+    # ------------------------------------------------------------------ #
+    # Statistics
+    # ------------------------------------------------------------------ #
+    def segment_statistics(self):
+        """Store-count proportion and transaction-amount contribution proportion per segment."""
+        columns = ["segment", "store_count", "store_ratio", "amount_total", "amount_ratio"]
+        if self.data is None or self.data.empty:
+            return pd.DataFrame(columns=columns)
+
+        data = self.data
+        amount_col = "amount" if "amount" in data.columns else "monetary"
+        total_stores = data["store_id"].nunique()
+        total_amount = pd.to_numeric(data[amount_col], errors="coerce").sum()
+
+        rows = []
+        for seg in self.available_segments():
+            seg_rows = data[data["segment"] == seg]
+            store_count = seg_rows["store_id"].nunique()
+            amount_total = pd.to_numeric(seg_rows[amount_col], errors="coerce").sum()
+            rows.append(
+                {
+                    "segment": seg,
+                    "store_count": int(store_count),
+                    "store_ratio": round(store_count / total_stores, 4) if total_stores else 0.0,
+                    "amount_total": round(float(amount_total), 2),
+                    "amount_ratio": round(float(amount_total / total_amount), 4) if total_amount else 0.0,
+                }
+            )
+        return pd.DataFrame(rows, columns=columns)
+
+    def _print_segments(self):
+        print("RFM segment types:")
+        for i, seg in enumerate(self.available_segments(), start=1):
+            print(f"  {i}. {seg}")
+        print()
+
+    def _print_stats(self):
+        stats = self.segment_statistics()
+        print()
+        print("== Segment statistics ==")
+        if stats.empty:
+            print("(no records)")
+        else:
+            print(stats.to_string(index=False))
+        print()
+
+    # ------------------------------------------------------------------ #
+    # Interactive session
+    # ------------------------------------------------------------------ #
+    def interactive_session(self, input_func=input):
+        print(HELP_TEXT)
+        while True:
+            try:
+                raw = input_func("filter> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if raw is None:
+                break
+            raw = raw.strip()
+            if not raw:
+                continue
+            cmd, _, arg = raw.partition(" ")
+            cmd = cmd.lower()
+            arg = arg.strip()
+
+            if cmd in ("quit", "exit", "q"):
+                break
+            elif cmd == "help":
+                print(HELP_TEXT)
+            elif cmd == "show":
+                self.reset_filters()
+            elif cmd == "reset":
+                self.reset_filters()
+            elif cmd == "segments":
+                self._print_segments()
+            elif cmd == "stats":
+                self._print_stats()
+            elif cmd == "segment":
+                if not arg:
+                    print("Usage: segment <name|index>")
+                else:
+                    self.filter_by_segment(arg)
+            elif cmd == "dates":
+                parts = arg.split()
+                if len(parts) != 2:
+                    print("Usage: dates <YYYY-MM-DD> <YYYY-MM-DD>")
+                else:
+                    self.filter_by_date_range(parts[0], parts[1])
+            else:
+                print(f"Unknown command: {cmd}. Type 'help' for the command list.")
+</file>
+<file path="src/main.py">
+"""Command-line entry point: generate, process, display and query high-value store analytics."""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from data_generator import DataGenerator  # noqa: E402
+from data_processor import DataProcessor  # noqa: E402
+from display import DataDisplay  # noqa: E402
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Retail brand high-value store operations analytics (simulated data)."
+    )
+    parser.add_argument("--stores", type=int, default=10, help="number of simulated stores")
+    parser.add_argument("--sales", type=int, default=100, help="number of simulated sales rows")
+    parser.add_argument("--seed", type=int, default=42, help="random seed for data generation")
+    parser.add_argument(
+        "--no-interactive",
+        action="store_true",
+        help="only print the result table and exit",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    generator = DataGenerator(seed=args.seed)
+    store_df, sales_df, warehouse_df = generator.generate_all_data(args.stores, args.sales)
+
+    processor = DataProcessor()
+    processor.load_data(store_df, sales_df, warehouse_df)
+    processed = processor.process_all()
+
+    display = DataDisplay()
+    display.load_processed_data(processed)
+
+    if not args.no_interactive:
+        display.interactive_session()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</file>

@@ -1,0 +1,160 @@
+"""Lexical and syntactic analysis for PyCombinator.
+
+tokenize() converts a string into a list of tokens. Numeral tokens are
+Python numbers; every other token is a str.
+
+read() tokenizes a string and parses exactly one expression from it.
+"""
+import re
+
+from src.buffer import Buffer
+from src.expr import Literal, Name, CallExpr, LambdaExpr
+
+DELIMITERS = ("(", ")", ",", ":")
+KEYWORDS = ("lambda",)
+
+_NUMERAL_RE = re.compile(r"[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+")
+
+
+def _is_digit(ch):
+    return "0" <= ch <= "9"
+
+
+def _is_letter(ch):
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z")
+
+
+def _is_word_char(ch):
+    return _is_digit(ch) or _is_letter(ch) or ch == "_"
+
+
+def tokenize(s):
+    """Convert a source string into a list of tokens.
+
+    Numerals become int or float; all other tokens remain str.
+    Raises SyntaxError for characters that are not tokens and for
+    malformed numerals.
+    """
+    tokens = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace():
+            i += 1
+        elif ch in DELIMITERS:
+            tokens.append(ch)
+            i += 1
+        elif _is_digit(ch) or (ch == "." and i + 1 < n and _is_digit(s[i + 1])):
+            j = i
+            while j < n and (_is_word_char(s[j]) or s[j] == "."):
+                j += 1
+            text = s[i:j]
+            if not _NUMERAL_RE.fullmatch(text):
+                raise SyntaxError(f"'{text}' is not a numeral")
+            tokens.append(float(text) if "." in text else int(text))
+            i = j
+        elif _is_letter(ch) or ch == "_":
+            j = i
+            while j < n and _is_word_char(s[j]):
+                j += 1
+            tokens.append(s[i:j])
+            i = j
+        else:
+            raise SyntaxError(f"'{ch}' is not a token")
+    return tokens
+
+
+def next_token(src):
+    """Consume and return the next token from the Buffer src.
+
+    Raises SyntaxError("Incomplete expression") if no tokens remain.
+    """
+    return src.pop()
+
+
+def _is_numeral(token):
+    return isinstance(token, (int, float)) and not isinstance(token, bool)
+
+
+def _is_name(token):
+    return (isinstance(token, str)
+            and token not in DELIMITERS
+            and token not in KEYWORDS)
+
+
+def _expect(src, expected):
+    token = next_token(src)
+    if token != expected:
+        raise SyntaxError(f"Expected '{expected}' but got '{token}'")
+
+
+def _read_operands(src):
+    """Read call operands after an opening parenthesis has been consumed."""
+    operands = []
+    if src.current() == ")":
+        next_token(src)
+        return operands
+    while True:
+        operands.append(read_expr(src))
+        token = next_token(src)
+        if token == ")":
+            return operands
+        if token != ",":
+            raise SyntaxError(f"Expected ',' or ')' but got '{token}'")
+
+
+def _read_lambda(src):
+    """Read a lambda expression after the 'lambda' keyword has been consumed."""
+    params = []
+    token = next_token(src)
+    if token != ":":
+        while True:
+            if not _is_name(token):
+                raise SyntaxError(f"'{token}' is not a valid parameter name")
+            if token in params:
+                raise SyntaxError(f"Duplicate parameter '{token}'")
+            params.append(token)
+            token = next_token(src)
+            if token == ":":
+                break
+            if token != ",":
+                raise SyntaxError(
+                    f"Expected ',' or ':' in lambda parameters but got '{token}'")
+            token = next_token(src)
+    body = read_expr(src)
+    return LambdaExpr(params, body)
+
+
+def read_expr(src):
+    """Parse one expression from the Buffer src."""
+    token = next_token(src)
+    if _is_numeral(token):
+        expr = Literal(token)
+    elif token == "(":
+        expr = read_expr(src)
+        _expect(src, ")")
+    elif token == "lambda":
+        return _read_lambda(src)
+    elif _is_name(token):
+        expr = Name(token)
+    else:
+        raise SyntaxError(f"Unexpected token '{token}'")
+
+    # Postfix call expressions: primary(args...)(args...)...
+    while src.current() == "(":
+        next_token(src)
+        operands = _read_operands(src)
+        expr = CallExpr(expr, operands)
+    return expr
+
+
+def read(s):
+    """Tokenize the string s and parse exactly one expression from it."""
+    src = Buffer(tokenize(s))
+    if not src.more():
+        raise SyntaxError("Incomplete expression")
+    expr = read_expr(src)
+    if src.more():
+        raise SyntaxError(f"Unexpected token '{src.current()}' after expression")
+    return expr

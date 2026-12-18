@@ -1,0 +1,90 @@
+"""Maze validation: format checks, boundary checks and connectivity checks."""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from config import PATH, WALL
+from utils.grid import (
+    bfs_distances,
+    coerce_maze,
+    count_components,
+    in_bounds,
+    normalize_point,
+)
+
+
+def _result(valid: bool, errors: List[str], shape: Optional[tuple]) -> Dict[str, Any]:
+    """Build the validation result dictionary."""
+    message = "maze is valid" if valid else "; ".join(errors)
+    return {
+        "valid": valid,
+        "errors": errors,
+        "message": message,
+        "shape": shape,
+    }
+
+
+class MazeValidator:
+    """Validates maze matrices and optional start/end coordinates."""
+
+    def validate(self, maze_matrix: Any, start_point: Any = None,
+                 end_point: Any = None) -> Dict[str, Any]:
+        """Validate a maze.
+
+        Checks performed:
+          - matrix is not None, not empty, 2-dimensional and numeric
+          - values are only 0 (path) or 1 (wall)
+          - optional start/end are [row, col] integers, inside bounds and open
+          - all open cells form a single connected region
+          - start and end are connected (when both are given)
+
+        Returns:
+            dict with keys: valid (bool), errors (list[str]), message (str), shape.
+        """
+        maze, err = coerce_maze(maze_matrix)
+        if err is not None:
+            return _result(False, [err], None)
+
+        errors: List[str] = []
+        rows, cols = maze.shape
+        start: Optional[List[int]] = None
+        end: Optional[List[int]] = None
+
+        for label, point in (("start_point", start_point), ("end_point", end_point)):
+            if point is None:
+                continue
+            try:
+                parsed = normalize_point(point, label)
+            except (TypeError, ValueError) as exc:
+                errors.append(str(exc))
+                continue
+            if not in_bounds(parsed, maze.shape):
+                errors.append(
+                    f"{label} {parsed} is out of bounds for maze shape {rows}x{cols}"
+                )
+                continue
+            if maze[parsed[0], parsed[1]] == WALL:
+                errors.append(f"{label} {parsed} is a wall cell")
+                continue
+            if label == "start_point":
+                start = parsed
+            else:
+                end = parsed
+
+        open_cells = int(np.count_nonzero(maze == PATH))
+        if open_cells == 0:
+            errors.append("maze contains no open path cells")
+        else:
+            components = count_components(maze)
+            if components > 1:
+                errors.append(
+                    f"maze is disconnected: found {components} separate open regions"
+                )
+            if start is not None and end is not None:
+                reachable = bfs_distances(maze, (start[0], start[1]))
+                if (end[0], end[1]) not in reachable:
+                    errors.append("no path exists between start_point and end_point")
+
+        return _result(not errors, errors, (rows, cols))

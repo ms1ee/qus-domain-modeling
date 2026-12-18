@@ -1,0 +1,1295 @@
+<file path="src/distributed_fs/__init__.py">
+"""Simplified distributed file system package (client - proxy - storage)."""
+</file>
+
+<file path="src/distributed_fs/config.py">
+"""Paths, default configuration and low-level file helpers.
+
+All system directories live under src/ (the parent of this package), so the
+program behaves the same regardless of the current working directory.
+"""
+
+import copy
+import json
+import os
+import time
+
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DIR = os.path.dirname(PACKAGE_DIR)  # the src/ directory
+
+CONFIG_DIR = os.path.join(BASE_DIR, "config")
+CLIENTS_DIR = os.path.join(BASE_DIR, "clients")
+SERVERS_DIR = os.path.join(BASE_DIR, "servers")
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
+TEMP_DIR = os.path.join(BASE_DIR, "temp")
+
+USERS_FILE = os.path.join(CONFIG_DIR, "users.json")
+SYSTEM_CONFIG_FILE = os.path.join(CONFIG_DIR, "system.json")
+PERMISSIONS_FILE = os.path.join(CONFIG_DIR, "permissions.json")
+SESSIONS_FILE = os.path.join(TEMP_DIR, "sessions.json")
+METADATA_FILE = os.path.join(SERVERS_DIR, "metadata.json")
+SYSTEM_LOG_FILE = os.path.join(LOGS_DIR, "system.log")
+OPERATIONS_LOG_FILE = os.path.join(LOGS_DIR, "operations.log")
+
+DEFAULT_USERS = {
+    "user1": {"password": "password123"},
+    "user2": {"password": "password234"},
+    "user3": {"password": "password345"},
+}
+
+DEFAULT_SYSTEM_CONFIG = {
+    "storage_servers": ["server1", "server2"],
+    "max_clients": 3,
+    "cache_size": 5,
+    "operation_timeout": 60,
+    "max_file_size": 500 * 1024,
+}
+
+
+def now_text():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _replace_with_retry(tmp_path, path):
+    for attempt in range(5):
+        try:
+            os.replace(tmp_path, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+
+def write_bytes(path, data):
+    """Atomically write bytes to path, creating parent directories."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    with open(tmp_path, "wb") as handle:
+        handle.write(data)
+    _replace_with_retry(tmp_path, path)
+
+
+def write_json(path, data):
+    payload = json.dumps(data, indent=2, sort_keys=True).encode("utf-8")
+    write_bytes(path, payload)
+
+
+def read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return copy.deepcopy(default)
+
+
+def load_users():
+    users = read_json(USERS_FILE, DEFAULT_USERS)
+    if not isinstance(users, dict):
+        return copy.deepcopy(DEFAULT_USERS)
+    return users
+
+
+def load_system_config():
+    cfg = copy.deepcopy(DEFAULT_SYSTEM_CONFIG)
+    stored = read_json(SYSTEM_CONFIG_FILE, {})
+    if isinstance(stored, dict):
+        cfg.update(stored)
+    return cfg
+
+
+def ensure_directories():
+    """Create all system directories and default configuration files."""
+    for directory in (CONFIG_DIR, CLIENTS_DIR, SERVERS_DIR, LOGS_DIR, TEMP_DIR):
+        os.makedirs(directory, exist_ok=True)
+    if not os.path.isfile(USERS_FILE):
+        write_json(USERS_FILE, DEFAULT_USERS)
+    if not os.path.isfile(SYSTEM_CONFIG_FILE):
+        write_json(SYSTEM_CONFIG_FILE, DEFAULT_SYSTEM_CONFIG)
+    if not os.path.isfile(PERMISSIONS_FILE):
+        write_json(PERMISSIONS_FILE, {})
+    for server in load_system_config()["storage_servers"]:
+        os.makedirs(os.path.join(SERVERS_DIR, str(server)), exist_ok=True)
+</file>
+
+<file path="src/distributed_fs/errors.py">
+"""Error types shared by all layers. Messages are user-facing."""
+
+
+class FSError(Exception):
+    """Base error for file system operations."""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
+class PermissionDenied(FSError):
+    """Raised when the current user lacks permission for an operation."""
+
+    def __init__(self, message="Permission denied."):
+        super().__init__(message)
+
+
+class FileBusyError(FSError):
+    """Raised when a resource is locked by another process."""
+
+    def __init__(self, message="File is being written by another process. Please retry later."):
+        super().__init__(message)
+</file>
+
+<file path="src/distributed_fs/logger.py">
+"""Operation logging to logs/system.log and logs/operations.log."""
+
+import os
+import threading
+
+from distributed_fs import config
+from distributed_fs.errors import FSError  # noqa: F401  (re-export convenience not used)
+
+_log_lock = threading.Lock()
+
+
+def log(user, operation, target, result, detail=""):
+    """Append one log entry: time, user, operation, target, result, detail."""
+    parts = [
+        config.now_text(),
+        f"user={user or '-'}",
+        f"op={operation}",
+        f"target={target or '-'}",
+        f"result={result}",
+    ]
+    if detail:
+        parts.append(detail)
+    line = " | ".join(parts) + "\n"
+    try:
+        os.makedirs(config.LOGS_DIR, exist_ok=True)
+        with _log_lock:
+            with open(config.SYSTEM_LOG_FILE, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            with open(config.OPERATIONS_LOG_FILE, "a", encoding="utf-8") as handle:
+                handle.write(line)
+    except OSError:
+        pass
+</file>
+
+<file path="src/distributed_fs/file_lock.py">
+"""Lock files and operation-queue records kept in the temp/ directory."""
+
+import os
+import time
+
+from distributed_fs import config
+from distributed_fs.errors import FileBusyError
+
+DEFAULT_BUSY_MESSAGE = "File is being written by another process. Please retry later."
+
+
+class FileLock:
+    """Cross-process exclusive lock based on O_EXCL lock files.
+
+    A lock older than the operation timeout is considered stale and removed.
+    """
+
+    def __init__(self, resource, wait=0.0, busy_message=None, timeout=None):
+        self.resource = resource
+        self.wait = float(wait)
+        self.busy_message = busy_message or DEFAULT_BUSY_MESSAGE
+        if timeout is None:
+            timeout = config.load_system_config().get("operation_timeout", 60)
+        self.timeout = float(timeout)
+        self.path = os.path.join(config.TEMP_DIR, f"{resource}.lock")
+        self._fd = None
+
+    def _is_stale(self):
+        try:
+            return time.time() - os.path.getmtime(self.path) > self.timeout
+        except OSError:
+            return False
+
+    def _remove_quietly(self):
+        try:
+            os.remove(self.path)
+        except OSError:
+            pass
+
+    def acquire(self):
+        os.makedirs(config.TEMP_DIR, exist_ok=True)
+        deadline = time.monotonic() + self.wait
+        stale_checked = False
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                if not stale_checked and self._is_stale():
+                    stale_checked = True
+                    self._remove_quietly()
+                    continue
+                if time.monotonic() >= deadline:
+                    raise FileBusyError(self.busy_message)
+                time.sleep(0.05)
+                continue
+            os.write(fd, f"{os.getpid()} {time.time()}".encode("utf-8"))
+            self._fd = fd
+            return self
+
+    def release(self):
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+            self._remove_quietly()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+def record_queue_entry(resource, client_id, operation, username):
+    """Record a write-type request in temp/queue_<resource>.queue (kept after completion)."""
+    path = os.path.join(config.TEMP_DIR, f"queue_{resource}.queue")
+    entries = config.read_json(path, [])
+    if not isinstance(entries, list):
+        entries = []
+    entries.append({
+        "client_id": client_id,
+        "username": username,
+        "operation": operation,
+        "timestamp": time.time(),
+        "time": config.now_text(),
+    })
+    config.write_json(path, entries[-100:])
+</file>
+
+<file path="src/distributed_fs/permissions.py">
+"""File permission storage and access rules.
+
+Levels stored per file identifier ({owner}_{name}):
+  full      - shared: read, write and delete for everyone
+  writable  - read and write for everyone, no delete
+  readonly  - read only for everyone
+  private   - owner only
+The owner always has full access to their own files.
+"""
+
+from distributed_fs import config
+
+LEVEL_ALIASES = {
+    "writable": "writable",
+    "readonly": "readonly",
+    "private": "private",
+    "shared": "full",
+    "full": "full",
+}
+
+DEFAULT_LEVEL = "private"
+
+
+class PermissionManager:
+    def _load(self):
+        data = config.read_json(config.PERMISSIONS_FILE, {})
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, data):
+        config.write_json(config.PERMISSIONS_FILE, data)
+
+    def get_level(self, file_id):
+        return self._load().get(file_id, DEFAULT_LEVEL)
+
+    def set_level(self, file_id, level):
+        data = self._load()
+        data[file_id] = level
+        self._save(data)
+
+    def remove(self, file_id):
+        data = self._load()
+        if file_id in data:
+            del data[file_id]
+            self._save(data)
+
+    @staticmethod
+    def normalize(name):
+        return LEVEL_ALIASES.get(str(name).lower())
+
+    @staticmethod
+    def is_allowed(user, owner, level, action):
+        """action is one of 'read', 'write', 'delete'."""
+        if user == owner:
+            return True
+        if level == "full":
+            return True
+        if level == "writable":
+            return action in ("read", "write")
+        if level == "readonly":
+            return action == "read"
+        return False
+</file>
+
+<file path="src/distributed_fs/session.py">
+"""Session management shared through the temp/sessions.json file."""
+
+import os
+import time
+import uuid
+
+from distributed_fs import config
+from distributed_fs.errors import FSError
+from distributed_fs.file_lock import FileLock
+
+
+class SessionManager:
+    LOCK_NAME = "sessions"
+
+    def __init__(self, max_clients):
+        self.max_clients = int(max_clients)
+
+    def _load(self):
+        data = config.read_json(config.SESSIONS_FILE, {})
+        sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
+        return sessions if isinstance(sessions, dict) else {}
+
+    def _save(self, sessions):
+        config.write_json(config.SESSIONS_FILE, {"sessions": sessions})
+
+    @staticmethod
+    def _pid_alive(pid):
+        if not isinstance(pid, int):
+            return False
+        if os.name == "nt":
+            # Signal probing is unsafe on Windows; assume alive.
+            return True
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _prune(self, sessions):
+        me = os.getpid()
+        for client_id in list(sessions):
+            info = sessions[client_id]
+            pid = info.get("pid") if isinstance(info, dict) else None
+            if pid != me and not self._pid_alive(pid):
+                del sessions[client_id]
+
+    def create(self, username):
+        """Allocate a client slot and return (client_id, session_id)."""
+        with FileLock(self.LOCK_NAME, wait=5.0,
+                      busy_message="Session store is busy. Please retry later."):
+            sessions = self._load()
+            self._prune(sessions)
+            if len(sessions) >= self.max_clients:
+                raise FSError("Maximum number of clients reached.")
+            client_id = None
+            for index in range(1, self.max_clients + 1):
+                candidate = f"client{index}"
+                if candidate not in sessions:
+                    client_id = candidate
+                    break
+            if client_id is None:
+                raise FSError("Maximum number of clients reached.")
+            session_id = uuid.uuid4().hex
+            sessions[client_id] = {
+                "session_id": session_id,
+                "username": username,
+                "status": "online",
+                "pid": os.getpid(),
+                "login_time": config.now_text(),
+            }
+            self._save(sessions)
+        return client_id, session_id
+
+    def get(self, session_id):
+        for client_id, info in self._load().items():
+            if isinstance(info, dict) and info.get("session_id") == session_id:
+                result = dict(info)
+                result["client_id"] = client_id
+                return result
+        return None
+
+    def remove(self, session_id):
+        with FileLock(self.LOCK_NAME, wait=5.0,
+                      busy_message="Session store is busy. Please retry later."):
+            sessions = self._load()
+            for client_id in list(sessions):
+                info = sessions[client_id]
+                if isinstance(info, dict) and info.get("session_id") == session_id:
+                    del sessions[client_id]
+            self._save(sessions)
+
+    def active(self):
+        result = []
+        for client_id, info in sorted(self._load().items()):
+            if isinstance(info, dict):
+                result.append({
+                    "client_id": client_id,
+                    "username": info.get("username", "-"),
+                    "status": info.get("status", "online"),
+                })
+        return result
+</file>
+
+<file path="src/distributed_fs/storage.py">
+"""Storage servers: replicated file storage, health checks and recovery.
+
+Layout:
+  servers/<server>/<owner>/<owner>_<file_name>
+  servers/metadata.json   (owner, name, size, checksum, timestamps)
+
+The two configured storage servers each hold one replica of every file,
+so every file has two copies. Writes go to every online server synchronously.
+A replica that is missing, corrupted or on an unavailable server is rebuilt
+from a healthy copy.
+"""
+
+import hashlib
+import os
+
+from distributed_fs import config, logger
+from distributed_fs.errors import FSError
+
+
+class StorageCluster:
+    def __init__(self, server_names):
+        self.servers = [str(name) for name in server_names]
+
+    @staticmethod
+    def sha256(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def server_dir(self, server):
+        return os.path.join(config.SERVERS_DIR, server)
+
+    def replica_path(self, server, owner, file_id):
+        return os.path.join(config.SERVERS_DIR, server, owner, file_id)
+
+    def is_online(self, server):
+        path = self.server_dir(server)
+        return os.path.isdir(path) and os.access(path, os.R_OK | os.W_OK)
+
+    def health(self):
+        return {server: ("ONLINE" if self.is_online(server) else "OFFLINE")
+                for server in self.servers}
+
+    def locations(self, file_id, owner):
+        if not owner:
+            return []
+        return [server for server in self.servers
+                if os.path.isfile(self.replica_path(server, owner, file_id))]
+
+    # ----- metadata -----
+
+    def load_metadata(self):
+        data = config.read_json(config.METADATA_FILE, {})
+        return data if isinstance(data, dict) else {}
+
+    def save_metadata(self, metadata):
+        config.write_json(config.METADATA_FILE, metadata)
+
+    # ----- replica operations -----
+
+    def write_content(self, owner, file_id, data):
+        """Synchronously write data to every online server. Returns written servers."""
+        written = []
+        for server in self.servers:
+            if not self.is_online(server):
+                continue
+            config.write_bytes(self.replica_path(server, owner, file_id), data)
+            written.append(server)
+        if not written:
+            raise FSError("No storage server is available.")
+        return written
+
+    def _inspect(self, server, owner, file_id, checksum):
+        if not self.is_online(server):
+            return "UNAVAILABLE", None
+        path = self.replica_path(server, owner, file_id)
+        if not os.path.isfile(path):
+            return "MISSING", None
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return "MISSING", None
+        if checksum is not None and self.sha256(data) != checksum:
+            return "CORRUPTED", None
+        return "OK", data
+
+    def scan(self, file_id, meta):
+        """Return (good_bytes_or_None, {server: status})."""
+        owner = meta["owner"]
+        checksum = meta.get("checksum")
+        statuses = {}
+        good = None
+        for server in self.servers:
+            status, data = self._inspect(server, owner, file_id, checksum)
+            statuses[server] = status
+            if status == "OK" and good is None:
+                good = data
+        return good, statuses
+
+    def repair(self, file_id, meta, data, statuses):
+        """Rebuild every non-OK replica from good data. Returns repaired servers."""
+        repaired = []
+        for server, status in statuses.items():
+            if status == "OK":
+                continue
+            config.write_bytes(self.replica_path(server, meta["owner"], file_id), data)
+            repaired.append(server)
+            logger.log("system", "RECOVER_REPLICA", file_id, "SUCCESS",
+                       f"server={server} previous_status={status}")
+        return repaired
+
+    def read_content(self, file_id, meta):
+        good, statuses = self.scan(file_id, meta)
+        if good is None:
+            raise FSError("No healthy replica is available for this file.")
+        if any(status != "OK" for status in statuses.values()):
+            self.repair(file_id, meta, good, statuses)
+        return good
+
+    def check_file(self, file_id, meta):
+        """Integrity check with automatic recovery. Returns consistency report."""
+        good, statuses = self.scan(file_id, meta)
+        if good is None:
+            return {"consistent": False, "replicas": statuses}
+        repaired = []
+        if any(status != "OK" for status in statuses.values()):
+            repaired = self.repair(file_id, meta, good, statuses)
+        final = {}
+        for server, status in statuses.items():
+            final[server] = "RECOVERED" if server in repaired else status
+        consistent = all(value in ("OK", "RECOVERED") for value in final.values())
+        return {"consistent": consistent, "replicas": final}
+
+    def remove_replicas(self, owner, file_id):
+        for server in self.servers:
+            path = self.replica_path(server, owner, file_id)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+</file>
+
+<file path="src/distributed_fs/proxy.py">
+"""Proxy server: the single entry point used by clients.
+
+It authenticates users, manages sessions, checks permissions, coordinates
+locks and queue records, and forwards file operations to the storage cluster.
+"""
+
+import os
+import re
+import shutil
+import threading
+
+from distributed_fs import config, logger
+from distributed_fs.errors import FSError, PermissionDenied
+from distributed_fs.file_lock import FileLock, record_queue_entry
+from distributed_fs.permissions import PermissionManager
+from distributed_fs.session import SessionManager
+from distributed_fs.storage import StorageCluster
+
+FILE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$")
+
+
+class Proxy:
+    def __init__(self):
+        config.ensure_directories()
+        self.system_config = config.load_system_config()
+        self.max_file_size = int(self.system_config.get(
+            "max_file_size", config.DEFAULT_SYSTEM_CONFIG["max_file_size"]))
+        self.sessions = SessionManager(int(self.system_config["max_clients"]))
+        self.permissions = PermissionManager()
+        self.storage = StorageCluster(self.system_config["storage_servers"])
+        self._lock = threading.RLock()
+
+    # ----- helpers -----
+
+    def _require_session(self, session_id):
+        info = self.sessions.get(session_id) if session_id else None
+        if info is None:
+            raise FSError("Not logged in. Please login first.")
+        return info
+
+    @staticmethod
+    def _validate_name(file_name):
+        if not FILE_NAME_PATTERN.match(file_name or ""):
+            raise FSError("Invalid file name. Use letters, digits, '.', '_' or '-'.")
+
+    def _resolve(self, user, file_name):
+        """Return (file_id, metadata): current user's file first, else another user's."""
+        meta = self.storage.load_metadata()
+        own_id = f"{user}_{file_name}"
+        if own_id in meta:
+            return own_id, meta[own_id]
+        for file_id in sorted(meta):
+            entry = meta[file_id]
+            if entry.get("name") == file_name:
+                return file_id, entry
+        raise FSError("File not found.")
+
+    def _permitted(self, user, file_id, meta, action):
+        level = self.permissions.get_level(file_id)
+        allowed = PermissionManager.is_allowed(user, meta["owner"], level, action)
+        logger.log(user, "PERMISSION_CHECK", file_id, "GRANTED" if allowed else "DENIED",
+                   f"operation={action.upper()} permission={level}")
+        return allowed
+
+    def _check_permission(self, user, file_id, meta, action):
+        if not self._permitted(user, file_id, meta, action):
+            raise PermissionDenied("Permission denied.")
+
+    def _update_metadata(self, mutate):
+        with FileLock("metadata", wait=5.0,
+                      busy_message="Metadata is busy. Please retry later."):
+            meta = self.storage.load_metadata()
+            result = mutate(meta)
+            self.storage.save_metadata(meta)
+            return result
+
+    # ----- authentication and sessions -----
+
+    def login(self, username, password):
+        """Authenticate and create a session. Returns the session id."""
+        with self._lock:
+            users = config.load_users()
+            info = users.get(username)
+            if not isinstance(info, dict) or info.get("password") != password:
+                logger.log(username, "LOGIN_FAILED", None, "FAILURE", "invalid username or password")
+                raise FSError("Invalid username or password.")
+            try:
+                client_id, session_id = self.sessions.create(username)
+            except FSError as exc:
+                logger.log(username, "LOGIN_FAILED", None, "FAILURE", exc.message)
+                raise
+            logger.log(username, "LOGIN_SUCCESS", client_id, "SUCCESS", f"session={session_id}")
+            return session_id
+
+    def logout(self, session_id):
+        with self._lock:
+            info = self._require_session(session_id)
+            self.sessions.remove(session_id)
+            logger.log(info["username"], "LOGOUT", info["client_id"], "SUCCESS")
+            return info["username"]
+
+    # ----- file operations -----
+
+    def create_file(self, session_id, file_name, permission):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            self._validate_name(file_name)
+            level = PermissionManager.normalize(permission)
+            if level is None:
+                raise FSError("Invalid permission. Use writable, readonly, private or shared.")
+            file_id = f"{user}_{file_name}"
+            if file_id in self.storage.load_metadata():
+                raise FSError("File already exists.")
+            with FileLock(file_id, wait=0.0):
+                data = b""
+                self.storage.write_content(user, file_id, data)
+
+                def add_entry(meta):
+                    meta[file_id] = {
+                        "owner": user,
+                        "name": file_name,
+                        "size": 0,
+                        "checksum": StorageCluster.sha256(data),
+                        "created": config.now_text(),
+                        "modified": config.now_text(),
+                    }
+
+                self._update_metadata(add_entry)
+                self.permissions.set_level(file_id, level)
+            record_queue_entry(file_id, info["client_id"], "CREATE_FILE", user)
+            logger.log(user, "CREATE_FILE", file_id, "SUCCESS", f"permission={level}")
+
+    def read_file(self, session_id, file_name):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            file_id, meta = self._resolve(user, file_name)
+            self._check_permission(user, file_id, meta, "read")
+            data = self.storage.read_content(file_id, meta)
+            logger.log(user, "READ_FILE", file_id, "SUCCESS", f"size={len(data)}")
+            return data.decode("utf-8", errors="replace")
+
+    def write_file(self, session_id, file_name, content):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            if not isinstance(content, str):
+                content = str(content)
+            data = content.encode("utf-8")
+            if len(data) > self.max_file_size:
+                raise FSError("File exceeds the 500KB size limit.")
+            file_id, meta = self._resolve(user, file_name)
+            self._check_permission(user, file_id, meta, "write")
+            with FileLock(file_id, wait=0.0):
+                self.storage.write_content(meta["owner"], file_id, data)
+                checksum = StorageCluster.sha256(data)
+
+                def update_entry(all_meta):
+                    if file_id not in all_meta:
+                        raise FSError("File not found.")
+                    all_meta[file_id]["size"] = len(data)
+                    all_meta[file_id]["checksum"] = checksum
+                    all_meta[file_id]["modified"] = config.now_text()
+
+                self._update_metadata(update_entry)
+            record_queue_entry(file_id, info["client_id"], "WRITE_FILE", user)
+            logger.log(user, "WRITE_FILE", file_id, "SUCCESS", f"size={len(data)}")
+
+    def delete_file(self, session_id, file_name):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            file_id, meta = self._resolve(user, file_name)
+            self._check_permission(user, file_id, meta, "delete")
+            with FileLock(file_id, wait=0.0):
+                self.storage.remove_replicas(meta["owner"], file_id)
+
+                def drop_entry(all_meta):
+                    all_meta.pop(file_id, None)
+
+                self._update_metadata(drop_entry)
+                self.permissions.remove(file_id)
+            record_queue_entry(file_id, info["client_id"], "DELETE_FILE", user)
+            logger.log(user, "DELETE_FILE", file_id, "SUCCESS")
+
+    def search_files(self, session_id, keyword):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            needle = str(keyword).lower()
+            meta = self.storage.load_metadata()
+            results = []
+            for file_id in sorted(meta):
+                entry = meta[file_id]
+                if needle not in str(entry.get("name", "")).lower():
+                    continue
+                if not self._permitted(user, file_id, entry, "read"):
+                    continue
+                results.append({
+                    "file_id": file_id,
+                    "name": entry.get("name"),
+                    "owner": entry.get("owner"),
+                    "locations": self.storage.locations(file_id, entry.get("owner")),
+                })
+            logger.log(user, "SEARCH_FILES", keyword, "SUCCESS", f"matches={len(results)}")
+            return results
+
+    def list_files(self, session_id, owner=None):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            target = owner or user
+            meta = self.storage.load_metadata()
+            results = []
+            for file_id in sorted(meta):
+                entry = meta[file_id]
+                if entry.get("owner") != target:
+                    continue
+                if not self._permitted(user, file_id, entry, "read"):
+                    continue
+                results.append({
+                    "file_id": file_id,
+                    "name": entry.get("name"),
+                    "owner": entry.get("owner"),
+                    "permission": self.permissions.get_level(file_id),
+                    "size": entry.get("size", 0),
+                    "locations": self.storage.locations(file_id, entry.get("owner")),
+                })
+            logger.log(user, "LIST_FILES", target, "SUCCESS", f"files={len(results)}")
+            return results
+
+    def integrity_check(self, session_id):
+        with self._lock:
+            info = self._require_session(session_id)
+            user = info["username"]
+            meta = self.storage.load_metadata()
+            report = []
+            for file_id in sorted(meta):
+                entry = meta[file_id]
+                outcome = self.storage.check_file(file_id, entry)
+                report.append({
+                    "file_id": file_id,
+                    "name": entry.get("name"),
+                    "owner": entry.get("owner"),
+                    "consistent": outcome["consistent"],
+                    "replicas": outcome["replicas"],
+                })
+                logger.log(user, "INTEGRITY_CHECK", file_id,
+                           "CONSISTENT" if outcome["consistent"] else "INCONSISTENT")
+            logger.log(user, "INTEGRITY_CHECK", "*", "COMPLETE", f"files={len(report)}")
+            return report
+
+    # ----- system management -----
+
+    def system_status(self):
+        with self._lock:
+            meta = self.storage.load_metadata()
+            files = {}
+            for file_id in sorted(meta):
+                entry = meta[file_id]
+                files[file_id] = self.storage.locations(file_id, entry.get("owner"))
+            return {
+                "sessions": self.sessions.active(),
+                "max_clients": self.sessions.max_clients,
+                "servers": self.storage.health(),
+                "files": files,
+            }
+
+    def config_info(self):
+        return {
+            "storage_servers": len(self.storage.servers),
+            "max_clients": int(self.system_config["max_clients"]),
+            "cache_size": int(self.system_config["cache_size"]),
+            "operation_timeout": int(self.system_config.get("operation_timeout", 60)),
+        }
+
+    def init_system(self):
+        with self._lock:
+            config.ensure_directories()
+            logger.log("system", "INIT_SYSTEM", None, "SUCCESS")
+
+    def cleanup_system(self):
+        with self._lock:
+            for directory in (config.SERVERS_DIR, config.CLIENTS_DIR, config.LOGS_DIR):
+                _clear_directory(directory)
+            config.ensure_directories()
+            logger.log("system", "CLEANUP_SYSTEM", None, "SUCCESS")
+
+
+def _clear_directory(directory):
+    if not os.path.isdir(directory):
+        return
+    for entry in os.listdir(directory):
+        path = os.path.join(directory, entry)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+</file>
+
+<file path="src/distributed_fs/client.py">
+"""Client: a logged-in user's local side with a FIFO file cache."""
+
+import collections
+import os
+import shutil
+
+from distributed_fs import config, logger
+
+
+class Client:
+    def __init__(self, proxy):
+        self.proxy = proxy
+        self.cache_size = int(proxy.system_config["cache_size"])
+        self.session_id = None
+        self.username = None
+        self.cache_dir = os.path.join(config.CLIENTS_DIR, f"client_{os.getpid()}", "cache")
+        self.cache_queue = collections.deque()  # cached file names, oldest first
+
+    # ----- local cache helpers -----
+
+    def _path(self, file_name):
+        return os.path.join(self.cache_dir, file_name)
+
+    def _remove_cached_file(self, file_name):
+        try:
+            os.remove(self._path(file_name))
+        except OSError:
+            pass
+
+    def _forget(self, file_name):
+        if file_name in self.cache_queue:
+            self.cache_queue.remove(file_name)
+        self._remove_cached_file(file_name)
+
+    def _cache_lookup(self, file_name):
+        if file_name not in self.cache_queue:
+            return None
+        try:
+            with open(self._path(file_name), "rb") as handle:
+                return handle.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            self._forget(file_name)
+            return None
+
+    def _cache_store(self, file_name, content):
+        if self.cache_size <= 0:
+            return
+        config.write_bytes(self._path(file_name), content.encode("utf-8"))
+        if file_name not in self.cache_queue:
+            self.cache_queue.append(file_name)
+            while len(self.cache_queue) > self.cache_size:
+                oldest = self.cache_queue.popleft()
+                self._remove_cached_file(oldest)
+                logger.log(self.username, "CACHE_EVICT", oldest, "SUCCESS")
+
+    # ----- file operations -----
+
+    def create_file(self, file_name, permission):
+        return self.proxy.create_file(self.session_id, file_name, permission)
+
+    def read_file(self, file_name):
+        cached = self._cache_lookup(file_name)
+        if cached is not None:
+            logger.log(self.username, "CACHE_HIT", file_name, "HIT")
+            return cached
+        logger.log(self.username, "CACHE_MISS", file_name, "MISS")
+        content = self.proxy.read_file(self.session_id, file_name)
+        self._cache_store(file_name, content)
+        return content
+
+    def write_file(self, file_name, content):
+        self.proxy.write_file(self.session_id, file_name, content)
+        self._cache_store(file_name, content)
+
+    def delete_file(self, file_name):
+        self.proxy.delete_file(self.session_id, file_name)
+        self._forget(file_name)
+
+    def search(self, keyword):
+        needle = keyword.lower()
+        local = [name for name in self.cache_queue if needle in name.lower()]
+        remote = self.proxy.search_files(self.session_id, keyword)
+        return local, remote
+
+    def clear_cache(self):
+        for name in list(self.cache_queue):
+            self._remove_cached_file(name)
+        self.cache_queue.clear()
+        shutil.rmtree(self.cache_dir, ignore_errors=True)
+        logger.log(self.username, "CLEAR_CACHE", None, "SUCCESS")
+
+    def close(self):
+        """Release local resources on disconnect."""
+        self.clear_cache()
+        try:
+            os.rmdir(os.path.dirname(self.cache_dir))
+        except OSError:
+            pass
+        self.session_id = None
+</file>
+
+<file path="src/distributed_fs/main.py">
+"""Command-line entry point.
+
+Run as a script from the task root:
+    python src/distributed_fs/main.py
+Commands are read line by line from stdin until 'exit' or end of input.
+"""
+
+import os
+import re
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SRC = os.path.dirname(_HERE)
+# Remove the package directory from sys.path so its modules cannot shadow
+# standard library modules, then make src/ importable.
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from distributed_fs.client import Client  # noqa: E402
+from distributed_fs.errors import FSError  # noqa: E402
+from distributed_fs.proxy import Proxy  # noqa: E402
+
+HELP_TEXT = """Commands:
+  login <username> <password>
+  logout
+  create <filename> <permission>     permission: writable | readonly | private | shared
+  read <filename>
+  write <filename> "<content>"
+  delete <filename>
+  search <keyword>
+  ls [username]
+  clear-cache
+  integrity
+  status
+  config
+  init
+  cleanup
+  help
+  exit"""
+
+
+class Shell:
+    def __init__(self):
+        self.proxy = Proxy()
+        self.client = None
+        self.handlers = {
+            "login": self.cmd_login,
+            "logout": self.cmd_logout,
+            "create": self.cmd_create,
+            "read": self.cmd_read,
+            "write": self.cmd_write,
+            "delete": self.cmd_delete,
+            "search": self.cmd_search,
+            "ls": self.cmd_ls,
+            "clear-cache": self.cmd_clear_cache,
+            "integrity": self.cmd_integrity,
+            "status": self.cmd_status,
+            "config": self.cmd_config,
+            "init": self.cmd_init,
+            "cleanup": self.cmd_cleanup,
+            "help": self.cmd_help,
+        }
+
+    # ----- helpers -----
+
+    def _require_client(self):
+        if self.client is None:
+            print("Please login first.")
+            return None
+        return self.client
+
+    def _logout_quietly(self):
+        if self.client is None:
+            return
+        try:
+            self.proxy.logout(self.client.session_id)
+        except FSError:
+            pass
+        self.client.close()
+        self.client = None
+
+    # ----- dispatch -----
+
+    def execute(self, line):
+        """Execute one command line. Returns False when the shell should stop."""
+        line = line.strip()
+        if not line:
+            return True
+        parts = line.split(None, 1)
+        command = parts[0].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+        if command in ("exit", "quit"):
+            self._logout_quietly()
+            print("Goodbye.")
+            return False
+        handler = self.handlers.get(command)
+        if handler is None:
+            print(f"Unknown command: {command}. Type 'help' for a list of commands.")
+            return True
+        try:
+            handler(rest)
+        except FSError as exc:
+            print(exc.message)
+        except Exception as exc:  # keep the shell alive on unexpected errors
+            print(f"Error: {exc}")
+        return True
+
+    def run(self, stream):
+        interactive = stream is sys.stdin and sys.stdin.isatty()
+        if interactive:
+            print("Distributed File System. Type 'help' for commands.")
+        while True:
+            if interactive:
+                print("> ", end="", flush=True)
+            line = stream.readline()
+            if line == "":
+                break
+            if not self.execute(line):
+                return
+        self._logout_quietly()
+
+    # ----- commands -----
+
+    def cmd_help(self, rest):
+        print(HELP_TEXT)
+
+    def cmd_login(self, rest):
+        args = rest.split()
+        if len(args) != 2:
+            print("Usage: login <username> <password>")
+            return
+        if self.client is not None:
+            print("Already logged in. Please logout first.")
+            return
+        username, password = args
+        session_id = self.proxy.login(username, password)
+        client = Client(self.proxy)
+        client.session_id = session_id
+        client.username = username
+        self.client = client
+        print("Login successful.")
+
+    def cmd_logout(self, rest):
+        if self.client is None:
+            print("Not logged in.")
+            return
+        self.proxy.logout(self.client.session_id)
+        self.client.close()
+        self.client = None
+        print("Logout successful.")
+
+    def cmd_create(self, rest):
+        args = rest.split()
+        if len(args) != 2:
+            print("Usage: create <filename> <permission>")
+            return
+        client = self._require_client()
+        if client is None:
+            return
+        client.create_file(args[0], args[1])
+        print("File created successfully.")
+
+    def cmd_read(self, rest):
+        args = rest.split()
+        if len(args) != 1:
+            print("Usage: read <filename>")
+            return
+        client = self._require_client()
+        if client is None:
+            return
+        content = client.read_file(args[0])
+        print(f"--- Content of {args[0]} ---")
+        print(content)
+
+    def cmd_write(self, rest):
+        match = re.match(r'^(\S+)\s+(.*)$', rest.strip(), re.DOTALL)
+        if not match:
+            print('Usage: write <filename> "<content>"')
+            return
+        client = self._require_client()
+        if client is None:
+            return
+        file_name = match.group(1)
+        raw = match.group(2).strip()
+        if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+            raw = raw[1:-1]
+        content = raw.replace("\\n", "\n")
+        client.write_file(file_name, content)
+        print("File written successfully.")
+
+    def cmd_delete(self, rest):
+        args = rest.split()
+        if len(args) != 1:
+            print("Usage: delete <filename>")
+            return
+        client = self._require_client()
+        if client is None:
+            return
+        client.delete_file(args[0])
+        print("File deleted successfully.")
+
+    def cmd_search(self, rest):
+        keyword = rest.strip()
+        if not keyword:
+            print("Usage: search <keyword>")
+            return
+        client = self._require_client()
+        if client is None:
+            return
+        local, remote = client.search(keyword)
+        if not local and not remote:
+            print("No files found.")
+            return
+        print(f"Search results for '{keyword}':")
+        for name in local:
+            print(f"  [cache] {name}")
+        for item in remote:
+            locations = ", ".join(item["locations"]) or "none"
+            print(f"  {item['name']} (owner: {item['owner']}) locations: {locations}")
+
+    def cmd_ls(self, rest):
+        client = self._require_client()
+        if client is None:
+            return
+        owner = rest.strip() or None
+        files = self.proxy.list_files(client.session_id, owner)
+        if not files:
+            print("No files found.")
+            return
+        for item in files:
+            locations = ", ".join(item["locations"]) or "none"
+            print(f"{item['name']} | owner={item['owner']} | permission={item['permission']} "
+                  f"| size={item['size']} | locations={locations}")
+
+    def cmd_clear_cache(self, rest):
+        client = self._require_client()
+        if client is None:
+            return
+        client.clear_cache()
+        print("Cache cleared.")
+
+    def cmd_integrity(self, rest):
+        client = self._require_client()
+        if client is None:
+            return
+        report = self.proxy.integrity_check(client.session_id)
+        if not report:
+            print("No files to check.")
+            return
+        consistent_count = 0
+        for item in report:
+            replicas = " ".join(f"{server}={status}" for server, status in item["replicas"].items())
+            state = "CONSISTENT" if item["consistent"] else "INCONSISTENT"
+            if item["consistent"]:
+                consistent_count += 1
+            print(f"{item['file_id']}: {state} | {replicas}")
+        print(f"Integrity check complete: {consistent_count} / {len(report)} files consistent.")
+
+    def cmd_status(self, rest):
+        status = self.proxy.system_status()
+        print(f"Active Sessions: {len(status['sessions'])} / {status['max_clients']}")
+        for session in status["sessions"]:
+            print(f"  {session['client_id']}: {session['username']} ({session['status']})")
+        print("Storage Servers:")
+        for name, state in status["servers"].items():
+            print(f"  {name}: {state}")
+        print("File Distribution:")
+        if not status["files"]:
+            print("  (no files)")
+        for file_id, locations in status["files"].items():
+            print(f"  {file_id}: {', '.join(locations) or 'none'}")
+
+    def cmd_config(self, rest):
+        info = self.proxy.config_info()
+        print("System Configuration:")
+        print(f"  Storage servers: {info['storage_servers']}")
+        print(f"  Maximum clients: {info['max_clients']}")
+        print(f"  Cache capacity limit: {info['cache_size']} files")
+        print(f"  Operation timeout threshold: {info['operation_timeout']} seconds")
+
+    def cmd_init(self, rest):
+        self.proxy.init_system()
+        print("System initialized.")
+
+    def cmd_cleanup(self, rest):
+        if self.client is not None:
+            self.client.clear_cache()
+        self.proxy.cleanup_system()
+        print("System cleaned up.")
+
+
+def main():
+    shell = Shell()
+    try:
+        shell.run(sys.stdin)
+    except KeyboardInterrupt:
+        print()
+        shell._logout_quietly()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</file>

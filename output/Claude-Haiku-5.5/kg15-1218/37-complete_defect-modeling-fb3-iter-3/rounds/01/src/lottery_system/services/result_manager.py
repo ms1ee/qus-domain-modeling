@@ -1,0 +1,66 @@
+"""Winner recording, grouping and CSV-style result export."""
+
+from __future__ import annotations
+
+import csv
+import os
+from dataclasses import dataclass
+from datetime import datetime
+
+from lottery_system.constants import same_text
+from lottery_system.models import Prize, User
+
+
+@dataclass
+class Winner:
+    """A winning record."""
+
+    user: User
+    prize: Prize
+    winning_order: int
+    won_at: datetime
+
+
+class ResultManager:
+    """Keeps the winner list of a lottery session."""
+
+    def __init__(self):
+        self._winners: list[Winner] = []
+        self._order: int = 0
+
+    @property
+    def winners(self) -> list[Winner]:
+        return list(self._winners)
+
+    def add_winner(self, user: User, prize: Prize) -> Winner:
+        """Record a winner. Raises ValueError if the person already won."""
+        if any(same_text(w.user.name, user.name) for w in self._winners):
+            raise ValueError(f"{user.name} has already won a prize.")
+        self._order += 1
+        winner = Winner(user=user, prize=prize, winning_order=self._order, won_at=datetime.now())
+        self._winners.append(winner)
+        return winner
+
+    def get_winners_by_prize(self, prizes: list[Prize]) -> dict[str, list[Winner]]:
+        """Group winners by prize name, following the given prize order."""
+        result: dict[str, list[Winner]] = {prize.name: [] for prize in prizes}
+        for winner in self._winners:
+            result.setdefault(winner.prize.name, []).append(winner)
+        return result
+
+    def export_to_csv(self, prizes: list[Prize]) -> tuple[bool, str]:
+        """Export the complete winner list to current_dir/awards_result_YYYYMMDD.txt as CSV.
+
+        Rows are written in winning order (the order in which winners were drawn).
+        """
+        now = datetime.now()
+        path = os.path.join(os.getcwd(), f"awards_result_{now:%Y%m%d}.txt")
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["Name", "Department", "Prize"])
+                for winner in sorted(self._winners, key=lambda w: w.winning_order):
+                    writer.writerow([winner.user.name, winner.user.department, winner.prize.name])
+        except OSError as exc:
+            return False, f"Export failed: {exc}"
+        return True, f"Winner list successfully exported to {path}"

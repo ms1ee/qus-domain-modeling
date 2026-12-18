@@ -1,0 +1,145 @@
+"""Weighted random sampling lottery engine (A-Res algorithm)."""
+
+import math
+import random
+import threading
+from datetime import datetime
+
+
+VALID_WEIGHT_RULES = ("equal", "score", "tenure")
+LONG_DRAW_THRESHOLD_SECONDS = 3.0
+
+
+class LotteryEngine:
+    """Executes multi-prize draws without any user input."""
+
+    def __init__(self):
+        self.draw_id = None
+        self.started_at = None
+        self.status = "idle"
+        self.warnings = []
+
+    def execute_lottery(self, employees, prizes):
+        """
+        Run the draw in prize order.
+        Returns dict: prize name -> list of winning employee dicts.
+        Winners always remain in the candidate pool for subsequent prizes.
+        Within a single prize, the same employee is never selected twice.
+        """
+        self._validate(employees, prizes)
+
+        self.started_at = datetime.now()
+        self.draw_id = "DRAW_" + self.started_at.strftime("%Y%m%d_%H%M%S")
+        self.status = "running"
+        self.warnings = []
+
+        results = {}
+        total = len(prizes)
+
+        for position, prize in enumerate(prizes, start=1):
+            name = prize["name"]
+            print(f"Drawing {name} ({position}/{total})...", flush=True)
+
+            # Winners always remain in the candidate pool.
+            candidates = list(employees)
+            quantity = prize["quantity"]
+
+            if len(candidates) < quantity:
+                message = (
+                    f"Not enough candidates for '{name}': need {quantity}, "
+                    f"have {len(candidates)}. Draw for this prize terminated."
+                )
+                print(message, flush=True)
+                self.warnings.append(message)
+                results[name] = []
+                continue
+
+            weights = self._compute_weights(candidates, prize["weight_rule"])
+            winners = self._draw_with_progress(candidates, quantity, weights)
+            results[name] = winners
+
+        self.status = "completed"
+        return results
+
+    # ------------------------------------------------------------------ #
+    # Sampling
+    # ------------------------------------------------------------------ #
+    def _draw_with_progress(self, candidates, quantity, weights):
+        timer = threading.Timer(
+            LONG_DRAW_THRESHOLD_SECONDS,
+            lambda: print("Drawing, please wait...", flush=True),
+        )
+        timer.daemon = True
+        timer.start()
+        try:
+            return self.weighted_sample_without_replacement(candidates, quantity, weights)
+        finally:
+            timer.cancel()
+
+    @staticmethod
+    def weighted_sample_without_replacement(candidates, k, weights):
+        """
+        A-Res: for each item compute key = u ** (1 / w), u ~ U(0, 1],
+        and keep the k items with the largest keys. Computed in log space
+        for numerical stability: ln(key) = ln(u) / w.
+        """
+        keyed = []
+        for candidate, weight in zip(candidates, weights):
+            u = 1.0 - random.random()  # in (0, 1]
+            if weight > 0:
+                key = math.log(u) / weight
+            else:
+                key = -math.inf
+            keyed.append((key, candidate))
+        keyed.sort(key=lambda item: item[0], reverse=True)
+        return [dict(candidate) for _, candidate in keyed[:k]]
+
+    @staticmethod
+    def _compute_weights(candidates, weight_rule):
+        """Compute individual weights, normalised as weight = metric / total metric."""
+        count = len(candidates)
+        if weight_rule == "equal":
+            return [1.0] * count
+
+        if weight_rule == "score":
+            # Probability inversely proportional to participation points.
+            metrics = [1.0 / (float(c["score"]) + 1.0) for c in candidates]
+        elif weight_rule == "tenure":
+            # Probability proportional to length of employment.
+            metrics = [max(float(c["tenure"]), 0.0) for c in candidates]
+        else:
+            raise ValueError(f"Unknown weight rule: {weight_rule}")
+
+        total = sum(metrics)
+        if total <= 0:
+            return [1.0] * count
+        return [metric / total for metric in metrics]
+
+    # ------------------------------------------------------------------ #
+    # Validation
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _validate(employees, prizes):
+        if not employees:
+            raise ValueError("Employee list is empty.")
+        for employee in employees:
+            for key in ("name", "employee_id", "score", "tenure"):
+                if key not in employee:
+                    raise ValueError(f"Employee record missing key: {key}")
+        if not prizes:
+            raise ValueError("No prizes configured.")
+        if len(prizes) > 5:
+            raise ValueError("A maximum of 5 prizes is allowed.")
+
+        names = set()
+        for prize in prizes:
+            for key in ("name", "quantity", "weight_rule", "allow_duplicate"):
+                if key not in prize:
+                    raise ValueError(f"Prize missing key: {key}")
+            if prize["name"] in names:
+                raise ValueError(f"Duplicate prize name: {prize['name']}")
+            names.add(prize["name"])
+            if not isinstance(prize["quantity"], int) or prize["quantity"] <= 0:
+                raise ValueError("Prize quantity must be a positive integer.")
+            if prize["weight_rule"] not in VALID_WEIGHT_RULES:
+                raise ValueError(f"Invalid weight rule: {prize['weight_rule']}")

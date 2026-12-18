@@ -1,0 +1,92 @@
+"""Weighted random sampling draw engine using the A-Res algorithm."""
+
+import math
+import random
+import threading
+
+
+class LotteryEngine:
+    """Runs multi-prize lottery draws without requiring user input."""
+
+    WAIT_THRESHOLD_SECONDS = 3.0
+    EPSILON_WEIGHT = 1e-12
+
+    def __init__(self):
+        self._rng = random.Random()
+
+    def execute_lottery(self, employees, prizes):
+        """Draw winners for each prize in order.
+
+        Returns a dict mapping prize name to the list of winning employee dicts.
+        Winners of earlier prizes remain in the candidate pool for later prizes;
+        a prize with allow_duplicate=False excludes everyone who has already won.
+        If a prize lacks enough candidates, its draw is terminated and it gets no winners.
+        """
+        results = {}
+        won_ids = set()
+        total = len(prizes)
+
+        for idx, prize in enumerate(prizes, start=1):
+            name = prize["name"]
+            quantity = int(prize["quantity"])
+            rule = prize["weight_rule"]
+            allow_duplicate = bool(prize["allow_duplicate"])
+
+            print(f"Drawing {name} ({idx}/{total})...")
+
+            if allow_duplicate:
+                pool = list(employees)
+            else:
+                pool = [emp for emp in employees if emp["employee_id"] not in won_ids]
+
+            if quantity <= 0 or len(pool) < quantity:
+                print(
+                    f"Not enough candidates for prize '{name}' "
+                    f"(needed {quantity}, available {len(pool)}). Draw terminated for this prize."
+                )
+                results[name] = []
+                continue
+
+            winners = self._draw(pool, quantity, rule)
+            results[name] = winners
+            for winner in winners:
+                won_ids.add(winner["employee_id"])
+
+        return results
+
+    def _draw(self, pool, k, rule):
+        timer = threading.Timer(self.WAIT_THRESHOLD_SECONDS, lambda: print("Drawing, please wait..."))
+        timer.daemon = True
+        timer.start()
+        try:
+            weights = self._weights(pool, rule)
+            keyed = []
+            for emp, weight in zip(pool, weights):
+                u = self._rng.random()
+                if u <= 0.0:
+                    u = 1e-300
+                # A-Res key: u^(1/w); compared in log space as log(u)/w to avoid underflow.
+                key = math.log(u) / weight
+                keyed.append((key, idx_emp := emp))
+            keyed.sort(key=lambda item: item[0], reverse=True)
+            return [emp for _, emp in keyed[:k]]
+        finally:
+            timer.cancel()
+
+    def _weights(self, pool, rule):
+        n = len(pool)
+        if rule == "score":
+            raw = [1.0 / (max(float(emp["score"]), 0.0) + 1.0) for emp in pool]
+        elif rule == "tenure":
+            raw = [max(float(emp["tenure"]), 0.0) for emp in pool]
+            if sum(raw) <= 0:
+                raw = [1.0] * n
+        else:
+            raw = [1.0] * n
+
+        total = sum(raw)
+        weights = []
+        for value in raw:
+            w = value / total if total > 0 else 1.0 / n
+            weights.append(w if w > 0 else self.EPSILON_WEIGHT)
+        return weights

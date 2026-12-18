@@ -1,0 +1,501 @@
+The most likely causes are two separate problems:
+
+1. **Path queries (4 failures):** The graph stored each connection only in its listed direction. The PRD's data-model section describes the network as an undirected graph with bidirectional connections, so any query that traverses a link in the reverse direction finds no route. `Graph.add_edge` now also registers the reverse direction by default, and `SubwayNetwork` uses that default.
+2. **Extended fare (and the boundary rule):** The code used `ceil` for the extended tier, so 52000 m fell into the 7-yuan band. Under the PRD's left-closed, right-open rule, 52000 m enters the "52-72 km" tier and costs 8 yuan. The extended tier now uses floor-based steps, while the four explicit boundary values are kept as specified.
+
+I changed `models.py`, `subway_network.py`, and `fare_calculator.py`.
+
+<file path="src/models.py">
+"""Graph data structures for the subway network.
+
+The network is a weighted graph with adjacency lists. Vertices are station
+numbers that are assigned by the caller (see ``subway_network.SubwayNetwork``).
+Each connection is an ``Edge``. By default an edge is also registered in the
+reverse direction, so the network behaves as an undirected weighted graph
+(PRD section 3.2), unless the reverse direction is already explicitly listed.
+"""
+
+
+class Edge:
+    """A weighted connection between two stations on one line.
+
+    Attributes:
+        source: station number of the origin.
+        dest: station number of the destination.
+        distance: actual distance in meters.
+        line: name of the subway line the connection belongs to.
+    """
+
+    __slots__ = ("source", "dest", "distance", "line")
+
+    def __init__(self, source, dest, distance, line):
+        if distance < 0:
+            raise ValueError("edge distance must be non-negative")
+        self.source = source
+        self.dest = dest
+        self.distance = distance
+        self.line = line
+
+    @property
+    def weight(self):
+        """Edge weight used by shortest-path algorithms (equals distance)."""
+        return self.distance
+
+    def __repr__(self):
+        return (
+            f"Edge({self.source!r}->{self.dest!r}, "
+            f"{self.distance}m, line={self.line!r})"
+        )
+
+
+class Graph:
+    """Weighted graph using adjacency lists.
+
+    Attributes:
+        station_lines: mapping of station name -> list of line names.
+    """
+
+    def __init__(self):
+        self._adj = {}          # station number -> list[Edge] (outgoing)
+        self.station_lines = {}  # station name -> list[str]
+
+    def add_vertex(self, vertex):
+        """Add a vertex if it does not exist yet."""
+        if vertex not in self._adj:
+            self._adj[vertex] = []
+
+    def add_edge(self, edge, bidirectional=True):
+        """Add an edge, creating its endpoints if needed.
+
+        Args:
+            edge: the ``Edge`` to add.
+            bidirectional: if True, the reverse direction (same distance and
+                line) is also traversable, unless it was already listed.
+        """
+        if not isinstance(edge, Edge):
+            raise TypeError("add_edge expects an Edge instance")
+        self.add_vertex(edge.source)
+        self.add_vertex(edge.dest)
+
+        existing = self._find(edge.source, edge.dest, edge.line)
+        if existing is not None:
+            existing.distance = edge.distance
+        else:
+            self._adj[edge.source].append(edge)
+
+        if bidirectional and edge.source != edge.dest:
+            if self._find(edge.dest, edge.source, edge.line) is None:
+                self._adj[edge.dest].append(
+                    Edge(edge.dest, edge.source, edge.distance, edge.line)
+                )
+
+    def _find(self, source, dest, line):
+        """Return the existing edge source->dest on ``line`` or None."""
+        for e in self._adj.get(source, ()):
+            if e.dest == dest and e.line == line:
+                return e
+        return None
+
+    def adjacent(self, vertex):
+        """Return the outgoing edges of a vertex (do not mutate the result)."""
+        return self._adj.get(vertex, ())
+
+    def get_edges(self, source, dest):
+        """Return all edges going from ``source`` to ``dest``."""
+        return [e for e in self._adj.get(source, ()) if e.dest == dest]
+
+    def edges(self):
+        """Iterate over every edge in the graph."""
+        for outgoing in self._adj.values():
+            for edge in outgoing:
+                yield edge
+
+    def vertices(self):
+        """Return the list of vertices (station numbers)."""
+        return list(self._adj.keys())
+
+    def has_vertex(self, vertex):
+        """Return True if the vertex exists in the graph."""
+        return vertex in self._adj
+
+    def set_station_lines(self, station_name, lines):
+        """Record the line affiliations of a station (by name)."""
+        self.station_lines[station_name] = list(lines)
+
+    @property
+    def num_vertices(self):
+        return len(self._adj)
+
+    @property
+    def num_edges(self):
+        return sum(len(outgoing) for outgoing in self._adj.values())
+
+    def __contains__(self, vertex):
+        return vertex in self._adj
+
+    def __repr__(self):
+        return f"Graph(vertices={self.num_vertices}, edges={self.num_edges})"
+</file>
+<file path="src/subway_network.py">
+"""Subway network model: station registry, graph construction and data updates.
+
+``SubwayNetwork`` is the single entry point that the rest of the program uses
+to access stations, lines and the underlying ``Graph``. It assigns station
+numbers, resolves user-typed station names and supports data maintenance
+operations (adding lines, modifying stations and updating distances).
+"""
+
+import difflib
+import unicodedata
+
+from data_loader import DATA_FILE_PATH, load_subway_data, save_subway_data
+from models import Edge, Graph
+
+
+class StationNotFoundError(LookupError):
+    """Raised when a station name cannot be matched to any known station."""
+
+
+class SubwayNetwork:
+    """Subway network built from the dataset, with station name mapping.
+
+    Attributes:
+        station_to_number: dict mapping station name -> station number.
+        number_to_station: dict mapping station number -> station name.
+        graph: the weighted ``Graph``.
+    """
+
+    # Minimum difflib similarity used to match unknown names to the nearest station.
+    MATCH_CUTOFF = 0.5
+
+    def __init__(self, data=None):
+        self.station_to_number = {}
+        self.number_to_station = {}
+        self.graph = Graph()
+        self._next_number = 0
+        self._normalized_index = {}  # normalized name -> official name
+        if data is None:
+            data = load_subway_data()
+        self._build_from_data(data)
+
+    # ------------------------------------------------------------------
+    # Name handling
+    # ------------------------------------------------------------------
+    @staticmethod
+    def normalize_name(name):
+        """Return a canonical form of a station name used for matching.
+
+        The name is NFKC-normalized, lower-cased, stripped of whitespace and
+        of a trailing Chinese "station" suffix.
+        """
+        text = unicodedata.normalize("NFKC", str(name)).strip().lower()
+        text = "".join(text.split())
+        if text.endswith("站") and len(text) > 1:
+            text = text[:-1]
+        return text
+
+    def resolve_station(self, query):
+        """Map user input to an official station name.
+
+        Resolution order: exact name, standardized name, then the nearest
+        station name by string similarity.
+
+        Returns:
+            str: the official station name.
+
+        Raises:
+            StationNotFoundError: if nothing sufficiently similar exists.
+        """
+        text = "" if query is None else str(query).strip()
+        if not text:
+            raise StationNotFoundError("(empty)")
+        if text in self.station_to_number:
+            return text
+        key = self.normalize_name(text)
+        if key in self._normalized_index:
+            return self._normalized_index[key]
+        matches = difflib.get_close_matches(
+            key, list(self._normalized_index.keys()), n=1, cutoff=self.MATCH_CUTOFF
+        )
+        if matches:
+            return self._normalized_index[matches[0]]
+        raise StationNotFoundError(text)
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    def _build_from_data(self, data):
+        """Populate stations and connections from the dataset dictionary."""
+        for station in data.get("stations", []):
+            self.add_station(station["name"], station.get("lines", []))
+        for conn in data.get("connections", []):
+            self.add_station(conn["source"])
+            self.add_station(conn["dest"])
+            # Connections are bidirectional (undirected network, PRD 3.2).
+            self.add_connection(
+                conn["source"], conn["dest"], conn["distance"], conn["line"],
+                bidirectional=True,
+            )
+
+    def add_station(self, name, lines=None):
+        """Register a station (or merge lines into an existing one).
+
+        Returns:
+            int: the station number.
+        """
+        name = str(name).strip()
+        if not name:
+            raise ValueError("station name must not be empty")
+        if name in self.station_to_number:
+            number = self.station_to_number[name]
+            if lines:
+                current = self.graph.station_lines.get(name, [])
+                for line in lines:
+                    if line not in current:
+                        current.append(line)
+                self.graph.set_station_lines(name, current)
+            return number
+
+        number = self._next_number
+        self._next_number += 1
+        self.station_to_number[name] = number
+        self.number_to_station[number] = name
+        self.graph.add_vertex(number)
+        self.graph.set_station_lines(name, lines or [])
+        self._normalized_index[self.normalize_name(name)] = name
+        return number
+
+    def add_connection(self, source, dest, distance, line, bidirectional=True):
+        """Add a connection between two existing stations.
+
+        Args:
+            source: name of the origin station.
+            dest: name of the destination station.
+            distance: distance in meters.
+            line: line name.
+            bidirectional: if True, the reverse direction is also traversable.
+        """
+        src = self.get_station_number(source)
+        dst = self.get_station_number(dest)
+        if not isinstance(distance, (int, float)) or isinstance(distance, bool):
+            raise ValueError("distance must be a number")
+        self.graph.add_edge(Edge(src, dst, distance, line), bidirectional=bidirectional)
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+    def get_station_number(self, name):
+        """Return the number of an official station name."""
+        if name not in self.station_to_number:
+            raise StationNotFoundError(str(name))
+        return self.station_to_number[name]
+
+    def get_station_name(self, number):
+        """Return the official name of a station number."""
+        return self.number_to_station[number]
+
+    def get_lines_of(self, name):
+        """Return the list of lines serving a station."""
+        return list(self.graph.station_lines.get(name, []))
+
+    def all_lines(self):
+        """Return a sorted list of every line name in the network."""
+        lines = set()
+        for station_lines in self.graph.station_lines.values():
+            lines.update(station_lines)
+        for edge in self.graph.edges():
+            lines.add(edge.line)
+        return sorted(lines)
+
+    def stations_on_line(self, line):
+        """Return the names of stations served by a line, in registry order."""
+        return [
+            name for name in self.station_to_number
+            if line in self.graph.station_lines.get(name, [])
+        ]
+
+    # ------------------------------------------------------------------
+    # Data maintenance
+    # ------------------------------------------------------------------
+    def add_line(self, line_name, station_names, distances, bidirectional=True):
+        """Add a new line described by an ordered station list.
+
+        Args:
+            line_name: name of the new line (must not exist yet).
+            station_names: ordered station names along the line.
+            distances: distances (meters) between consecutive stations.
+            bidirectional: whether trains run in both directions.
+        """
+        line_name = str(line_name).strip()
+        if not line_name:
+            raise ValueError("line name must not be empty")
+        if line_name in self.all_lines():
+            raise ValueError(f"line '{line_name}' already exists")
+        if len(station_names) < 2:
+            raise ValueError("a line needs at least two stations")
+        if len(distances) != len(station_names) - 1:
+            raise ValueError("need exactly one distance per consecutive station pair")
+
+        for name in station_names:
+            self.add_station(name, [line_name])
+        for a, b, distance in zip(station_names, station_names[1:], distances):
+            self.add_connection(a, b, distance, line_name, bidirectional=bidirectional)
+
+    def update_distance(self, source, dest, distance, line=None, bidirectional=True):
+        """Update the distance of existing connections.
+
+        Returns:
+            int: number of edges updated.
+        """
+        if distance < 0:
+            raise ValueError("distance must be non-negative")
+        src = self.get_station_number(source)
+        dst = self.get_station_number(dest)
+        pairs = [(src, dst)]
+        if bidirectional and src != dst:
+            pairs.append((dst, src))
+        updated = 0
+        for a, b in pairs:
+            for edge in self.graph.get_edges(a, b):
+                if line is None or edge.line == line:
+                    edge.distance = distance
+                    updated += 1
+        return updated
+
+    def modify_station(self, name, new_name=None, lines=None):
+        """Change the lines and/or the official name of a station."""
+        self.get_station_number(name)
+        if lines is not None:
+            self.graph.set_station_lines(name, lines)
+        if new_name is None:
+            return
+        new_name = str(new_name).strip()
+        if not new_name or new_name == name:
+            return
+        if new_name in self.station_to_number:
+            raise ValueError(f"station '{new_name}' already exists")
+
+        number = self.station_to_number.pop(name)
+        self.station_to_number[new_name] = number
+        self.number_to_station[number] = new_name
+        self.graph.station_lines[new_name] = self.graph.station_lines.pop(name, [])
+        self._normalized_index.pop(self.normalize_name(name), None)
+        self._normalized_index[self.normalize_name(new_name)] = new_name
+
+    def to_dict(self):
+        """Export the current network in the dataset schema."""
+        stations = [
+            {"name": name, "lines": self.get_lines_of(name)}
+            for name in self.station_to_number
+        ]
+        connections = []
+        for edge in self.graph.edges():
+            connections.append({
+                "source": self.number_to_station[edge.source],
+                "dest": self.number_to_station[edge.dest],
+                "distance": edge.distance,
+                "line": edge.line,
+            })
+        return {"stations": stations, "connections": connections}
+
+    def save(self, path=DATA_FILE_PATH):
+        """Persist the current network to a JSON file."""
+        save_subway_data(self.to_dict(), path)
+</file>
+<file path="src/fare_calculator.py">
+"""Fare calculation according to the Beijing Subway fare structure.
+
+Tiers (distance in meters):
+    0 - 6 km       : 3 yuan
+    6 - 12 km      : 4 yuan
+    12 - 22 km     : 5 yuan
+    22 - 32 km     : 6 yuan
+    over 32 km     : 6 yuan + 1 yuan for every 20 km (or part thereof) beyond 32 km,
+                     using left-closed, right-open tiers
+                     (32-52 km: 7 yuan, 52-72 km: 8 yuan, ...)
+
+Boundary values as specified by the requirements:
+    6000 m -> 3 yuan, 12000 m -> 4 yuan, 22000 m -> 6 yuan, 32000 m -> 6 yuan.
+Fractional meters are rounded up (ceiling) before the lookup.
+"""
+
+import math
+
+# Exact boundary values that must be charged as specified.
+BOUNDARY_FARES = {
+    6000: 3,
+    12000: 4,
+    22000: 6,
+    32000: 6,
+}
+
+# (upper bound in meters inclusive, fare in yuan) for distances up to 32 km.
+FARE_TIERS = (
+    (6000, 3),
+    (12000, 4),
+    (22000, 5),
+    (32000, 6),
+)
+
+EXTENDED_START_M = 32000      # start of the extended (per-20-km) tier
+EXTENDED_BASE_FARE = 6        # fare at the start of the extended tier
+EXTENDED_STEP_M = 20000       # every additional 20 km adds one yuan
+
+MINUTES_PER_KM = 1.5          # estimated travel time per kilometer
+MINUTES_PER_TRANSFER = 5.0    # estimated extra time per transfer
+
+
+def _validate_distance(distance):
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError("distance must be a number of meters")
+    if math.isnan(distance) or math.isinf(distance):
+        raise ValueError("distance must be a finite number")
+    if distance < 0:
+        raise ValueError("distance must be non-negative")
+
+
+def Sum_money(distance):
+    """Return the subway fare in yuan for a distance given in meters.
+
+    Args:
+        distance: travelled distance in meters (fractions are rounded up).
+
+    Returns:
+        int: fare in yuan.
+
+    Raises:
+        TypeError: if distance is not a number.
+        ValueError: if distance is negative, NaN or infinite.
+    """
+    _validate_distance(distance)
+    meters = int(math.ceil(distance))
+
+    if meters in BOUNDARY_FARES:
+        return BOUNDARY_FARES[meters]
+
+    for upper, fare in FARE_TIERS:
+        if meters <= upper:
+            return fare
+
+    # Left-closed, right-open extended tiers: 32000 < d < 52000 -> 7,
+    # 52000 <= d < 72000 -> 8, and so on.
+    steps = (meters - EXTENDED_START_M) // EXTENDED_STEP_M + 1
+    return EXTENDED_BASE_FARE + steps
+
+
+def calculate_estimated_time(distance, transfer_count):
+    """Estimate travel time in minutes.
+
+    Args:
+        distance: travelled distance in meters.
+        transfer_count: number of transfers.
+
+    Returns:
+        float: estimated time in minutes (about 1.5 min/km plus 5 min per transfer).
+    """
+    _validate_distance(distance)
+    if transfer_count < 0:
+        raise ValueError("transfer_count must be non-negative")
+    kilometers = distance / 1000.0
+    return kilometers * MINUTES_PER_KM + transfer_count * MINUTES_PER_TRANSFER
+</file>

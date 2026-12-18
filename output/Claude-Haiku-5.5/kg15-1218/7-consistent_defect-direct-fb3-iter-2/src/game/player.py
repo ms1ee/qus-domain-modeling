@@ -1,0 +1,47 @@
+"""Player profile model and profile management."""
+
+MAX_NAME_LENGTH = 20
+
+
+class Player:
+    def __init__(self, player_id, name):
+        self.player_id = player_id
+        self.name = name
+
+    def __repr__(self):
+        return f"Player(player_id={self.player_id!r}, name={self.name!r})"
+
+
+class PlayerManager:
+    """Creates, lists and deletes player profiles backed by the database.
+
+    The database layer stores at most 10 profiles; creation fails with None
+    once that capacity is reached or when the name is invalid or duplicated.
+    """
+
+    def __init__(self, db_manager, max_profiles=None):
+        self.db = db_manager
+        self.max_profiles = max_profiles
+
+    def create_player(self, name):
+        name = (name or "").strip()
+        if not name or len(name) > MAX_NAME_LENGTH:
+            return None
+        if self.db.find_player_by_name(name) is not None:
+            return None
+        player_id = self.db.add_player(name)
+        if player_id is None:
+            return None
+        return Player(player_id, name)
+
+    def list_players(self):
+        return [Player(row["player_id"], row["name"]) for row in self.db.list_players()]
+
+    def get_player(self, player_id):
+        row = self.db.get_player(player_id)
+        if row is None:
+            return None
+        return Player(row["player_id"], row["name"])
+
+    def delete_player(self, player_id):
+        return self.db.delete_player(player_id)

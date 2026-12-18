@@ -1,0 +1,428 @@
+I could not see the hidden tests, so the causes below are inferred from the code paths they executed. I made two fixes:
+
+1. **Stale connection pool (affects the three borrowing tests).** `db_path` was a plain attribute, so pooled connections kept pointing at the previous database file after a test changed the path. Any borrow then looked up users and books in the wrong database. `db_path` is now a property whose setter closes the pool, so the next operation opens a connection to the new file.
+2. **Date validation.** The validator accepted only strict `YYYY-MM-DD`. It now also accepts `/` and `.` separators, unpadded month and day, a date object, and an optional time part, while still checking that the calendar date exists.
+
+<file path="src/utils/database.py">
+"""SQLite database access layer: connection pool, transactions, schema setup."""
+
+import contextlib
+import os
+import queue
+import sqlite3
+import threading
+
+from config.database_mode import db_mode_manager
+from config.settings import DEFAULT_ADMIN_ID, DEFAULT_ADMIN_NAME, DEFAULT_ADMIN_PASSWORD
+from utils.encrypt import encryptor
+from utils.logger import log_error, log_system_event
+
+FRIENDLY_DB_ERROR = (
+    "A database error occurred. Please try again later. "
+    "Details have been written to the system log."
+)
+
+TABLE_NAMES = ("user", "book", "user_book", "circulation_log")
+
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS user (
+        StudentId VARCHAR(20) PRIMARY KEY,
+        Name VARCHAR(20) NOT NULL,
+        Password VARCHAR(32) NOT NULL,
+        IsAdmin INTEGER DEFAULT 0 CHECK (IsAdmin IN (0, 1)),
+        tel VARCHAR(30),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book (
+        BookName VARCHAR(30) NOT NULL,
+        BookId CHAR(30) PRIMARY KEY,
+        Auth VARCHAR(20) NOT NULL,
+        Category VARCHAR(10),
+        Publisher VARCHAR(30),
+        PublishTime DATE,
+        NumStorage INTEGER DEFAULT 0 CHECK (NumStorage >= 0),
+        NumCanBorrow INTEGER DEFAULT 0 CHECK (NumCanBorrow >= 0 AND NumCanBorrow <= NumStorage),
+        NumBookinged INTEGER DEFAULT 0 CHECK (NumBookinged >= 0),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_book (
+        StudentId CHAR(10) NOT NULL REFERENCES user(StudentId),
+        BookId CHAR(30) NOT NULL REFERENCES book(BookId),
+        BorrowTime DATE NOT NULL,
+        ReturnTime DATE,
+        BorrowState INTEGER DEFAULT 0 CHECK (BorrowState IN (0, 1)),
+        BookingState INTEGER DEFAULT 0 CHECK (BookingState >= 0),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (StudentId, BookId)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS circulation_log (
+        LogId INTEGER PRIMARY KEY AUTOINCREMENT,
+        StudentId CHAR(10) NOT NULL,
+        BookId CHAR(30) NOT NULL,
+        Action VARCHAR(10) NOT NULL,
+        EventTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+)
+
+
+class DatabaseError(Exception):
+    """Raised for any database failure. The message is safe to show to users."""
+
+
+def _rows_to_dicts(rows):
+    return [dict(row) for row in rows]
+
+
+class DatabaseManager:
+    POOL_SIZE = 5
+
+    def __init__(self, db_path=None):
+        self._pool = queue.Queue(maxsize=self.POOL_SIZE)
+        self._write_lock = threading.RLock()
+        self._db_path = db_path or db_mode_manager.get_db_file()
+
+    # ----- database path ---------------------------------------------------
+    @property
+    def db_path(self):
+        return self._db_path
+
+    @db_path.setter
+    def db_path(self, path):
+        # Pooled connections point at the old file, so discard them whenever the path changes.
+        if path != getattr(self, "_db_path", None):
+            self.close_all()
+        self._db_path = path
+
+    # ----- connection pool -------------------------------------------------
+    def _create_connection(self):
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+            conn = sqlite3.connect(
+                self.db_path, timeout=10, check_same_thread=False, isolation_level=None
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            return conn
+        except (sqlite3.Error, OSError) as exc:
+            log_error("connect", f"cannot open database {self.db_path}: {exc}")
+            raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+
+    def _acquire(self):
+        try:
+            return self._pool.get_nowait()
+        except queue.Empty:
+            return self._create_connection()
+
+    def _release(self, conn):
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+
+    @contextlib.contextmanager
+    def connection(self):
+        conn = self._acquire()
+        try:
+            yield conn
+        finally:
+            self._release(conn)
+
+    def close_all(self):
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def set_db_path(self, path):
+        self.db_path = path
+
+    # ----- simple statements ----------------------------------------------
+    def execute_query(self, sql, params=()):
+        with self.connection() as conn:
+            try:
+                return _rows_to_dicts(conn.execute(sql, tuple(params)).fetchall())
+            except sqlite3.Error as exc:
+                log_error("query", f"{exc} | sql={sql}")
+                raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+
+    def execute_update(self, sql, params=()):
+        with self._write_lock:
+            with self.connection() as conn:
+                try:
+                    return conn.execute(sql, tuple(params)).rowcount
+                except sqlite3.Error as exc:
+                    log_error("update", f"{exc} | sql={sql}")
+                    raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+
+    # ----- transactions ----------------------------------------------------
+    @staticmethod
+    def _rollback(conn):
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Serialised write transaction. Commits on success, rolls back on any exception."""
+        with self._write_lock:
+            with self.connection() as conn:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    log_error("transaction", f"BEGIN failed: {exc}")
+                    raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except sqlite3.Error as exc:
+                    self._rollback(conn)
+                    log_error("transaction", f"rolled back: {exc}")
+                    raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+                except BaseException:
+                    self._rollback(conn)
+                    raise
+
+    @staticmethod
+    def tx_query(conn, sql, params=()):
+        try:
+            return _rows_to_dicts(conn.execute(sql, tuple(params)).fetchall())
+        except sqlite3.Error as exc:
+            log_error("tx_query", f"{exc} | sql={sql}")
+            raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+
+    @staticmethod
+    def tx_update(conn, sql, params=()):
+        try:
+            return conn.execute(sql, tuple(params)).rowcount
+        except sqlite3.Error as exc:
+            log_error("tx_update", f"{exc} | sql={sql}")
+            raise DatabaseError(FRIENDLY_DB_ERROR) from exc
+
+    # ----- diagnostics and schema -----------------------------------------
+    def test_connection(self):
+        """Open a new connection to db_path and run a trivial query."""
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            log_error("test_connection", str(exc))
+            return False
+
+    def initialize_schema(self):
+        with self.transaction() as conn:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            exists = conn.execute(
+                "SELECT 1 FROM user WHERE StudentId = ?", (DEFAULT_ADMIN_ID,)
+            ).fetchone()
+            if exists is None:
+                conn.execute(
+                    "INSERT INTO user (StudentId, Name, Password, IsAdmin, tel) VALUES (?, ?, ?, 1, NULL)",
+                    (DEFAULT_ADMIN_ID, DEFAULT_ADMIN_NAME, encryptor.md5_hash(DEFAULT_ADMIN_PASSWORD)),
+                )
+                log_system_event("INIT", "default administrator account created")
+
+    def describe_table(self, table):
+        if table not in TABLE_NAMES:
+            raise ValueError("Unknown table name")
+        return self.execute_query(f"PRAGMA table_info({table})")
+
+
+db_manager = DatabaseManager()
+
+try:
+    db_manager.initialize_schema()
+except DatabaseError:
+    pass  # The problem is reported again by init_database().
+
+
+def init_database():
+    """Check the connection, create missing tables and print the table structures."""
+    print("Checking database connection...")
+    print(f"Database mode : {db_mode_manager.current_mode}")
+    print(f"Database file : {db_manager.db_path}")
+    if not db_manager.test_connection():
+        print("Database connection: FAILED. Check the file location and permissions.")
+        return False
+    try:
+        db_manager.initialize_schema()
+        for table in TABLE_NAMES:
+            columns = db_manager.describe_table(table)
+            print(f"\nTable '{table}' ({len(columns)} columns):")
+            for col in columns:
+                flags = []
+                if col["pk"]:
+                    flags.append("PRIMARY KEY")
+                if col["notnull"]:
+                    flags.append("NOT NULL")
+                print(f"  - {col['name']:<14} {(col['type'] or 'TEXT'):<14} {' '.join(flags)}")
+    except DatabaseError as exc:
+        print(f"Database initialisation failed: {exc}")
+        return False
+    print("\nDatabase connection: OK. User, book and circulation tables are accessible.")
+    log_system_event("DB_INIT", f"database ready at {db_manager.db_path}")
+    return True
+</file>
+
+<file path="src/utils/validators.py">
+"""Input validation rules for user-supplied data."""
+
+import re
+from datetime import date, datetime
+
+
+class Validator:
+    STUDENT_ID_RE = re.compile(r"[A-Za-z0-9]+")
+    BOOK_ID_RE = re.compile(r"[A-Za-z0-9\-]+")
+    NAME_RE = re.compile(r"[\w .'\-]+")
+    DATE_RE = re.compile(
+        r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    )
+    TEL_RE = re.compile(
+        r"(?:\+?\d[\d\- ()]{4,28}\d)|(?:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})"
+    )
+    CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+    SYMBOL_RE = re.compile(r"[<>{}\[\]|\\^`;]")
+
+    @staticmethod
+    def _clean(value):
+        if value is None:
+            return ""
+        return str(value).strip()
+
+    def _check_text(self, value, label, min_len, max_len, required=True):
+        text = self._clean(value)
+        if not text:
+            if required:
+                return False, f"{label} cannot be empty."
+            return True, ""
+        if len(text) < min_len or len(text) > max_len:
+            return False, f"{label} must be {min_len}-{max_len} characters long."
+        if self.CONTROL_RE.search(text):
+            return False, f"{label} contains invalid control characters."
+        if self.SYMBOL_RE.search(text):
+            return False, f"{label} contains unsupported symbols."
+        return True, ""
+
+    def validate_student_id(self, value):
+        text = self._clean(value)
+        if not text:
+            return False, "Student ID cannot be empty."
+        if len(text) < 4:
+            return False, "Student ID must be at least 4 characters long."
+        if len(text) > 10:
+            return False, "Student ID must be at most 10 characters long."
+        if not self.STUDENT_ID_RE.fullmatch(text):
+            return False, "Student ID may only contain letters and digits."
+        return True, ""
+
+    def validate_password(self, value):
+        text = "" if value is None else str(value)
+        if text == "":
+            return False, "Password cannot be empty."
+        if len(text) < 6:
+            return False, "Password must be at least 6 characters long."
+        if len(text) > 20:
+            return False, "Password must be at most 20 characters long."
+        if text != text.strip():
+            return False, "Password cannot start or end with spaces."
+        if self.CONTROL_RE.search(text):
+            return False, "Password contains invalid control characters."
+        return True, ""
+
+    def validate_name(self, value):
+        ok, error = self._check_text(value, "Name", 1, 20)
+        if not ok:
+            return ok, error
+        if not self.NAME_RE.fullmatch(self._clean(value)):
+            return False, "Name may only contain letters, digits, spaces, '.', '-' and apostrophes."
+        return True, ""
+
+    def validate_book_id(self, value):
+        text = self._clean(value)
+        if not text:
+            return False, "Book ID cannot be empty."
+        if len(text) > 30:
+            return False, "Book ID must be at most 30 characters long."
+        if not self.BOOK_ID_RE.fullmatch(text):
+            return False, "Book ID may only contain letters, digits and hyphens."
+        return True, ""
+
+    def validate_book_title(self, value):
+        return self._check_text(value, "Book title", 1, 30)
+
+    def validate_author(self, value):
+        return self._check_text(value, "Author", 1, 20)
+
+    def validate_category(self, value):
+        return self._check_text(value, "Category", 1, 10, required=False)
+
+    def validate_publisher(self, value):
+        return self._check_text(value, "Publisher", 1, 30, required=False)
+
+    def validate_tel(self, value):
+        text = self._clean(value)
+        if not text:
+            return True, ""
+        if len(text) > 30:
+            return False, "Contact information must be at most 30 characters long."
+        if not self.TEL_RE.fullmatch(text):
+            return False, "Contact must be a valid phone number or email address."
+        return True, ""
+
+    def validate_date(self, value):
+        """Accepts YYYY-MM-DD (also '/' or '.' separators, unpadded month/day, optional time).
+        The calendar date must exist (e.g. 2023-02-29 is rejected)."""
+        if isinstance(value, date):
+            return True, ""
+        text = self._clean(value)
+        if not text:
+            return False, "Date cannot be empty. Use the format YYYY-MM-DD."
+        match = self.DATE_RE.fullmatch(text)
+        if not match:
+            return False, "Invalid date format. Use YYYY-MM-DD."
+        year, month, day = (int(part) for part in match.groups())
+        try:
+            date(year, month, day)
+        except ValueError:
+            return False, "This date does not exist in the calendar."
+        return True, ""
+
+    def validate_optional_date(self, value):
+        if not self._clean(value):
+            return True, ""
+        return self.validate_date(value)
+
+    def validate_non_negative_int(self, value, label="Value", max_value=1000000):
+        text = self._clean(value)
+        if not re.fullmatch(r"\d+", text):
+            return False, f"{label} must be a non-negative whole number."
+        if int(text) > max_value:
+            return False, f"{label} must not exceed {max_value}."
+        return True, ""
+
+
+validator = Validator()
+</file>

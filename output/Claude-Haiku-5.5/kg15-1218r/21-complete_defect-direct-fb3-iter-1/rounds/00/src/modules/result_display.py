@@ -1,0 +1,120 @@
+"""Presentation of draw results, fairness reports and TXT export."""
+
+import datetime
+
+from modules.employee_manager import department_of
+from modules.fairness import FairnessAnalyzer
+from utils.console import colorize, prize_color
+from utils.file_utils import FileUtils
+
+SIGNIFICANCE_LEVEL = 0.05
+_ROW_FORMAT = "{:<6}{:<16}{:<14}{:<12}{:<10}{:<16}"
+_TABLE_HEADER = ("No.", "Name", "Employee ID", "Department", "Points", "Tenure(months)")
+
+
+def format_employee_rows(employees):
+    """Return table lines (header, separator, rows) for a list of employees."""
+    header = _ROW_FORMAT.format(*_TABLE_HEADER)
+    lines = [header, "-" * len(header)]
+    for index, emp in enumerate(employees, start=1):
+        lines.append(_ROW_FORMAT.format(
+            index,
+            emp["name"],
+            emp["employee_id"],
+            department_of(emp["employee_id"]),
+            emp["score"],
+            emp["tenure"],
+        ))
+    return lines
+
+
+class ResultDisplay:
+    """Displays draw results and fairness reports, and saves them to TXT files."""
+
+    def __init__(self, file_utils=None):
+        self.file_utils = file_utils or FileUtils()
+        self.results = {}
+        self.analyzer = FairnessAnalyzer()
+
+    def set_results(self, results):
+        self.results = dict(results) if results else {}
+
+    def display_results(self):
+        """Print winners grouped by prize with per-prize terminal colors."""
+        if not self.results:
+            print("No draw results available.")
+            return
+        for position, (name, winners) in enumerate(self.results.items()):
+            color = prize_color(position)
+            print(colorize(f"\n=== {name} ({len(winners)} winner(s)) ===", color))
+            if not winners:
+                print(colorize("  No winners.", color))
+                continue
+            for line in format_employee_rows(winners):
+                print(colorize(line, color))
+
+    def display_fairness_report(self, employees):
+        """Print the fairness report in English."""
+        print("\n".join(self._fairness_lines(employees)))
+
+    def generate_report_content(self, employees):
+        """Return the full text content for the TXT report."""
+        lines = [
+            "Cheng Qingdao District 1 Lottery Report",
+            f"Generated at: {datetime.datetime.now():%Y-%m-%d %H:%M:%S}",
+            "",
+            "=== Draw Results ===",
+        ]
+        if not self.results:
+            lines.append("No draw results available.")
+        for name, winners in self.results.items():
+            lines.append("")
+            lines.append(f"[{name}] ({len(winners)} winner(s))")
+            if not winners:
+                lines.append("  No winners.")
+                continue
+            lines.extend(format_employee_rows(winners))
+        lines.append("")
+        lines.extend(self._fairness_lines(employees))
+        return "\n".join(lines) + "\n"
+
+    def save_report(self, employees):
+        """Save the report as a TXT file and return its absolute path."""
+        content = self.generate_report_content(employees)
+        filename = self.file_utils.timestamped_filename("lottery_report")
+        return self.file_utils.write_text(filename, content)
+
+    def _fairness_lines(self, employees):
+        lines = ["=== Fairness Report ==="]
+        report = self.analyzer.analyze(employees, self.results)
+        if report is None:
+            lines.append("No winners to analyze.")
+            return lines
+
+        lines.append(f"Total employees: {report['total_employees']}")
+        lines.append(f"Unique winners: {report['winner_count']}")
+        lines.append("")
+        lines.append("[1] Participation points: winners vs overall mean (Z-test)")
+        lines.append(f"  Overall mean points : {report['population_mean']:.2f}")
+        lines.append(f"  Winners mean points : {report['winner_mean']:.2f}")
+        lines.append(f"  Z statistic         : {report['z']:.4f}")
+        lines.append(f"  Two-sided p-value   : {report['p_value']:.4f}")
+        if report["zero_variance"]:
+            lines.append("  Note: all employees have identical points; the test is not meaningful.")
+        elif report["p_value"] >= SIGNIFICANCE_LEVEL:
+            lines.append("  Interpretation: no significant difference (p >= 0.05).")
+        else:
+            lines.append("  Interpretation: significant difference detected (p < 0.05).")
+
+        lines.append("")
+        lines.append("[2] Department winner ratio vs department proportion")
+        lines.append(
+            f"  {'Dept':<6}{'Headcount':<11}{'Head%':<10}{'Winners':<9}{'Win%':<10}{'Diff%':<10}"
+        )
+        for dept in report["departments"]:
+            lines.append(
+                f"  {dept['department']:<6}{dept['headcount']:<11}"
+                f"{dept['headcount_ratio'] * 100:<10.2f}{dept['winners']:<9}"
+                f"{dept['winner_ratio'] * 100:<10.2f}{dept['difference'] * 100:<+10.2f}"
+            )
+        return lines

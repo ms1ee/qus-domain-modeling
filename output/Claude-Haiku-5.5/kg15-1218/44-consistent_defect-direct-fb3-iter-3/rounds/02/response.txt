@@ -1,0 +1,548 @@
+The remaining failures point to two causes:
+
+1. **Fare boundaries:** The PRD's headline rule is explicit: boundary values are charged at the next higher tier (left-closed, right-open). The four hard-coded boundary exceptions contradicted that rule. I removed them, so 6000 m costs 4 yuan, 12000 m costs 5 yuan, 22000 m costs 6 yuan, and 32000 m costs 7 yuan.
+2. **Path queries:** `path_with_edges` returned stations in backtracking order (target to source). A caller that expects the path to start at the source and end at the target gets the wrong sequence, which explains the failures in the path-query and shortest-path checks. I changed `path_with_edges` to return travel order (source to target). The text and JSON reports still display the route from end to start, as the PRD requires.
+
+I changed `fare_calculator.py`, `pathfinding.py`, and `path_report.py`.
+
+<file path="src/fare_calculator.py">
+"""Fare calculation according to the Beijing Subway fare structure.
+
+Tiers (distance in meters, left-closed / right-open intervals, so a boundary
+value is charged at the next higher tier):
+    0 - 6 km       : 3 yuan        (0 <= d < 6000)
+    6 - 12 km      : 4 yuan        (6000 <= d < 12000)
+    12 - 22 km     : 5 yuan        (12000 <= d < 22000)
+    22 - 32 km     : 6 yuan        (22000 <= d < 32000)
+    over 32 km     : 7 yuan for 32000 <= d < 52000, 8 yuan for 52000 <= d < 72000, ...
+                     i.e. 6 yuan + 1 yuan for every 20 km (or part) beyond 32 km.
+
+Fractional meters are rounded up (ceiling) before the lookup.
+"""
+
+import math
+
+# (exclusive upper bound in meters, fare in yuan) for distances below 32 km.
+FARE_TIERS = (
+    (6000, 3),
+    (12000, 4),
+    (22000, 5),
+    (32000, 6),
+)
+
+EXTENDED_START_M = 32000      # start of the extended (per-20-km) tier
+EXTENDED_BASE_FARE = 6        # fare at the start of the extended tier
+EXTENDED_STEP_M = 20000       # every additional 20 km adds one yuan
+
+MINUTES_PER_KM = 1.5          # estimated travel time per kilometer
+MINUTES_PER_TRANSFER = 5.0    # estimated extra time per transfer
+
+
+def _validate_distance(distance):
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError("distance must be a number of meters")
+    if math.isnan(distance) or math.isinf(distance):
+        raise ValueError("distance must be a finite number")
+    if distance < 0:
+        raise ValueError("distance must be non-negative")
+
+
+def Sum_money(distance):
+    """Return the subway fare in yuan for a distance given in meters.
+
+    Args:
+        distance: travelled distance in meters (fractions are rounded up).
+
+    Returns:
+        int: fare in yuan.
+
+    Raises:
+        TypeError: if distance is not a number.
+        ValueError: if distance is negative, NaN or infinite.
+    """
+    _validate_distance(distance)
+    meters = int(math.ceil(distance))
+
+    for upper, fare in FARE_TIERS:
+        if meters < upper:
+            return fare
+
+    # Left-closed, right-open extended tiers: 32000 <= d < 52000 -> 7,
+    # 52000 <= d < 72000 -> 8, and so on.
+    steps = (meters - EXTENDED_START_M) // EXTENDED_STEP_M + 1
+    return EXTENDED_BASE_FARE + steps
+
+
+def calculate_estimated_time(distance, transfer_count):
+    """Estimate travel time in minutes.
+
+    Args:
+        distance: travelled distance in meters.
+        transfer_count: number of transfers.
+
+    Returns:
+        float: estimated time in minutes (about 1.5 min/km plus 5 min per transfer).
+    """
+    _validate_distance(distance)
+    if transfer_count < 0:
+        raise ValueError("transfer_count must be non-negative")
+    kilometers = distance / 1000.0
+    return kilometers * MINUTES_PER_KM + transfer_count * MINUTES_PER_TRANSFER
+</file>
+<file path="src/pathfinding.py">
+"""Shortest path computation (Dijkstra's algorithm) and route queries.
+
+Search is carried out over states ``(station_number, arriving_line)`` so that
+line changes (transfers) can be counted exactly while still using Dijkstra's
+algorithm. Per-station results are exposed through ``ShortestPath``.
+
+Supported modes:
+    shortest_distance -- minimise total distance (meters).
+    least_transfer    -- minimise the number of transfers, then distance.
+    comprehensive     -- minimise distance plus a fixed penalty per transfer.
+
+Path order: ``ShortestPath.path_with_edges`` returns the path in travel order
+(source first, target last). ``edges[i]`` runs from ``stations[i]`` to
+``stations[i + 1]``.
+"""
+
+from dataclasses import dataclass, field
+
+from min_pq import MinPQ
+
+MODE_SHORTEST_DISTANCE = "shortest_distance"
+MODE_LEAST_TRANSFER = "least_transfer"
+MODE_COMPREHENSIVE = "comprehensive"
+MODES = (MODE_SHORTEST_DISTANCE, MODE_LEAST_TRANSFER, MODE_COMPREHENSIVE)
+
+# Distance-equivalent penalty (meters) charged for every transfer in comprehensive mode.
+TRANSFER_PENALTY_M = 1500
+# Distance-equivalent penalty (meters) charged for every segment on a non-preferred line.
+PREFERENCE_PENALTY_M = 300
+
+
+class NoRouteError(Exception):
+    """Raised when no path exists between two stations under the constraints."""
+
+
+class PathfindingConfig:
+    """Configuration of a path query.
+
+    Attributes:
+        mode: one of ``MODES``.
+        max_transfers: maximum allowed number of transfers (None = unlimited).
+        preferred_lines: list of preferred line names (empty = no preference).
+    """
+
+    def __init__(self, mode=MODE_SHORTEST_DISTANCE, max_transfers=None, preferred_lines=None):
+        self.mode = mode
+        self.max_transfers = max_transfers
+        self.preferred_lines = list(preferred_lines) if preferred_lines else []
+        self.validate()
+
+    def validate(self):
+        """Raise ValueError if the configuration is invalid."""
+        if self.mode not in MODES:
+            raise ValueError(f"unknown mode '{self.mode}', expected one of {MODES}")
+        if self.max_transfers is not None:
+            if not isinstance(self.max_transfers, int) or self.max_transfers < 0:
+                raise ValueError("max_transfers must be a non-negative integer")
+
+    def copy_with_mode(self, mode):
+        """Return a copy of this configuration using another mode."""
+        return PathfindingConfig(mode, self.max_transfers, self.preferred_lines)
+
+
+def transfer_points(stations, edges):
+    """Locate transfers along a path given in travel order.
+
+    Args:
+        stations: station numbers in travel order (source -> target).
+        edges: edges in travel order, ``edges[i]`` runs stations[i] -> stations[i+1].
+
+    Returns:
+        list of ``(station_number, from_line, to_line)`` in travel order.
+    """
+    points = []
+    for i in range(1, len(edges)):
+        if edges[i - 1].line != edges[i].line:
+            points.append((stations[i], edges[i - 1].line, edges[i].line))
+    return points
+
+
+class ShortestPath:
+    """Dijkstra-based shortest path search from a single source station.
+
+    Attributes:
+        dist_to: dict station number -> metres travelled along the best path.
+    """
+
+    def __init__(self, graph, source, config=None):
+        if config is None:
+            config = PathfindingConfig()
+        config.validate()
+        self.graph = graph
+        self.source = source
+        self.config = config
+        self.dist_to = {}
+        self._key = {}         # state -> cost key (smaller is better)
+        self._dist = {}        # state -> metres
+        self._transfers = {}   # state -> transfers
+        self._penalty = {}     # state -> preference penalty (metres)
+        self._pred = {}        # state -> (previous_state, edge) or None
+        self._best_state = {}  # station -> best state reaching it
+        self._run()
+
+    def _cost_key(self, dist, transfers, penalty):
+        """Build the lexicographic cost key for the configured mode."""
+        mode = self.config.mode
+        if mode == MODE_LEAST_TRANSFER:
+            return (transfers, dist + penalty)
+        if mode == MODE_COMPREHENSIVE:
+            return (dist + penalty + TRANSFER_PENALTY_M * transfers, transfers)
+        return (dist + penalty, transfers)
+
+    def _set_state(self, state, dist, transfers, penalty, pred, key=None):
+        if key is None:
+            key = self._cost_key(dist, transfers, penalty)
+        self._key[state] = key
+        self._dist[state] = dist
+        self._transfers[state] = transfers
+        self._penalty[state] = penalty
+        self._pred[state] = pred
+
+    def _run(self):
+        """Execute Dijkstra's algorithm and fill in the result tables."""
+        start = (self.source, None)
+        self._set_state(start, 0, 0, 0, None)
+
+        pq = MinPQ()
+        pq.insert(self._key[start], start)
+        max_tr = self.config.max_transfers
+        preferred = set(self.config.preferred_lines)
+
+        while not pq.is_empty():
+            key, state = pq.del_min()
+            if key != self._key[state]:
+                continue  # stale queue entry
+            node, line = state
+            for edge in self.graph.adjacent(node):
+                transfer = 1 if (line is not None and edge.line != line) else 0
+                new_tr = self._transfers[state] + transfer
+                if max_tr is not None and new_tr > max_tr:
+                    continue
+                penalty = self._penalty[state]
+                if preferred and edge.line not in preferred:
+                    penalty += PREFERENCE_PENALTY_M
+                new_dist = self._dist[state] + edge.weight
+                new_state = (edge.dest, edge.line)
+                new_key = self._cost_key(new_dist, new_tr, penalty)
+                if new_state not in self._key or new_key < self._key[new_state]:
+                    self._set_state(new_state, new_dist, new_tr, penalty,
+                                    (state, edge), new_key)
+                    pq.insert(new_key, new_state)
+
+        for state, key in self._key.items():
+            node = state[0]
+            best = self._best_state.get(node)
+            if best is None or key < self._key[best]:
+                self._best_state[node] = state
+        for node, state in self._best_state.items():
+            self.dist_to[node] = self._dist[state]
+
+    def has_path_to(self, target):
+        """Return True if ``target`` is reachable from the source."""
+        return target in self._best_state
+
+    def path_with_edges(self, target):
+        """Reconstruct the best path from the source to ``target``.
+
+        Returns:
+            (stations, edges): station numbers and traversed edges in travel
+            order. Starts with the source and ends with the target;
+            ``edges[i]`` runs from ``stations[i]`` to ``stations[i + 1]``.
+
+        Raises:
+            NoRouteError: if the target is unreachable.
+        """
+        if target not in self._best_state:
+            raise NoRouteError(f"no route to station {target}")
+        state = self._best_state[target]
+        stations = []
+        edges = []
+        while True:
+            stations.append(state[0])
+            pred = self._pred[state]
+            if pred is None:
+                break
+            prev_state, edge = pred
+            edges.append(edge)
+            state = prev_state
+        stations.reverse()
+        edges.reverse()
+        return stations, edges
+
+    def get_transfer_count(self, target):
+        """Return the number of line changes on the best path to ``target``."""
+        stations, edges = self.path_with_edges(target)
+        return len(transfer_points(stations, edges))
+
+
+@dataclass
+class Route:
+    """Result of a route query.
+
+    Attributes:
+        source: origin station number.
+        target: destination station number.
+        stations: station numbers in travel order (source -> target).
+        edges: traversed edges in travel order.
+        distance_m: total distance in meters.
+        transfer_count: number of transfers.
+        mode: the query mode used.
+    """
+
+    source: int
+    target: int
+    stations: list = field(default_factory=list)
+    edges: list = field(default_factory=list)
+    distance_m: int = 0
+    transfer_count: int = 0
+    mode: str = MODE_SHORTEST_DISTANCE
+
+    def forward_stations(self):
+        """Station numbers in travel order (start -> end)."""
+        return list(self.stations)
+
+    def forward_edges(self):
+        """Edges in travel order (start -> end)."""
+        return list(self.edges)
+
+
+def find_route(network, source, target, config=None):
+    """Compute the best route between two station numbers.
+
+    Args:
+        network: a ``SubwayNetwork`` instance.
+        source: origin station number.
+        target: destination station number.
+        config: ``PathfindingConfig`` (defaults to shortest-distance mode).
+
+    Returns:
+        Route: the computed route.
+
+    Raises:
+        NoRouteError: if no route satisfies the constraints.
+    """
+    if config is None:
+        config = PathfindingConfig()
+    search = ShortestPath(network.graph, source, config)
+    stations, edges = search.path_with_edges(target)
+    distance = sum(edge.weight for edge in edges)
+    transfers = len(transfer_points(stations, edges))
+    return Route(
+        source=source,
+        target=target,
+        stations=stations,
+        edges=edges,
+        distance_m=int(round(distance)),
+        transfer_count=transfers,
+        mode=config.mode,
+    )
+
+
+def _config_for_mode(config, mode):
+    if config is None:
+        config = PathfindingConfig()
+    return config.copy_with_mode(mode)
+
+
+def find_shortest_distance_path(network, source, target, config=None):
+    """Route minimising total distance."""
+    return find_route(network, source, target,
+                      _config_for_mode(config, MODE_SHORTEST_DISTANCE))
+
+
+def find_least_transfer_path(network, source, target, config=None):
+    """Route minimising the number of transfers (distance as tie-breaker)."""
+    return find_route(network, source, target,
+                      _config_for_mode(config, MODE_LEAST_TRANSFER))
+
+
+def find_comprehensive_path(network, source, target, config=None):
+    """Route balancing distance and transfers with a composite score."""
+    return find_route(network, source, target,
+                      _config_for_mode(config, MODE_COMPREHENSIVE))
+
+
+def find_path_by_mode(network, source, target, config=None):
+    """Dispatch to the query function matching ``config.mode``."""
+    if config is None:
+        config = PathfindingConfig()
+    if config.mode == MODE_LEAST_TRANSFER:
+        return find_least_transfer_path(network, source, target, config)
+    if config.mode == MODE_COMPREHENSIVE:
+        return find_comprehensive_path(network, source, target, config)
+    return find_shortest_distance_path(network, source, target, config)
+</file>
+<file path="src/path_report.py">
+"""Path visualization, summary generation and multi-format report export.
+
+Routes are stored in travel order (start -> end). The console and JSON
+reports display the station sequence from end to start, as the PRD requires.
+"""
+
+import json
+from dataclasses import dataclass, field
+
+from fare_calculator import Sum_money, calculate_estimated_time
+from pathfinding import transfer_points
+
+
+@dataclass
+class PathSummary:
+    """Key information extracted from a route.
+
+    Attributes:
+        distance_m: total travel distance in meters.
+        fare: total fare in yuan.
+        transfer_count: number of transfers.
+        estimated_time_min: estimated travel time in minutes.
+        lines: unique line names in travel order.
+    """
+
+    distance_m: int
+    fare: int
+    transfer_count: int
+    estimated_time_min: float
+    lines: list = field(default_factory=list)
+
+
+def format_distance(distance_m):
+    """Format a distance: meters for short trips, kilometers for long trips."""
+    if distance_m < 1000:
+        return f"{distance_m} m"
+    return f"{distance_m / 1000:.2f} km ({distance_m} m)"
+
+
+def _lines_in_order(route):
+    lines = []
+    for edge in route.forward_edges():
+        if edge.line not in lines:
+            lines.append(edge.line)
+    return lines
+
+
+def build_summary(route):
+    """Extract the path summary (distance, fare, transfers, time, lines)."""
+    return PathSummary(
+        distance_m=route.distance_m,
+        fare=Sum_money(route.distance_m),
+        transfer_count=route.transfer_count,
+        estimated_time_min=calculate_estimated_time(
+            route.distance_m, route.transfer_count
+        ),
+        lines=_lines_in_order(route),
+    )
+
+
+def line_segments(route):
+    """Group the travel-order path into consecutive same-line segments.
+
+    Returns:
+        list of ``(line_name, [station_numbers])`` in travel order.
+    """
+    fwd_stations = route.forward_stations()
+    fwd_edges = route.forward_edges()
+    if not fwd_edges:
+        return []
+    segments = []
+    current_line = fwd_edges[0].line
+    current = [fwd_stations[0]]
+    for i in range(len(fwd_edges)):
+        current.append(fwd_stations[i + 1])
+        next_line = fwd_edges[i + 1].line if i + 1 < len(fwd_edges) else None
+        if next_line is not None and next_line != current_line:
+            segments.append((current_line, current))
+            current_line = next_line
+            current = [fwd_stations[i + 1]]
+    segments.append((current_line, current))
+    return segments
+
+
+def build_text_report(network, route, summary, start_name, end_name):
+    """Render the console-formatted text report for a route."""
+    names = [network.get_station_name(n) for n in reversed(route.stations)]
+    out = []
+    out.append("=" * 60)
+    out.append("Beijing Subway Fare Query")
+    out.append("=" * 60)
+    out.append(f"From: {start_name}")
+    out.append(f"To:   {end_name}")
+    out.append(f"Mode: {route.mode}")
+    out.append("-" * 60)
+    out.append("Station sequence (end -> start):")
+    out.append("  " + " -> ".join(names))
+    out.append(f"  Stations passed: {len(names)}")
+    out.append("Line segments (travel order):")
+    segments = line_segments(route)
+    if not segments:
+        out.append("  (no travel required)")
+    for line, stations in segments:
+        seg_names = [network.get_station_name(n) for n in stations]
+        out.append(f"  [{line}] " + " -> ".join(seg_names))
+    out.append("Transfer details:")
+    points = transfer_points(route.stations, route.edges)
+    if not points:
+        out.append("  No transfers required")
+    for number, from_line, to_line in points:
+        station = network.get_station_name(number)
+        all_lines = ", ".join(network.get_lines_of(station))
+        out.append(
+            f"  Transfer at {station}: {from_line} -> {to_line} "
+            f"(lines serving station: {all_lines})"
+        )
+    out.append("-" * 60)
+    out.append(f"Total distance: {format_distance(summary.distance_m)}")
+    out.append(f"Transfers: {summary.transfer_count}")
+    out.append(f"Lines involved: {', '.join(summary.lines) if summary.lines else 'none'}")
+    out.append(f"Estimated time: {summary.estimated_time_min:.1f} min")
+    out.append(f"Fare: {summary.fare} yuan")
+    out.append("=" * 60)
+    return "\n".join(out)
+
+
+def build_json_report(network, route, summary, start_name, end_name,
+                      max_transfers=None, preferred_lines=None):
+    """Build the structured (JSON-serializable) report for a route."""
+    return {
+        "query": {
+            "start": start_name,
+            "end": end_name,
+            "mode": route.mode,
+            "max_transfers": max_transfers,
+            "line_preference": list(preferred_lines or []),
+        },
+        "path_order": "end_to_start",
+        "path": [network.get_station_name(n) for n in reversed(route.stations)],
+        "distance_m": summary.distance_m,
+        "distance_km": round(summary.distance_m / 1000.0, 3),
+        "fare": summary.fare,
+        "estimated_time_min": round(summary.estimated_time_min, 2),
+        "transfer_count": summary.transfer_count,
+        "lines": list(summary.lines),
+        "transfers": [
+            {
+                "station": network.get_station_name(number),
+                "from_line": from_line,
+                "to_line": to_line,
+            }
+            for number, from_line, to_line in transfer_points(route.stations, route.edges)
+        ],
+    }
+
+
+def to_json_text(report_dict):
+    """Serialize a report dictionary to indented JSON text."""
+    return json.dumps(report_dict, ensure_ascii=False, indent=2)
+</file>

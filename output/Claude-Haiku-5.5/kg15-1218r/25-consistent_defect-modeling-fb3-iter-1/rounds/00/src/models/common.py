@@ -1,0 +1,58 @@
+"""Shared numerical helpers for the compartmental models."""
+
+import logging
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+def simulation_steps(days, dt):
+    """Number of fixed integration steps needed to cover ``days`` with step ``dt``."""
+    return max(1, int(round(float(days) / float(dt))))
+
+
+def integrate_rk4(rhs, y0, days, dt):
+    """Integrate dy/dt = rhs(y) with a fixed-step classical Runge-Kutta scheme.
+
+    Compartment values are clipped at zero after every step so that
+    round-off can never produce negative populations.
+
+    Returns
+    -------
+    trajectory : ndarray of shape (steps + 1, n_compartments)
+    steps : int, number of integration steps actually used
+    """
+    steps = simulation_steps(days, dt)
+    h = float(days) / steps
+    y = np.asarray(y0, dtype=float)
+    trajectory = np.empty((steps + 1, y.size))
+    trajectory[0] = y
+    for k in range(steps):
+        k1 = rhs(y)
+        k2 = rhs(y + 0.5 * h * k1)
+        k3 = rhs(y + 0.5 * h * k2)
+        k4 = rhs(y + h * k3)
+        y = np.maximum(y + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4), 0.0)
+        trajectory[k + 1] = y
+    return trajectory, steps
+
+
+def sample_daily(trajectory, days, steps):
+    """Pick the trajectory values at integer days 0..days (one value per day)."""
+    indices = np.rint(np.arange(int(days) + 1) * steps / float(days)).astype(int)
+    indices = np.clip(indices, 0, steps)
+    return trajectory[indices]
+
+
+def basic_reproduction_number(numerator, gamma):
+    """Return numerator / gamma, handling gamma == 0 without division errors.
+
+    With no recovery the reproduction number is unbounded, so ``inf`` is
+    returned and a warning is logged.
+    """
+    if gamma == 0:
+        logger.warning("Recovery rate gamma=0: R0 is undefined (infinite); "
+                       "the model reduces to an SI-type model without removal")
+        return float("inf")
+    return numerator / gamma

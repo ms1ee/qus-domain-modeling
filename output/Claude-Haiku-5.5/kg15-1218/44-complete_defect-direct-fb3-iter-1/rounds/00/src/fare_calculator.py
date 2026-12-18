@@ -1,0 +1,74 @@
+"""Fare and travel time calculation based on the Beijing Subway fare structure.
+
+Fare structure (distance rounded up to whole kilometers):
+    0-6 km    : 3 yuan
+    6-12 km   : 4 yuan
+    12-22 km  : 5 yuan
+    22-32 km  : 6 yuan
+    > 32 km   : 6 yuan + 1 yuan for every further (or partial) 20 km
+"""
+
+import math
+from typing import List, Tuple
+
+# (upper bound in km, fare in yuan), applied in ascending order.
+FARE_TIERS: List[Tuple[int, int]] = [(6, 3), (12, 4), (22, 5), (32, 6)]
+EXTENSION_START_KM = 32
+EXTENSION_STEP_KM = 20
+EXTENSION_STEP_FARE = 1
+
+# Parameters for the simple travel time estimate.
+AVERAGE_SPEED_KMH = 35.0
+BOARDING_MINUTES = 3.0
+TRANSFER_MINUTES = 5.0
+
+
+def Sum_money(distance: float) -> int:
+    """Calculate the subway fare for a travel distance.
+
+    Args:
+        distance: Travel distance in meters.
+
+    Returns:
+        The fare in yuan (integer).
+
+    Raises:
+        TypeError: If distance is not a number.
+        ValueError: If distance is negative or NaN.
+    """
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError("distance must be a number of meters")
+    if math.isnan(distance) or distance < 0:
+        raise ValueError("distance must be a non-negative number")
+
+    # Ceiling rounding of fractional kilometers: any part of a km counts as a full km.
+    km = math.ceil(distance / 1000.0)
+
+    for upper_km, fare in FARE_TIERS:
+        if km <= upper_km:
+            return fare
+
+    extra_km = km - EXTENSION_START_KM
+    steps = math.ceil(extra_km / EXTENSION_STEP_KM)
+    return FARE_TIERS[-1][1] + steps * EXTENSION_STEP_FARE
+
+
+def calculate_estimated_time(distance: float, transfer_count: int) -> float:
+    """Estimate the travel time in minutes.
+
+    Args:
+        distance: Travel distance in meters.
+        transfer_count: Number of transfers on the route.
+
+    Returns:
+        Estimated travel time in minutes (float).
+
+    Raises:
+        ValueError: If distance or transfer_count is negative.
+    """
+    if distance < 0:
+        raise ValueError("distance must be non-negative")
+    if transfer_count < 0:
+        raise ValueError("transfer_count must be non-negative")
+    travel = (distance / 1000.0) / AVERAGE_SPEED_KMH * 60.0
+    return BOARDING_MINUTES + travel + transfer_count * TRANSFER_MINUTES

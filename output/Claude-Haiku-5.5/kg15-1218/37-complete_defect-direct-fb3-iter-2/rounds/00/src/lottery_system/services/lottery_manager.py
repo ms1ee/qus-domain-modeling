@@ -1,0 +1,75 @@
+"""Lottery rule engine and draw execution."""
+from __future__ import annotations
+
+import random
+
+from lottery_system.models import Prize, User
+
+CHENG_RU_GROUP = "Cheng Ru Group"
+LI_BIN = "Li Bin"
+CHEN_QIXIAN = "Chen Qixian"
+JIN_DUO = "Jin Duo"
+MA_JIAQI = "Ma Jiaqi"
+PROTECTED_PREDECESSORS = (CHEN_QIXIAN, JIN_DUO)
+
+
+class LotteryManager:
+    """Executes draws while applying the lottery rules.
+
+    Rules:
+      1. Previous winners are always excluded (anti-duplication).
+      2. Lottery person "Li Bin": only previous winners are filtered;
+         prize avoidance groups are NOT applied.
+      3. Cheng Ru Group protection: if neither of the two most recent draws by
+         Chen Qixian / Jin Duo produced a Cheng Ru Group member, the next draw
+         by Ma Jiaqi is limited to Cheng Ru Group members (overriding the prize's
+         avoidance groups). If no such member is left, the normal rules apply.
+      4. Otherwise, members of the prize's avoidance groups are excluded.
+    """
+
+    def __init__(self, users: list[User], rng: random.Random | None = None) -> None:
+        self._users = list(users)
+        self._rng = rng or random.Random()
+        self._winner_names: set[str] = set()
+        # Cheng Ru Group presence (True = winner belongs to Cheng Ru Group) of the
+        # last draws made by Chen Qixian / Jin Duo, at most two entries.
+        self.last_two_draw_results: list[bool] = []
+
+    def is_winner(self, user: User) -> bool:
+        return user.name in self._winner_names
+
+    def eligible_count(self, prize: Prize) -> int:
+        return len(self._get_eligible_pool(prize))
+
+    def draw_one(self, prize: Prize) -> User | None:
+        """Draw a single winner for the prize. Returns None if no candidate is eligible."""
+        pool = self._get_eligible_pool(prize)
+        if not pool:
+            return None
+        winner = self._rng.choice(pool)
+        self._winner_names.add(winner.name)
+        if prize.associated_drawer in PROTECTED_PREDECESSORS:
+            self._record_draw_result(winner.department == CHENG_RU_GROUP)
+        return winner
+
+    def _get_eligible_pool(self, prize: Prize) -> list[User]:
+        base = [u for u in self._users if u.name not in self._winner_names]
+        drawer = prize.associated_drawer
+
+        if drawer == LI_BIN:
+            return base
+
+        if drawer == MA_JIAQI and self._cheng_ru_protection_active():
+            protected = [u for u in base if u.department == CHENG_RU_GROUP]
+            if protected:
+                return protected
+
+        avoided = set(prize.avoid_groups)
+        return [u for u in base if u.department not in avoided]
+
+    def _cheng_ru_protection_active(self) -> bool:
+        return len(self.last_two_draw_results) == 2 and not any(self.last_two_draw_results)
+
+    def _record_draw_result(self, has_cheng_ru_member: bool) -> None:
+        self.last_two_draw_results.append(has_cheng_ru_member)
+        self.last_two_draw_results = self.last_two_draw_results[-2:]

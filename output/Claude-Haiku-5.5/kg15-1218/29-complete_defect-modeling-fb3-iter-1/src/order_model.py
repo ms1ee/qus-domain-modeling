@@ -1,0 +1,95 @@
+"""Order data model."""
+
+import globalvar
+from path_planner import clamp_coordinate, to_cell_center, manhattan
+
+
+def _next_order_id() -> int:
+    """Return the next unique order ID and advance the global counter."""
+    counter = (globalvar.get_value("order_counter") or 0) + 1
+    globalvar.set_value("order_counter", counter)
+    return counter
+
+
+class Order:
+    """A food delivery order.
+
+    Input format is ``res_pos=(restaurant_x, restaurant_y)`` and
+    ``cus_pos=(customer_x, customer_y)``. Coordinates are normalised into the
+    map range (0-800) and converted to the centers of their grid cells.
+    Strict validation of user input is performed by the input manager.
+
+    Attributes:
+        id: Unique order identifier.
+        res_pos / cus_pos: Normalised input coordinates.
+        res_center / cus_center: Grid cell centers used for routing.
+        status: One of "pending", "assigned", "picking_up", "delivering",
+            "completed".
+        rider_id: ID of the assigned rider, or None.
+        start_time: Tick at which the order was created.
+        completion_time: Tick of delivery, or None.
+        distance: Manhattan distance between cell centers.
+        time_taken: Ticks from creation to delivery, or None.
+        efficiency: Distance per tick for completed orders, or None.
+    """
+
+    def __init__(self, res_pos, cus_pos) -> None:
+        """Create a new order.
+
+        Args:
+            res_pos: Sequence (restaurant_x, restaurant_y).
+            cus_pos: Sequence (customer_x, customer_y).
+        """
+        rx = clamp_coordinate(res_pos[0])
+        ry = clamp_coordinate(res_pos[1])
+        cx = clamp_coordinate(cus_pos[0])
+        cy = clamp_coordinate(cus_pos[1])
+
+        self.id: int = _next_order_id()
+        self.res_pos = (rx, ry)
+        self.cus_pos = (cx, cy)
+        self.res_center = (to_cell_center(rx), to_cell_center(ry))
+        self.cus_center = (to_cell_center(cx), to_cell_center(cy))
+        self.status: str = "pending"
+        self.rider_id = None
+        self.start_time: int = globalvar.get_value("current_tick") or 0
+        self.completion_time = None
+        self.distance: float = float(manhattan(self.res_center, self.cus_center))
+        self.time_taken = None
+        self.efficiency = None
+
+    def assign_to(self, rider_id: int) -> None:
+        """Mark the order as assigned to the rider with ``rider_id``."""
+        self.rider_id = rider_id
+        self.status = "assigned"
+
+    def complete(self, completion_time: int) -> None:
+        """Mark the order as delivered and compute efficiency data.
+
+        Args:
+            completion_time: Tick at which the delivery finished.
+        """
+        self.status = "completed"
+        self.completion_time = completion_time
+        self.time_taken = max(completion_time - self.start_time, 0)
+        if self.time_taken > 0:
+            self.efficiency = self.distance / self.time_taken
+        else:
+            self.efficiency = self.distance
+
+    def to_dict(self) -> dict:
+        """Return a JSON-serialisable representation of the order."""
+        return {
+            "id": self.id,
+            "status": self.status,
+            "restaurant": list(self.res_pos),
+            "customer": list(self.cus_pos),
+            "restaurant_center": list(self.res_center),
+            "customer_center": list(self.cus_center),
+            "rider_id": self.rider_id,
+            "start_time": self.start_time,
+            "completion_time": self.completion_time,
+            "distance": self.distance,
+            "time_taken": self.time_taken,
+            "efficiency": self.efficiency,
+        }
