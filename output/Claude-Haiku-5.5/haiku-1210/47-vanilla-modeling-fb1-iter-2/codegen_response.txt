@@ -1,0 +1,3112 @@
+I've written the full program as 31 source files under `src/`, plus `src/requirements.txt`. Nothing was run, so treat it as untested.
+
+Notes on the implementation:
+
+- **Database:** SQLite is the only backend, so `config/database_mode.py` falls back to SQLite when MySQL is requested. `utils/database.py` creates the three PRD tables on import.
+- **Schema deviations:** `user_book.StudentId` is `CHAR(20)` and `BookId` is `CHAR(30)` instead of the PRD's `CHAR(10)` and `CHAR(6)`, because the validation rules allow longer IDs.
+- **Circulation history:** the PRD's `(StudentId, BookId)` primary key keeps one row per user-book pair, so a re-borrow or re-reservation overwrites the earlier history row.
+- **Reservation queue:** a returned copy goes to the first reserver in line. Other users cannot borrow it while earlier reservations are pending.
+- **Same-day returns:** a return dated the same day as the borrow is accepted, not only later days.
+- **Default admin:** on first start, if no administrator exists, an account `admin` / `admin123` is created. Change the password through User management.
+- **Imports:** passwords in import files are plaintext and are hashed on import. User exports omit passwords.
+- **Run command:** the entry point is `python src/main.py`, not `python main.py`, because the packages live under `src/`.
+
+<file path="src/requirements.txt">
+matplotlib>=3.5
+</file>
+
+<file path="src/config/__init__.py">
+"""Configuration package for the Library Management System."""
+</file>
+
+<file path="src/config/settings.py">
+"""Global configuration for the Library Management System."""
+
+import os
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
+
+FILE_PATHS = {
+    "project_root": PROJECT_ROOT,
+    "data_dir": DATA_DIR,
+    "database_file": os.path.join(DATA_DIR, "library.db"),
+    "charts_dir": os.path.join(DATA_DIR, "charts"),
+    "backup_dir": os.path.join(DATA_DIR, "backup"),
+    "export_dir": os.path.join(DATA_DIR, "export"),
+    "log_dir": os.path.join(PROJECT_ROOT, "logs"),
+    "log_file": os.path.join(PROJECT_ROOT, "logs", "system.log"),
+}
+
+APP_NAME = "Library Management System"
+APP_VERSION = "1.0.0"
+
+LOAN_LIMITS = {"user": 5, "admin": 10}
+LOAN_PERIOD_DAYS = 30
+LOW_STOCK_THRESHOLD = 3
+BACKUP_INTERVAL_SECONDS = 24 * 60 * 60
+CHART_RETENTION_DAYS = 30
+DB_POOL_SIZE = 5
+DATE_FORMAT = "%Y-%m-%d"
+
+DEFAULT_ADMIN = {
+    "student_id": "admin",
+    "name": "Administrator",
+    "password": "admin123",
+}
+
+
+def ensure_directories() -> None:
+    """Create the output directories used by the application."""
+    for key in ("data_dir", "charts_dir", "backup_dir", "export_dir", "log_dir"):
+        os.makedirs(FILE_PATHS[key], exist_ok=True)
+</file>
+
+<file path="src/config/database_mode.py">
+"""Database mode selection. SQLite is the active backend in this build."""
+
+
+class DatabaseModeManager:
+    """Chooses which database backend is used."""
+
+    SQLITE = "sqlite"
+    MYSQL = "mysql"
+
+    def __init__(self) -> None:
+        self.current_mode = self.SQLITE
+        self.last_message = ""
+
+    def select_database_mode(self, prefer_sqlite: bool = True) -> str:
+        """Select the database mode. MySQL is not available here, so SQLite is used."""
+        if prefer_sqlite:
+            self.current_mode = self.SQLITE
+            self.last_message = "Using SQLite database."
+        else:
+            self.current_mode = self.SQLITE
+            self.last_message = "MySQL server is not available; falling back to SQLite."
+        return self.current_mode
+
+    def switch_to_sqlite(self) -> bool:
+        """Switch the active mode to SQLite."""
+        self.current_mode = self.SQLITE
+        self.last_message = "Switched to SQLite database."
+        return True
+
+
+db_mode_manager = DatabaseModeManager()
+</file>
+
+<file path="src/utils/__init__.py">
+"""Utility package: database, validators, logging, encryption and charts."""
+</file>
+
+<file path="src/utils/database.py">
+"""SQLite access layer: connection pool, transactions and schema initialisation."""
+
+import atexit
+import os
+import queue
+import sqlite3
+import threading
+from contextlib import contextmanager
+
+from config.settings import DB_POOL_SIZE, FILE_PATHS
+from utils.logger import log_error, log_system_event
+
+
+class DatabaseError(Exception):
+    """Raised when a database operation cannot be completed."""
+
+
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS user (
+        StudentId VARCHAR(20) PRIMARY KEY,
+        Name VARCHAR(20) NOT NULL,
+        Password VARCHAR(32) NOT NULL,
+        IsAdmin INTEGER DEFAULT 0,
+        tel VARCHAR(30),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book (
+        BookName VARCHAR(30) NOT NULL,
+        BookId CHAR(30) PRIMARY KEY,
+        Auth VARCHAR(20) NOT NULL,
+        Category VARCHAR(10),
+        Publisher VARCHAR(30),
+        PublishTime DATE,
+        NumStorage INTEGER DEFAULT 0,
+        NumCanBorrow INTEGER DEFAULT 0,
+        NumBookinged INTEGER DEFAULT 0,
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_book (
+        StudentId CHAR(20) NOT NULL,
+        BookId CHAR(30) NOT NULL,
+        BorrowTime DATE NOT NULL,
+        ReturnTime DATE,
+        BorrowState INTEGER DEFAULT 0 CHECK (BorrowState IN (0, 1)),
+        BookingState INTEGER DEFAULT 0,
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (StudentId, BookId),
+        FOREIGN KEY (StudentId) REFERENCES user (StudentId),
+        FOREIGN KEY (BookId) REFERENCES book (BookId)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_user_book_book ON user_book (BookId)",
+    "CREATE INDEX IF NOT EXISTS idx_user_book_user ON user_book (StudentId)",
+)
+
+TABLE_NAMES = ("user", "book", "user_book")
+
+
+class DatabaseManager:
+    """Thread-safe SQLite connection pool with parameterised query helpers."""
+
+    def __init__(self, db_path=None, pool_size=DB_POOL_SIZE, acquire_timeout=10):
+        self.db_path = db_path or FILE_PATHS["database_file"]
+        self.pool_size = max(1, int(pool_size))
+        self.acquire_timeout = acquire_timeout
+        self._pool = queue.Queue(maxsize=self.pool_size)
+        self._created = 0
+        self._guard = threading.Lock()
+
+    def _connect(self):
+        directory = os.path.dirname(self.db_path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=10,
+            check_same_thread=False,
+            isolation_level=None,  # autocommit; explicit BEGIN for transactions
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _acquire(self):
+        try:
+            return self._pool.get_nowait()
+        except queue.Empty:
+            pass
+        with self._guard:
+            if self._created < self.pool_size:
+                try:
+                    conn = self._connect()
+                except (sqlite3.Error, OSError) as exc:
+                    raise DatabaseError(f"Cannot connect to database: {exc}") from exc
+                self._created += 1
+                return conn
+        try:
+            return self._pool.get(timeout=self.acquire_timeout)
+        except queue.Empty as exc:
+            raise DatabaseError("Timed out waiting for a database connection.") from exc
+
+    def _release(self, conn):
+        try:
+            self._pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            finally:
+                with self._guard:
+                    self._created -= 1
+
+    @staticmethod
+    def _rollback(conn):
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+
+    def execute_query(self, sql, params=()):
+        """Run a SELECT and return rows as dictionaries. Returns [] on failure."""
+        conn = None
+        try:
+            conn = self._acquire()
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [dict(row) for row in rows]
+        except (sqlite3.Error, DatabaseError) as exc:
+            log_error("query", f"{exc}")
+            return []
+        finally:
+            if conn is not None:
+                self._release(conn)
+
+    def execute_update(self, sql, params=()) -> int:
+        """Run an INSERT/UPDATE/DELETE statement. Returns affected row count.
+
+        Raises DatabaseError on failure.
+        """
+        conn = None
+        try:
+            conn = self._acquire()
+            cursor = conn.execute(sql, tuple(params))
+            return cursor.rowcount
+        except (sqlite3.Error, DatabaseError) as exc:
+            log_error("update", f"{exc}")
+            raise DatabaseError(str(exc)) from exc
+        finally:
+            if conn is not None:
+                self._release(conn)
+
+    @contextmanager
+    def transaction(self):
+        """Open a write transaction (BEGIN IMMEDIATE). Commits on success, rolls back on error."""
+        conn = self._acquire()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except sqlite3.Error as exc:
+                self._rollback(conn)
+                log_error("transaction", f"{exc}")
+                raise DatabaseError(f"Transaction failed: {exc}") from exc
+            except BaseException:
+                self._rollback(conn)
+                raise
+        except sqlite3.Error as exc:
+            log_error("transaction", f"{exc}")
+            raise DatabaseError(f"Transaction could not start: {exc}") from exc
+        finally:
+            self._release(conn)
+
+    def test_connection(self) -> bool:
+        """Open a new connection to the current database file and run a trivial query."""
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            log_error("connection", f"connection test failed: {exc}")
+            return False
+
+    def describe_tables(self):
+        """Return {table_name: [column info dicts]} for the PRD tables."""
+        structure = {}
+        for table in TABLE_NAMES:
+            structure[table] = self.execute_query(f"PRAGMA table_info({table})")
+        return structure
+
+    def close_all(self) -> None:
+        """Close every pooled connection."""
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        with self._guard:
+            self._created = 0
+
+
+def init_database() -> bool:
+    """Create the user, book and user_book tables if they do not exist."""
+    try:
+        with db_manager.transaction() as conn:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+    except DatabaseError as exc:
+        print(f"Database initialisation failed: {exc}")
+        return False
+    log_system_event("DATABASE_INIT", f"schema ready at {db_manager.db_path}")
+    return True
+
+
+db_manager = DatabaseManager()
+atexit.register(db_manager.close_all)
+init_database()
+</file>
+
+<file path="src/utils/encrypt.py">
+"""Password hashing using MD5 (32 hexadecimal characters)."""
+
+import hashlib
+
+
+class Encryptor:
+    """Provides MD5 hashing for stored passwords."""
+
+    @staticmethod
+    def md5_hash(text: str) -> str:
+        """Return the 32-character MD5 hex digest of the given text."""
+        if text is None:
+            raise ValueError("Cannot hash an empty value.")
+        return hashlib.md5(str(text).encode("utf-8")).hexdigest()
+
+
+encryptor = Encryptor()
+</file>
+
+<file path="src/utils/validators.py">
+"""Input validation helpers. Every validator returns (is_valid, error_message)."""
+
+import re
+from datetime import datetime
+
+from config.settings import DATE_FORMAT
+
+VALID = (True, "")
+
+
+class Validator:
+    """Format and length validation for user and book data."""
+
+    _STUDENT_ID_RE = re.compile(r"[A-Za-z0-9]+")
+    _NAME_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z ]*")
+    _BOOK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-]*")
+    _FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f<>]")
+    _PHONE_RE = re.compile(r"\+?[0-9][0-9\- ]*[0-9]")
+    _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+    _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+    _DIGITS_RE = re.compile(r"\d+")
+
+    @staticmethod
+    def _text(value) -> str:
+        return "" if value is None else str(value).strip()
+
+    def _check_length(self, text, field, max_len):
+        if not text:
+            return False, f"{field} cannot be empty."
+        if len(text) > max_len:
+            return False, f"{field} cannot exceed {max_len} characters."
+        return VALID
+
+    def validate_student_id(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Student ID", 20)
+        if not ok:
+            return ok, msg
+        if not self._STUDENT_ID_RE.fullmatch(text):
+            return False, "Student ID may only contain letters and digits (no special characters)."
+        return VALID
+
+    def validate_name(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Name", 20)
+        if not ok:
+            return ok, msg
+        if not self._NAME_RE.fullmatch(text):
+            return False, "Name may only contain Chinese characters, English letters and spaces."
+        return VALID
+
+    def validate_password(self, value):
+        raw = "" if value is None else str(value)
+        if not raw:
+            return False, "Password cannot be empty."
+        if len(raw) < 6:
+            return False, "Password must be at least 6 characters long."
+        if len(raw) > 32:
+            return False, "Password cannot exceed 32 characters."
+        return VALID
+
+    def validate_tel(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Contact", 30)
+        if not ok:
+            return ok, msg
+        if self._PHONE_RE.fullmatch(text) or self._EMAIL_RE.fullmatch(text):
+            return VALID
+        return False, "Contact must be a phone number or an e-mail address."
+
+    def validate_book_id(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Book ID", 30)
+        if not ok:
+            return ok, msg
+        if not self._BOOK_ID_RE.fullmatch(text):
+            return False, "Book ID may only contain letters, digits and hyphens."
+        return VALID
+
+    def validate_book_name(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Book title", 30)
+        if not ok:
+            return ok, msg
+        if self._FORBIDDEN_RE.search(text):
+            return False, "Book title contains illegal characters."
+        return VALID
+
+    def validate_author(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Author", 20)
+        if not ok:
+            return ok, msg
+        if self._FORBIDDEN_RE.search(text):
+            return False, "Author name contains illegal characters."
+        return VALID
+
+    def validate_category(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Category", 10)
+        if not ok:
+            return ok, msg
+        if self._FORBIDDEN_RE.search(text):
+            return False, "Category contains illegal characters."
+        return VALID
+
+    def validate_publisher(self, value):
+        text = self._text(value)
+        ok, msg = self._check_length(text, "Publisher", 30)
+        if not ok:
+            return ok, msg
+        if self._FORBIDDEN_RE.search(text):
+            return False, "Publisher contains illegal characters."
+        return VALID
+
+    def validate_date(self, value):
+        text = self._text(value)
+        if not text:
+            return False, "Date cannot be empty. Use the format YYYY-MM-DD."
+        if not self._DATE_RE.fullmatch(text):
+            return False, "Invalid date format. Use YYYY-MM-DD."
+        try:
+            datetime.strptime(text, DATE_FORMAT)
+        except ValueError:
+            return False, f"'{text}' is not a valid calendar date."
+        return VALID
+
+    def validate_stock(self, value):
+        text = self._text(value)
+        if not text:
+            return False, "Stock quantity cannot be empty."
+        if not self._DIGITS_RE.fullmatch(text):
+            return False, "Stock quantity must be a non-negative integer."
+        if int(text) > 1000000:
+            return False, "Stock quantity is too large."
+        return VALID
+
+
+validator = Validator()
+</file>
+
+<file path="src/utils/logger.py">
+"""Operation, event and error logging written to logs/system.log."""
+
+import logging
+import os
+import threading
+
+from config.settings import FILE_PATHS
+
+_LOCK = threading.Lock()
+_LOGGER = None
+
+
+def _get_logger() -> logging.Logger:
+    global _LOGGER
+    with _LOCK:
+        if _LOGGER is not None:
+            return _LOGGER
+        logger = logging.getLogger("library_system")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if not logger.handlers:
+            try:
+                os.makedirs(FILE_PATHS["log_dir"], exist_ok=True)
+                handler = logging.FileHandler(FILE_PATHS["log_file"], encoding="utf-8")
+                handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+                logger.addHandler(handler)
+            except OSError as exc:
+                print(f"Warning: log file unavailable ({exc}); file logging disabled.")
+                logger.addHandler(logging.NullHandler())
+        _LOGGER = logger
+        return logger
+
+
+def _write(level: int, message: str) -> None:
+    try:
+        _get_logger().log(level, message)
+    except Exception:  # logging must never crash the application
+        pass
+
+
+def log_operation(operation: str, user, content: str) -> None:
+    """Record a user operation (login, borrow, data modification, ...)."""
+    user_text = user if user else "anonymous"
+    _write(logging.INFO, f"OPERATION | {operation} | user={user_text} | {content}")
+
+
+def log_system_event(event: str, content: str) -> None:
+    """Record a system-level event (startup, backup, schema init, ...)."""
+    _write(logging.INFO, f"SYSTEM | {event} | {content}")
+
+
+def log_error(operation: str, content: str) -> None:
+    """Record an error or exception."""
+    _write(logging.ERROR, f"ERROR | {operation} | {content}")
+
+
+def read_recent_logs(limit: int = 20):
+    """Return the last `limit` log lines, [] if no log yet, or None on file errors."""
+    try:
+        with open(FILE_PATHS["log_file"], "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError):
+        return None
+    return [line.rstrip("\n") for line in lines[-limit:]]
+</file>
+
+<file path="src/utils/chart_generator.py">
+"""Statistical chart generation with matplotlib, based on database query results."""
+
+import glob
+import os
+import time
+from datetime import datetime
+
+from config.settings import CHART_RETENTION_DAYS, FILE_PATHS
+from utils.database import db_manager
+from utils.logger import log_error
+
+
+class ChartGenerator:
+    """Creates PNG charts in data/charts."""
+
+    def __init__(self):
+        self.charts_dir = FILE_PATHS["charts_dir"]
+
+    @staticmethod
+    def _pyplot():
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        return plt
+
+    def _save(self, plt, figure, name):
+        try:
+            os.makedirs(self.charts_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            path = os.path.join(self.charts_dir, f"{name}_{stamp}.png")
+            figure.savefig(path, format="png", bbox_inches="tight")
+            return path
+        except OSError as exc:
+            log_error("chart", f"cannot save {name}: {exc}")
+            return None
+        finally:
+            plt.close(figure)
+
+    def generate_circulation_bar_chart(self, top_n=10):
+        """Horizontal bar chart of the most frequently circulated books."""
+        rows = db_manager.execute_query(
+            """
+            SELECT b.BookName AS BookName, COUNT(ub.StudentId) AS Times
+            FROM book b LEFT JOIN user_book ub ON ub.BookId = b.BookId
+            GROUP BY b.BookId, b.BookName
+            ORDER BY Times DESC, b.BookName
+            LIMIT ?
+            """,
+            (int(top_n),),
+        )
+        if not rows:
+            return None
+        plt = None
+        try:
+            plt = self._pyplot()
+            figure, axis = plt.subplots(figsize=(10, 6))
+            names = [str(r["BookName"])[:25] for r in rows][::-1]
+            values = [int(r["Times"]) for r in rows][::-1]
+            axis.barh(names, values, color="steelblue")
+            axis.set_title("Circulation frequency (most borrowed books)")
+            axis.set_xlabel("Circulation records")
+            figure.tight_layout()
+            return self._save(plt, figure, "circulation_bar")
+        except Exception as exc:
+            log_error("chart", f"circulation chart failed: {exc}")
+            if plt is not None:
+                plt.close("all")
+            return None
+
+    def generate_category_pie_chart(self):
+        """Pie chart of stock distribution by category."""
+        rows = db_manager.execute_query(
+            """
+            SELECT COALESCE(NULLIF(TRIM(Category), ''), 'Uncategorized') AS Category,
+                   SUM(NumStorage) AS Total
+            FROM book
+            GROUP BY 1
+            HAVING SUM(NumStorage) > 0
+            ORDER BY Total DESC
+            """
+        )
+        if not rows:
+            return None
+        plt = None
+        try:
+            plt = self._pyplot()
+            figure, axis = plt.subplots(figsize=(8, 8))
+            labels = [str(r["Category"]) for r in rows]
+            values = [int(r["Total"]) for r in rows]
+            axis.pie(values, labels=labels, autopct="%1.1f%%", startangle=90)
+            axis.set_title("Book stock by category")
+            axis.axis("equal")
+            return self._save(plt, figure, "category_pie")
+        except Exception as exc:
+            log_error("chart", f"pie chart failed: {exc}")
+            if plt is not None:
+                plt.close("all")
+            return None
+
+    def generate_stock_status_bar_chart(self, top_n=10):
+        """Grouped bar chart comparing total stock and currently available copies."""
+        rows = db_manager.execute_query(
+            """
+            SELECT BookName, NumStorage, NumCanBorrow
+            FROM book
+            ORDER BY NumStorage DESC, BookName
+            LIMIT ?
+            """,
+            (int(top_n),),
+        )
+        if not rows:
+            return None
+        plt = None
+        try:
+            plt = self._pyplot()
+            figure, axis = plt.subplots(figsize=(10, 6))
+            names = [str(r["BookName"])[:18] for r in rows]
+            stock = [int(r["NumStorage"] or 0) for r in rows]
+            available = [int(r["NumCanBorrow"] or 0) for r in rows]
+            indices = list(range(len(names)))
+            axis.bar([i - 0.2 for i in indices], stock, width=0.4, label="Stock")
+            axis.bar([i + 0.2 for i in indices], available, width=0.4, label="Available")
+            axis.set_xticks(indices)
+            axis.set_xticklabels(names, rotation=30, ha="right")
+            axis.set_ylabel("Copies")
+            axis.set_title("Stock vs. available copies")
+            axis.legend()
+            figure.tight_layout()
+            return self._save(plt, figure, "stock_bar")
+        except Exception as exc:
+            log_error("chart", f"stock chart failed: {exc}")
+            if plt is not None:
+                plt.close("all")
+            return None
+
+    def generate_all_charts(self):
+        """Generate every chart type and return the list of saved PNG paths."""
+        paths = []
+        for builder in (
+            self.generate_circulation_bar_chart,
+            self.generate_category_pie_chart,
+            self.generate_stock_status_bar_chart,
+        ):
+            path = builder()
+            if path:
+                paths.append(path)
+        return paths
+
+    def clean_old_charts(self, days=CHART_RETENTION_DAYS) -> int:
+        """Delete chart PNG files older than the retention period. Returns the removed count."""
+        cutoff = time.time() - days * 86400
+        removed = 0
+        for path in glob.glob(os.path.join(self.charts_dir, "*.png")):
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError as exc:
+                log_error("chart", f"cannot remove {path}: {exc}")
+        return removed
+
+
+chart_generator = ChartGenerator()
+</file>
+
+<file path="src/models/__init__.py">
+"""Domain models for users and books."""
+</file>
+
+<file path="src/models/user.py">
+"""User domain model."""
+
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass
+class User:
+    """A library account (regular user or administrator)."""
+
+    student_id: str
+    name: str
+    password: str
+    is_admin: int = 0
+    tel: Optional[str] = None
+    create_time: Optional[str] = None
+    update_time: Optional[str] = None
+
+    @property
+    def admin(self) -> bool:
+        return int(self.is_admin or 0) == 1
+
+    @property
+    def role_name(self) -> str:
+        return "Administrator" if self.admin else "Regular user"
+
+    @classmethod
+    def from_row(cls, row) -> "User":
+        return cls(
+            student_id=row["StudentId"],
+            name=row["Name"],
+            password=row["Password"],
+            is_admin=int(row["IsAdmin"] or 0),
+            tel=row["tel"],
+            create_time=row["CreateTime"],
+            update_time=row["UpdateTime"],
+        )
+</file>
+
+<file path="src/models/book.py">
+"""Book domain model."""
+
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass
+class Book:
+    """A catalogue entry with inventory counters."""
+
+    book_id: str
+    book_name: str
+    author: str
+    category: Optional[str] = None
+    publisher: Optional[str] = None
+    publish_time: Optional[str] = None
+    num_storage: int = 0
+    num_can_borrow: int = 0
+    num_booked: int = 0
+    create_time: Optional[str] = None
+    update_time: Optional[str] = None
+
+    @classmethod
+    def from_row(cls, row) -> "Book":
+        return cls(
+            book_id=row["BookId"],
+            book_name=row["BookName"],
+            author=row["Auth"],
+            category=row["Category"],
+            publisher=row["Publisher"],
+            publish_time=row["PublishTime"],
+            num_storage=int(row["NumStorage"] or 0),
+            num_can_borrow=int(row["NumCanBorrow"] or 0),
+            num_booked=int(row["NumBookinged"] or 0),
+            create_time=row["CreateTime"],
+            update_time=row["UpdateTime"],
+        )
+
+    def to_display(self) -> dict:
+        return {
+            "BookId": self.book_id,
+            "BookName": self.book_name,
+            "Author": self.author,
+            "Category": self.category or "",
+            "Publisher": self.publisher or "",
+            "PublishTime": self.publish_time or "",
+            "Stock": self.num_storage,
+            "Available": self.num_can_borrow,
+            "Reserved": self.num_booked,
+        }
+</file>
+
+<file path="src/services/__init__.py">
+"""Business service layer."""
+</file>
+
+<file path="src/services/errors.py">
+"""Shared service-layer exceptions."""
+
+
+class BusinessError(Exception):
+    """A business-rule violation. The message is safe to show to the user."""
+</file>
+
+<file path="src/services/auth_service.py">
+"""Authentication service: login, logout and current session state."""
+
+from utils.database import db_manager
+from utils.encrypt import encryptor
+from utils.logger import log_operation
+from models.user import User
+
+
+class AuthService:
+    """Keeps track of the logged-in user in `current_user`."""
+
+    def __init__(self) -> None:
+        self.current_user = None
+
+    def login(self, student_id, password):
+        """Check credentials. Returns (success, message)."""
+        sid = (student_id or "").strip()
+        if not sid or not password:
+            return False, "Student ID and password are required."
+        rows = db_manager.execute_query("SELECT * FROM user WHERE StudentId = ?", (sid,))
+        if not rows:
+            log_operation("LOGIN_FAILED", sid, "unknown student ID")
+            return False, "Invalid student ID or password."
+        user = User.from_row(rows[0])
+        if user.password != encryptor.md5_hash(password):
+            log_operation("LOGIN_FAILED", sid, "wrong password")
+            return False, "Invalid student ID or password."
+        self.current_user = user
+        log_operation("LOGIN", sid, f"role={user.role_name}")
+        return True, f"Login successful. Welcome, {user.name}!"
+
+    def logout(self) -> None:
+        """End the current session."""
+        if self.current_user is not None:
+            log_operation("LOGOUT", self.current_user.student_id, "session ended")
+        self.current_user = None
+
+    def is_logged_in(self) -> bool:
+        return self.current_user is not None
+
+    def is_admin(self) -> bool:
+        return self.current_user is not None and self.current_user.admin
+
+
+auth_service = AuthService()
+</file>
+
+<file path="src/services/user_service.py">
+"""User account service: registration, lookup, maintenance and roles."""
+
+from config.settings import DEFAULT_ADMIN
+from models.user import User
+from services.auth_service import auth_service
+from services.errors import BusinessError
+from utils.database import DatabaseError, db_manager
+from utils.encrypt import encryptor
+from utils.logger import log_operation, log_system_event
+from utils.validators import validator
+
+
+def _operator():
+    user = auth_service.current_user
+    return user.student_id if user else None
+
+
+class UserService:
+    """Operations on user accounts. Permission checks are done by the menus."""
+
+    def get_user_by_id(self, student_id):
+        sid = (student_id or "").strip()
+        if not sid:
+            return None
+        rows = db_manager.execute_query("SELECT * FROM user WHERE StudentId = ?", (sid,))
+        return User.from_row(rows[0]) if rows else None
+
+    def get_all_users(self):
+        rows = db_manager.execute_query("SELECT * FROM user ORDER BY StudentId")
+        return [User.from_row(row) for row in rows]
+
+    def count_users(self) -> int:
+        rows = db_manager.execute_query("SELECT COUNT(*) AS c FROM user")
+        return int(rows[0]["c"]) if rows else 0
+
+    def register_user(self, student_id, name, password, tel=None):
+        """Register a regular user. Returns (success, message)."""
+        for ok, msg in (
+            validator.validate_student_id(student_id),
+            validator.validate_name(name),
+            validator.validate_password(password),
+        ):
+            if not ok:
+                return False, msg
+        if tel:
+            ok, msg = validator.validate_tel(tel)
+            if not ok:
+                return False, msg
+        sid = str(student_id).strip()
+        clean_name = str(name).strip()
+        if self.get_user_by_id(sid) is not None:
+            return False, "This student ID is already registered."
+        try:
+            db_manager.execute_update(
+                "INSERT INTO user (StudentId, Name, Password, IsAdmin, tel) VALUES (?, ?, ?, 0, ?)",
+                (sid, clean_name, encryptor.md5_hash(password), (tel or "").strip() or None),
+            )
+        except DatabaseError:
+            return False, "Registration failed because of a database error."
+        log_operation("REGISTER", sid, f"regular user '{clean_name}' registered")
+        return True, "Registration successful! Your account has been saved. You can now log in."
+
+    def update_user(self, student_id, name=None, password=None, tel=None):
+        """Update name, password and/or contact. None means 'keep current value'."""
+        user = self.get_user_by_id(student_id)
+        if user is None:
+            return False, "User not found."
+        assignments, params = [], []
+        if name is not None:
+            ok, msg = validator.validate_name(name)
+            if not ok:
+                return False, msg
+            assignments.append("Name = ?")
+            params.append(str(name).strip())
+        if password is not None:
+            ok, msg = validator.validate_password(password)
+            if not ok:
+                return False, msg
+            assignments.append("Password = ?")
+            params.append(encryptor.md5_hash(password))
+        if tel is not None:
+            text = str(tel).strip()
+            if text:
+                ok, msg = validator.validate_tel(text)
+                if not ok:
+                    return False, msg
+            assignments.append("tel = ?")
+            params.append(text or None)
+        if not assignments:
+            return False, "No changes were provided."
+        assignments.append("UpdateTime = CURRENT_TIMESTAMP")
+        params.append(user.student_id)
+        try:
+            db_manager.execute_update(
+                f"UPDATE user SET {', '.join(assignments)} WHERE StudentId = ?",
+                tuple(params),
+            )
+        except DatabaseError:
+            return False, "Update failed because of a database error."
+        log_operation("UPDATE_USER", _operator(), f"user {user.student_id} information modified")
+        return True, "User information updated successfully."
+
+    def set_user_role(self, student_id, is_admin: bool):
+        """Grant or revoke administrator rights."""
+        user = self.get_user_by_id(student_id)
+        if user is None:
+            return False, "User not found."
+        current = auth_service.current_user
+        if current is not None and current.student_id == user.student_id and not is_admin:
+            return False, "You cannot remove your own administrator rights."
+        if user.admin == bool(is_admin):
+            role = "an administrator" if is_admin else "a regular user"
+            return False, f"User is already {role}."
+        try:
+            db_manager.execute_update(
+                "UPDATE user SET IsAdmin = ?, UpdateTime = CURRENT_TIMESTAMP WHERE StudentId = ?",
+                (1 if is_admin else 0, user.student_id),
+            )
+        except DatabaseError:
+            return False, "Role change failed because of a database error."
+        new_role = "administrator" if is_admin else "regular user"
+        log_operation("SET_ROLE", _operator(), f"user {user.student_id} set to {new_role}")
+        return True, f"User {user.student_id} is now a {new_role}."
+
+    def delete_user(self, student_id):
+        """Delete a user. Users with active loans or reservations cannot be deleted."""
+        sid = (student_id or "").strip()
+        current = auth_service.current_user
+        if current is not None and current.student_id == sid:
+            return False, "You cannot delete the account you are logged in with."
+        try:
+            with db_manager.transaction() as conn:
+                row = conn.execute("SELECT StudentId FROM user WHERE StudentId = ?", (sid,)).fetchone()
+                if row is None:
+                    raise BusinessError("User not found.")
+                active = conn.execute(
+                    "SELECT COUNT(*) AS c FROM user_book "
+                    "WHERE StudentId = ? AND (BorrowState = 1 OR BookingState > 0)",
+                    (sid,),
+                ).fetchone()["c"]
+                if active:
+                    raise BusinessError(
+                        "This user has active loans or reservations. "
+                        "They must return books and cancel reservations first."
+                    )
+                conn.execute("DELETE FROM user_book WHERE StudentId = ?", (sid,))
+                conn.execute("DELETE FROM user WHERE StudentId = ?", (sid,))
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Deletion failed because of a database error."
+        log_operation("DELETE_USER", _operator(), f"user {sid} deleted")
+        return True, f"User {sid} has been deleted."
+
+    def ensure_default_admin(self) -> bool:
+        """Create the default administrator if no administrator exists. Returns True if created."""
+        rows = db_manager.execute_query("SELECT COUNT(*) AS c FROM user WHERE IsAdmin = 1")
+        if rows and int(rows[0]["c"]) > 0:
+            return False
+        sid = DEFAULT_ADMIN["student_id"]
+        try:
+            if self.get_user_by_id(sid) is not None:
+                db_manager.execute_update("UPDATE user SET IsAdmin = 1 WHERE StudentId = ?", (sid,))
+            else:
+                db_manager.execute_update(
+                    "INSERT INTO user (StudentId, Name, Password, IsAdmin, tel) VALUES (?, ?, ?, 1, NULL)",
+                    (sid, DEFAULT_ADMIN["name"], encryptor.md5_hash(DEFAULT_ADMIN["password"])),
+                )
+        except DatabaseError:
+            return False
+        log_system_event("DEFAULT_ADMIN", f"default administrator '{sid}' ensured")
+        return True
+
+
+user_service = UserService()
+</file>
+
+<file path="src/services/book_service.py">
+"""Book catalogue service: CRUD operations and multi-condition search."""
+
+from models.book import Book
+from services.auth_service import auth_service
+from services.errors import BusinessError
+from utils.database import DatabaseError, db_manager
+from utils.logger import log_operation
+from utils.validators import validator
+
+UPDATABLE_COLUMNS = {
+    "book_name": "BookName",
+    "author": "Auth",
+    "category": "Category",
+    "publisher": "Publisher",
+    "publish_time": "PublishTime",
+    "num_storage": "NumStorage",
+}
+OPTIONAL_FIELDS = {"category", "publisher", "publish_time"}
+
+
+def _operator():
+    user = auth_service.current_user
+    return user.student_id if user else None
+
+
+def _validate_field(field, value):
+    if field == "book_name":
+        return validator.validate_book_name(value)
+    if field == "author":
+        return validator.validate_author(value)
+    if field == "category":
+        return validator.validate_category(value)
+    if field == "publisher":
+        return validator.validate_publisher(value)
+    if field == "publish_time":
+        return validator.validate_date(value)
+    if field == "num_storage":
+        return validator.validate_stock(value)
+    return False, f"Field '{field}' cannot be updated."
+
+
+class BookService:
+    """Book catalogue operations. Permission checks are done by the menus."""
+
+    def _fetch(self, sql, params=()):
+        return [Book.from_row(row) for row in db_manager.execute_query(sql, params)]
+
+    def get_book_by_id(self, book_id):
+        bid = "" if book_id is None else str(book_id).strip()
+        if not bid:
+            return None
+        rows = db_manager.execute_query("SELECT * FROM book WHERE BookId = ?", (bid,))
+        return Book.from_row(rows[0]) if rows else None
+
+    def get_all_books(self):
+        return self._fetch("SELECT * FROM book ORDER BY BookName, BookId")
+
+    def count_books(self) -> int:
+        rows = db_manager.execute_query("SELECT COUNT(*) AS c FROM book")
+        return int(rows[0]["c"]) if rows else 0
+
+    def search_by_title(self, keyword):
+        """Fuzzy match: every book whose title contains the keyword."""
+        kw = (keyword or "").strip()
+        if not kw:
+            return []
+        escaped = kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return self._fetch(
+            "SELECT * FROM book WHERE BookName LIKE ? ESCAPE '\\' ORDER BY BookName, BookId",
+            (f"%{escaped}%",),
+        )
+
+    def search_by_author(self, author):
+        """Exact match on author."""
+        value = (author or "").strip()
+        if not value:
+            return []
+        return self._fetch("SELECT * FROM book WHERE Auth = ? ORDER BY BookName", (value,))
+
+    def search_by_category(self, category):
+        """Books in the given category."""
+        value = (category or "").strip()
+        if not value:
+            return []
+        return self._fetch("SELECT * FROM book WHERE Category = ? ORDER BY BookName", (value,))
+
+    def search_by_publisher(self, publisher):
+        """Books from the given publisher."""
+        value = (publisher or "").strip()
+        if not value:
+            return []
+        return self._fetch("SELECT * FROM book WHERE Publisher = ? ORDER BY BookName", (value,))
+
+    def add_book(self, book_name, book_id, auth, category=None, publisher=None,
+                 publish_time=None, num_storage=0):
+        """Add a book. Returns (success, message)."""
+        checks = [
+            validator.validate_book_name(book_name),
+            validator.validate_book_id(book_id),
+            validator.validate_author(auth),
+            validator.validate_stock(num_storage),
+        ]
+        if category not in (None, ""):
+            checks.append(validator.validate_category(category))
+        if publisher not in (None, ""):
+            checks.append(validator.validate_publisher(publisher))
+        if publish_time not in (None, ""):
+            checks.append(validator.validate_date(publish_time))
+        for ok, msg in checks:
+            if not ok:
+                return False, msg
+        bid = str(book_id).strip()
+        if self.get_book_by_id(bid) is not None:
+            return False, f"Book ID '{bid}' already exists."
+        stock = int(str(num_storage).strip())
+        try:
+            db_manager.execute_update(
+                "INSERT INTO book (BookName, BookId, Auth, Category, Publisher, PublishTime, "
+                "NumStorage, NumCanBorrow, NumBookinged) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                (
+                    str(book_name).strip(),
+                    bid,
+                    str(auth).strip(),
+                    (str(category).strip() or None) if category else None,
+                    (str(publisher).strip() or None) if publisher else None,
+                    (str(publish_time).strip() or None) if publish_time else None,
+                    stock,
+                    stock,
+                ),
+            )
+        except DatabaseError:
+            return False, "Book could not be added because of a database error."
+        log_operation("ADD_BOOK", _operator(), f"book {bid} '{str(book_name).strip()}' added")
+        return True, f"Book '{str(book_name).strip()}' (ID {bid}) added successfully."
+
+    def update_book(self, book_id, **fields):
+        """Update book fields. Accepts: book_name, author, category, publisher, publish_time, num_storage."""
+        bid = "" if book_id is None else str(book_id).strip()
+        if not fields:
+            return False, "No changes were provided."
+        normalized = {}
+        for field, value in fields.items():
+            if field not in UPDATABLE_COLUMNS:
+                return False, f"Field '{field}' cannot be updated."
+            text = "" if value is None else str(value).strip()
+            if text == "" and field in OPTIONAL_FIELDS:
+                normalized[field] = None
+                continue
+            ok, msg = _validate_field(field, text)
+            if not ok:
+                return False, msg
+            normalized[field] = int(text) if field == "num_storage" else text
+        try:
+            with db_manager.transaction() as conn:
+                row = conn.execute("SELECT * FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if row is None:
+                    raise BusinessError("Book not found.")
+                assignments, params = [], []
+                for field, value in normalized.items():
+                    if field == "num_storage":
+                        new_storage = value
+                        on_loan = int(row["NumStorage"] or 0) - int(row["NumCanBorrow"] or 0)
+                        if new_storage < on_loan:
+                            raise BusinessError(
+                                f"Stock cannot be lower than the {on_loan} copies currently on loan."
+                            )
+                        if new_storage < int(row["NumBookinged"] or 0):
+                            raise BusinessError("Stock cannot be lower than the number of pending reservations.")
+                        assignments.append("NumCanBorrow = ?")
+                        params.append(new_storage - on_loan)
+                    assignments.append(f"{UPDATABLE_COLUMNS[field]} = ?")
+                    params.append(value)
+                assignments.append("UpdateTime = CURRENT_TIMESTAMP")
+                conn.execute(
+                    f"UPDATE book SET {', '.join(assignments)} WHERE BookId = ?",
+                    (*params, bid),
+                )
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Update failed because of a database error."
+        log_operation("UPDATE_BOOK", _operator(), f"book {bid} modified: {', '.join(normalized)}")
+        return True, "Book information updated successfully."
+
+    def delete_book(self, book_id):
+        """Delete a book that has no circulation records. Returns (success, message)."""
+        bid = "" if book_id is None else str(book_id).strip()
+        title = bid
+        try:
+            with db_manager.transaction() as conn:
+                row = conn.execute("SELECT BookName FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if row is None:
+                    raise BusinessError("Book not found.")
+                title = row["BookName"]
+                count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ?", (bid,)
+                ).fetchone()["c"]
+                if count:
+                    raise BusinessError("This book has circulation records and cannot be deleted.")
+                conn.execute("DELETE FROM book WHERE BookId = ?", (bid,))
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Deletion failed because of a database error."
+        log_operation("DELETE_BOOK", _operator(), f"book {bid} '{title}' deleted")
+        return True, f"Book '{title}' has been deleted."
+
+
+book_service = BookService()
+</file>
+
+<file path="src/services/borrow_service.py">
+"""Circulation service: borrowing, returning and reservation queue."""
+
+from datetime import date, datetime, timedelta
+
+from config.settings import DATE_FORMAT, LOAN_LIMITS, LOAN_PERIOD_DAYS
+from services.auth_service import auth_service
+from services.errors import BusinessError
+from utils.database import DatabaseError, db_manager
+from utils.logger import log_operation
+
+SELECT_RECORD_SQL = "SELECT * FROM user_book WHERE StudentId = ? AND BookId = ?"
+
+
+def today_str() -> str:
+    return date.today().strftime(DATE_FORMAT)
+
+
+def parse_date(value):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value)[:10], DATE_FORMAT).date()
+    except ValueError:
+        return None
+
+
+def is_overdue(borrow_time, return_time=None) -> bool:
+    """A loan is overdue when it is still open and older than the loan period."""
+    if return_time:
+        return False
+    start = parse_date(borrow_time)
+    return start is not None and (date.today() - start).days > LOAN_PERIOD_DAYS
+
+
+def due_date_str(borrow_time) -> str:
+    start = parse_date(borrow_time)
+    if start is None:
+        return "-"
+    return (start + timedelta(days=LOAN_PERIOD_DAYS)).strftime(DATE_FORMAT)
+
+
+class BorrowService:
+    """Borrow, return and reserve books. Each change runs inside a transaction."""
+
+    @staticmethod
+    def _require_session(student_id):
+        user = auth_service.current_user
+        if user is None:
+            return False, "You must log in before using circulation services."
+        if user.student_id != student_id:
+            return False, "You can only perform circulation operations on your own account."
+        return True, ""
+
+    def borrow_book(self, student_id, book_id):
+        """Borrow a book. Returns (success, message)."""
+        ok, msg = self._require_session(student_id)
+        if not ok:
+            return False, msg
+        bid = "" if book_id is None else str(book_id).strip()
+        if not bid:
+            return False, "Book ID cannot be empty."
+        try:
+            with db_manager.transaction() as conn:
+                user_row = conn.execute(
+                    "SELECT IsAdmin FROM user WHERE StudentId = ?", (student_id,)
+                ).fetchone()
+                if user_row is None:
+                    raise BusinessError("User account not found.")
+                book = conn.execute("SELECT * FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if book is None:
+                    raise BusinessError("Book not found.")
+                record = conn.execute(SELECT_RECORD_SQL, (student_id, bid)).fetchone()
+                if record is not None and int(record["BorrowState"] or 0) == 1:
+                    raise BusinessError("You have already borrowed this book.")
+                reserved_pos = 0
+                if record is not None and int(record["BookingState"] or 0) > 0:
+                    reserved_pos = int(record["BookingState"])
+
+                role = "admin" if int(user_row["IsAdmin"] or 0) == 1 else "user"
+                limit = LOAN_LIMITS[role]
+                loan_count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM user_book WHERE StudentId = ? AND BorrowState = 1",
+                    (student_id,),
+                ).fetchone()["c"]
+                if loan_count >= limit:
+                    raise BusinessError(
+                        f"Borrowing limit reached ({limit} books for your account type). "
+                        "Return a book before borrowing another."
+                    )
+
+                available = int(book["NumCanBorrow"] or 0)
+                if available <= 0:
+                    raise BusinessError("This book is out of stock. You can reserve it instead.")
+                booked = int(book["NumBookinged"] or 0)
+                ahead = reserved_pos - 1 if reserved_pos > 0 else booked
+                if available <= ahead:
+                    raise BusinessError("All available copies are reserved for users ahead in the queue.")
+
+                now = today_str()
+                if record is None:
+                    conn.execute(
+                        "INSERT INTO user_book (StudentId, BookId, BorrowTime, ReturnTime, BorrowState, BookingState) "
+                        "VALUES (?, ?, ?, NULL, 1, 0)",
+                        (student_id, bid, now),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE user_book SET BorrowTime = ?, ReturnTime = NULL, BorrowState = 1, "
+                        "BookingState = 0, UpdateTime = CURRENT_TIMESTAMP "
+                        "WHERE StudentId = ? AND BookId = ?",
+                        (now, student_id, bid),
+                    )
+                new_booked = booked
+                if reserved_pos > 0:
+                    conn.execute(
+                        "UPDATE user_book SET BookingState = BookingState - 1, UpdateTime = CURRENT_TIMESTAMP "
+                        "WHERE BookId = ? AND BookingState > ?",
+                        (bid, reserved_pos),
+                    )
+                    new_booked = max(0, booked - 1)
+                conn.execute(
+                    "UPDATE book SET NumCanBorrow = NumCanBorrow - 1, NumBookinged = ?, "
+                    "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (new_booked, bid),
+                )
+                title = book["BookName"]
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Borrowing failed because of a database error. No changes were made."
+        due = (date.today() + timedelta(days=LOAN_PERIOD_DAYS)).strftime(DATE_FORMAT)
+        log_operation("BORROW", student_id, f"book {bid} borrowed")
+        return True, f"Borrowed '{title}' (ID {bid}) successfully. Please return it by {due}."
+
+    def return_book(self, student_id, book_id):
+        """Return a borrowed book and hand the copy to the next reservation in the queue."""
+        ok, msg = self._require_session(student_id)
+        if not ok:
+            return False, msg
+        bid = "" if book_id is None else str(book_id).strip()
+        if not bid:
+            return False, "Book ID cannot be empty."
+        try:
+            with db_manager.transaction() as conn:
+                record = conn.execute(SELECT_RECORD_SQL, (student_id, bid)).fetchone()
+                if record is None or int(record["BorrowState"] or 0) != 1:
+                    raise BusinessError("You have not borrowed this book, so it cannot be returned.")
+                book = conn.execute("SELECT * FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if book is None:
+                    raise BusinessError("Book record not found.")
+                borrow_time = record["BorrowTime"]
+                now = today_str()
+                conn.execute(
+                    "UPDATE user_book SET BorrowState = 0, ReturnTime = ?, UpdateTime = CURRENT_TIMESTAMP "
+                    "WHERE StudentId = ? AND BookId = ?",
+                    (now, student_id, bid),
+                )
+                available = min(int(book["NumCanBorrow"] or 0) + 1, int(book["NumStorage"] or 0))
+                conn.execute(
+                    "UPDATE book SET NumCanBorrow = ?, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (available, bid),
+                )
+                next_row = conn.execute(
+                    "SELECT StudentId FROM user_book WHERE BookId = ? AND BorrowState = 0 "
+                    "AND BookingState > 0 ORDER BY BookingState LIMIT 1",
+                    (bid,),
+                ).fetchone()
+                waiting = next_row["StudentId"] if next_row else None
+                title = book["BookName"]
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Return failed because of a database error. No changes were made."
+        message = f"Returned '{title}' (ID {bid}) successfully."
+        start = parse_date(borrow_time)
+        if start is not None and (date.today() - start).days > LOAN_PERIOD_DAYS:
+            message += f" Note: the book was returned overdue ({(date.today() - start).days} days)."
+        if waiting:
+            message += f" The next reservation in the queue is student {waiting}."
+            log_operation("QUEUE_NOTIFY", waiting, f"book {bid} is available for pickup")
+        log_operation("RETURN", student_id, f"book {bid} returned")
+        return True, message
+
+    def reserve_book(self, student_id, book_id):
+        """Join the reservation queue for a book with no free copies. Returns (success, message)."""
+        ok, msg = self._require_session(student_id)
+        if not ok:
+            return False, msg
+        bid = "" if book_id is None else str(book_id).strip()
+        if not bid:
+            return False, "Book ID cannot be empty."
+        try:
+            with db_manager.transaction() as conn:
+                book = conn.execute("SELECT * FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if book is None:
+                    raise BusinessError("Book not found.")
+                record = conn.execute(SELECT_RECORD_SQL, (student_id, bid)).fetchone()
+                if record is not None and int(record["BorrowState"] or 0) == 1:
+                    raise BusinessError("You currently have this book on loan.")
+                if record is not None and int(record["BookingState"] or 0) > 0:
+                    raise BusinessError(
+                        f"You are already in the reservation queue (position {record['BookingState']})."
+                    )
+                stock = int(book["NumStorage"] or 0)
+                if stock <= 0:
+                    raise BusinessError("This book has no stock, so it cannot be reserved.")
+                booked = int(book["NumBookinged"] or 0)
+                if int(book["NumCanBorrow"] or 0) > booked:
+                    raise BusinessError("Copies are currently available. Please borrow the book directly.")
+                if booked >= stock:
+                    raise BusinessError(f"The reservation queue is full (maximum {stock}).")
+                position = booked + 1
+                now = today_str()
+                if record is None:
+                    conn.execute(
+                        "INSERT INTO user_book (StudentId, BookId, BorrowTime, ReturnTime, BorrowState, BookingState) "
+                        "VALUES (?, ?, ?, NULL, 0, ?)",
+                        (student_id, bid, now, position),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE user_book SET BorrowTime = ?, ReturnTime = NULL, BorrowState = 0, "
+                        "BookingState = ?, UpdateTime = CURRENT_TIMESTAMP WHERE StudentId = ? AND BookId = ?",
+                        (now, position, student_id, bid),
+                    )
+                conn.execute(
+                    "UPDATE book SET NumBookinged = ?, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (booked + 1, bid),
+                )
+                title = book["BookName"]
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Reservation failed because of a database error. No changes were made."
+        log_operation("RESERVE", student_id, f"book {bid} reserved at queue {position}")
+        return True, f"Reservation successful for '{title}'. Your queue number is {position}."
+
+    def cancel_reservation(self, student_id, book_id):
+        """Remove the user from the reservation queue and renumber the queue."""
+        ok, msg = self._require_session(student_id)
+        if not ok:
+            return False, msg
+        bid = "" if book_id is None else str(book_id).strip()
+        try:
+            with db_manager.transaction() as conn:
+                record = conn.execute(SELECT_RECORD_SQL, (student_id, bid)).fetchone()
+                if record is None or int(record["BookingState"] or 0) <= 0 or int(record["BorrowState"] or 0) == 1:
+                    raise BusinessError("You do not have a reservation for this book.")
+                position = int(record["BookingState"])
+                conn.execute(
+                    "DELETE FROM user_book WHERE StudentId = ? AND BookId = ?",
+                    (student_id, bid),
+                )
+                conn.execute(
+                    "UPDATE user_book SET BookingState = BookingState - 1, UpdateTime = CURRENT_TIMESTAMP "
+                    "WHERE BookId = ? AND BookingState > ?",
+                    (bid, position),
+                )
+                book = conn.execute("SELECT NumBookinged FROM book WHERE BookId = ?", (bid,)).fetchone()
+                booked = max(0, int(book["NumBookinged"] or 0) - 1) if book else 0
+                conn.execute(
+                    "UPDATE book SET NumBookinged = ?, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (booked, bid),
+                )
+        except BusinessError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Cancellation failed because of a database error."
+        log_operation("CANCEL_RESERVATION", student_id, f"book {bid} reservation cancelled")
+        return True, "Your reservation has been cancelled."
+
+    def get_user_records(self, student_id) -> dict:
+        """Return {'borrowed': [...], 'reserved': [...], 'returned': [...]} for the user."""
+        result = {"borrowed": [], "reserved": [], "returned": []}
+        rows = db_manager.execute_query(
+            """
+            SELECT ub.StudentId, ub.BookId, ub.BorrowTime, ub.ReturnTime,
+                   ub.BorrowState, ub.BookingState, b.BookName, b.Auth
+            FROM user_book ub JOIN book b ON b.BookId = ub.BookId
+            WHERE ub.StudentId = ?
+            ORDER BY ub.BorrowTime DESC, ub.BookId
+            """,
+            (student_id,),
+        )
+        for row in rows:
+            item = dict(row)
+            item["DueDate"] = due_date_str(row["BorrowTime"])
+            item["Overdue"] = "Yes" if is_overdue(row["BorrowTime"], row["ReturnTime"]) else "No"
+            if int(row["BorrowState"] or 0) == 1:
+                result["borrowed"].append(item)
+            elif int(row["BookingState"] or 0) > 0:
+                result["reserved"].append(item)
+            else:
+                result["returned"].append(item)
+        return result
+
+
+borrow_service = BorrowService()
+</file>
+
+<file path="src/services/query_service.py">
+"""Query and statistics service for book status, overdue loans and system totals."""
+
+from config.settings import LOW_STOCK_THRESHOLD
+from services.book_service import book_service
+from services.borrow_service import due_date_str, is_overdue
+from utils.database import db_manager
+
+
+class QueryService:
+    """Read-only queries used by the query and statistics menus."""
+
+    @staticmethod
+    def _scalar(sql, params=()) -> int:
+        rows = db_manager.execute_query(sql, params)
+        if not rows:
+            return 0
+        return int(rows[0]["c"] or 0)
+
+    def get_book_status(self, book_id):
+        """Detailed book info plus current loans and reservation queue. None if not found."""
+        book = book_service.get_book_by_id(book_id)
+        if book is None:
+            return None
+        loans = db_manager.execute_query(
+            """
+            SELECT ub.StudentId AS StudentId, u.Name AS Name, ub.BorrowTime AS BorrowTime
+            FROM user_book ub JOIN user u ON u.StudentId = ub.StudentId
+            WHERE ub.BookId = ? AND ub.BorrowState = 1
+            ORDER BY ub.BorrowTime
+            """,
+            (book.book_id,),
+        )
+        for row in loans:
+            row["DueDate"] = due_date_str(row["BorrowTime"])
+            row["Overdue"] = "Yes" if is_overdue(row["BorrowTime"]) else "No"
+        queue = db_manager.execute_query(
+            """
+            SELECT ub.StudentId AS StudentId, u.Name AS Name, ub.BookingState AS QueueNo
+            FROM user_book ub JOIN user u ON u.StudentId = ub.StudentId
+            WHERE ub.BookId = ? AND ub.BorrowState = 0 AND ub.BookingState > 0
+            ORDER BY ub.BookingState
+            """,
+            (book.book_id,),
+        )
+        return {"book": book, "loans": loans, "queue": queue}
+
+    def get_all_active_loans(self):
+        """All currently borrowed books with due date and overdue flag."""
+        rows = db_manager.execute_query(
+            """
+            SELECT ub.StudentId AS StudentId, u.Name AS Name, ub.BookId AS BookId,
+                   b.BookName AS BookName, ub.BorrowTime AS BorrowTime
+            FROM user_book ub
+            JOIN user u ON u.StudentId = ub.StudentId
+            JOIN book b ON b.BookId = ub.BookId
+            WHERE ub.BorrowState = 1
+            ORDER BY ub.BorrowTime, ub.StudentId
+            """
+        )
+        for row in rows:
+            row["DueDate"] = due_date_str(row["BorrowTime"])
+            row["Overdue"] = "Yes" if is_overdue(row["BorrowTime"]) else "No"
+        return rows
+
+    def get_overdue_loans(self):
+        return [row for row in self.get_all_active_loans() if row["Overdue"] == "Yes"]
+
+    def get_system_statistics(self) -> dict:
+        """System-wide totals, low-stock books and circulation frequency (descending)."""
+        circulation = db_manager.execute_query(
+            """
+            SELECT b.BookId AS BookId, b.BookName AS BookName, COUNT(ub.StudentId) AS Times
+            FROM book b LEFT JOIN user_book ub ON ub.BookId = b.BookId
+            GROUP BY b.BookId, b.BookName
+            ORDER BY Times DESC, b.BookName
+            """
+        )
+        low_stock = db_manager.execute_query(
+            "SELECT BookId, BookName, NumStorage FROM book WHERE NumStorage < ? "
+            "ORDER BY NumStorage, BookName",
+            (LOW_STOCK_THRESHOLD,),
+        )
+        return {
+            "total_books": self._scalar("SELECT COUNT(*) AS c FROM book"),
+            "total_users": self._scalar("SELECT COUNT(*) AS c FROM user"),
+            "active_loans": self._scalar("SELECT COUNT(*) AS c FROM user_book WHERE BorrowState = 1"),
+            "active_reservations": self._scalar(
+                "SELECT COUNT(*) AS c FROM user_book WHERE BorrowState = 0 AND BookingState > 0"
+            ),
+            "overdue_loans": len(self.get_overdue_loans()),
+            "low_stock": low_stock,
+            "circulation": circulation,
+        }
+
+
+query_service = QueryService()
+</file>
+
+<file path="src/services/import_export_service.py">
+"""Import and export of user and book data in JSON and CSV formats."""
+
+import csv
+import io
+import json
+import os
+from datetime import datetime
+
+from config.settings import FILE_PATHS
+from services.auth_service import auth_service
+from services.book_service import book_service
+from services.user_service import user_service
+from utils.logger import log_error, log_operation
+
+BOOK_FIELDS = {
+    "bookname": "book_name", "title": "book_name",
+    "bookid": "book_id", "id": "book_id",
+    "auth": "author", "author": "author",
+    "category": "category",
+    "publisher": "publisher",
+    "publishtime": "publish_time", "publishdate": "publish_time", "publicationtime": "publish_time",
+    "numstorage": "num_storage", "stock": "num_storage", "quantity": "num_storage",
+}
+USER_FIELDS = {
+    "studentid": "student_id", "id": "student_id",
+    "name": "name",
+    "password": "password",
+    "tel": "tel", "contact": "tel",
+    "isadmin": "is_admin", "admin": "is_admin",
+}
+TRUE_VALUES = {"1", "true", "yes", "y"}
+USER_EXPORT_COLUMNS = ["StudentId", "Name", "IsAdmin", "tel", "CreateTime"]
+BOOK_EXPORT_COLUMNS = [
+    "BookName", "BookId", "Auth", "Category", "Publisher",
+    "PublishTime", "NumStorage", "NumCanBorrow", "NumBookinged",
+]
+
+
+def _operator():
+    user = auth_service.current_user
+    return user.student_id if user else None
+
+
+def _text(value) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _norm_key(key) -> str:
+    return str(key).strip().lower().replace("_", "").replace(" ", "")
+
+
+def _normalize(record: dict, mapping: dict) -> dict:
+    result = {}
+    for key, value in record.items():
+        mapped = mapping.get(_norm_key(key))
+        if mapped is None:
+            continue
+        result[mapped] = value
+    return result
+
+
+def _default_path(name, ext):
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(FILE_PATHS["export_dir"], f"{name}_{stamp}.{ext}")
+
+
+def _read_json(path, root_key):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None, f"File not found: {path}"
+    except PermissionError:
+        return None, f"Permission denied when reading: {path}"
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, "The JSON file is malformed or not UTF-8 encoded."
+    except OSError as exc:
+        return None, f"Cannot read file: {exc}"
+    if isinstance(data, dict):
+        data = data.get(root_key, data.get("records"))
+    if not isinstance(data, list):
+        return None, f"JSON must be a list of records or an object containing a '{root_key}' list."
+    return [item for item in data if isinstance(item, dict)], None
+
+
+def _read_csv(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+            return list(csv.DictReader(handle)), None
+    except FileNotFoundError:
+        return None, f"File not found: {path}"
+    except PermissionError:
+        return None, f"Permission denied when reading: {path}"
+    except (csv.Error, UnicodeDecodeError) as exc:
+        return None, f"Malformed CSV file: {exc}"
+    except OSError as exc:
+        return None, f"Cannot read file: {exc}"
+
+
+def _load_records(path, root_key):
+    target = _text(path).strip('"')
+    if not target:
+        return None, "No file path was provided."
+    ext = os.path.splitext(target)[1].lower()
+    if ext == ".json":
+        records, error = _read_json(target, root_key)
+    elif ext == ".csv":
+        records, error = _read_csv(target)
+    else:
+        return None, "Unsupported file type. Use a .json or .csv file."
+    if error:
+        return None, error
+    if not records:
+        return None, "The file contains no usable records."
+    return records, None
+
+
+def _write_file(path, text):
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return True, ""
+    except PermissionError:
+        return False, f"Permission denied when writing: {path}"
+    except OSError as exc:
+        return False, f"Cannot write file: {exc}"
+
+
+def _book_row(book):
+    return {
+        "BookName": book.book_name,
+        "BookId": book.book_id,
+        "Auth": book.author,
+        "Category": book.category or "",
+        "Publisher": book.publisher or "",
+        "PublishTime": book.publish_time or "",
+        "NumStorage": book.num_storage,
+        "NumCanBorrow": book.num_can_borrow,
+        "NumBookinged": book.num_booked,
+    }
+
+
+class ImportExportService:
+    """Exports user/book data and imports records from JSON or CSV files."""
+
+    # ---- export -------------------------------------------------------------
+    def export_users_csv(self, path=None):
+        """Export users to CSV. Password hashes are excluded for security."""
+        target = path or _default_path("users", "csv")
+        users = user_service.get_all_users()
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(USER_EXPORT_COLUMNS)
+        for user in users:
+            writer.writerow([user.student_id, user.name, user.is_admin, user.tel or "", user.create_time or ""])
+        ok, error = _write_file(target, buffer.getvalue())
+        if not ok:
+            log_error("export_users", error)
+            return False, error
+        log_operation("EXPORT_USERS", _operator(), f"{len(users)} users exported to {target}")
+        return True, f"Exported {len(users)} users (passwords excluded) to {target}."
+
+    def _export_books(self, path, fmt):
+        books = [_book_row(book) for book in book_service.get_all_books()]
+        if fmt == "json":
+            text = json.dumps(books, ensure_ascii=False, indent=2)
+        else:
+            buffer = io.StringIO()
+            writer = csv.DictWriter(buffer, fieldnames=BOOK_EXPORT_COLUMNS)
+            writer.writeheader()
+            writer.writerows(books)
+            text = buffer.getvalue()
+        ok, error = _write_file(path, text)
+        if not ok:
+            log_error("export_books", error)
+            return False, error
+        log_operation("EXPORT_BOOKS", _operator(), f"{len(books)} books exported to {path}")
+        return True, f"Exported {len(books)} books to {path}."
+
+    def export_books_json(self, path=None):
+        return self._export_books(path or _default_path("books", "json"), "json")
+
+    def export_books_csv(self, path=None):
+        return self._export_books(path or _default_path("books", "csv"), "csv")
+
+    # ---- import -------------------------------------------------------------
+    def import_books(self, path):
+        """Import books from a .json or .csv file. Returns (any_added, summary)."""
+        records, error = _load_records(path, "books")
+        if error:
+            return False, error
+        added, errors = 0, []
+        for index, raw in enumerate(records, start=1):
+            rec = _normalize(raw, BOOK_FIELDS)
+            ok, message = book_service.add_book(
+                book_name=_text(rec.get("book_name")),
+                book_id=_text(rec.get("book_id")),
+                auth=_text(rec.get("author")),
+                category=_text(rec.get("category")) or None,
+                publisher=_text(rec.get("publisher")) or None,
+                publish_time=_text(rec.get("publish_time")) or None,
+                num_storage=_text(rec.get("num_storage")) or "0",
+            )
+            if ok:
+                added += 1
+            else:
+                errors.append(f"record {index}: {message}")
+        summary = f"Import finished: {added} added, {len(errors)} failed."
+        if errors:
+            summary += " First errors: " + "; ".join(errors[:5])
+        log_operation("IMPORT_BOOKS", _operator(), summary)
+        return added > 0, summary
+
+    def import_users(self, path):
+        """Import users from a .json or .csv file. Passwords in the file are plaintext.
+
+        Returns (any_added, summary).
+        """
+        records, error = _load_records(path, "users")
+        if error:
+            return False, error
+        added, errors = 0, []
+        for index, raw in enumerate(records, start=1):
+            rec = _normalize(raw, USER_FIELDS)
+            sid = _text(rec.get("student_id"))
+            ok, message = user_service.register_user(
+                sid,
+                _text(rec.get("name")),
+                _text(rec.get("password")),
+                _text(rec.get("tel")) or None,
+            )
+            if not ok:
+                errors.append(f"record {index}: {message}")
+                continue
+            if _text(rec.get("is_admin")).lower() in TRUE_VALUES:
+                role_ok, role_msg = user_service.set_user_role(sid, True)
+                if not role_ok:
+                    errors.append(f"record {index}: {role_msg}")
+            added += 1
+        summary = f"Import finished: {added} added, {len(errors)} failed."
+        if errors:
+            summary += " First errors: " + "; ".join(errors[:5])
+        log_operation("IMPORT_USERS", _operator(), summary)
+        return added > 0, summary
+
+
+import_export_service = ImportExportService()
+</file>
+
+<file path="src/services/backup_service.py">
+"""Database backup, restore and periodic automatic backup."""
+
+import os
+import sqlite3
+import threading
+from datetime import datetime
+
+from config.settings import BACKUP_INTERVAL_SECONDS, FILE_PATHS
+from utils.database import db_manager
+from utils.logger import log_error, log_system_event
+
+SQLITE_HEADER = b"SQLite format 3\x00"
+LIBRARY_TABLES = {"user", "book", "user_book"}
+
+
+class BackupService:
+    """Creates library_backup_*.db files in data/backup and restores from them."""
+
+    def __init__(self):
+        self.interval_seconds = BACKUP_INTERVAL_SECONDS
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._state_lock = threading.Lock()
+
+    @staticmethod
+    def _copy(src, dst):
+        if not os.path.isfile(src):
+            return False, f"Source database not found: {src}"
+        source = destination = None
+        try:
+            source = sqlite3.connect(src, timeout=10)
+            destination = sqlite3.connect(dst, timeout=10)
+            source.backup(destination)
+            return True, dst
+        except (sqlite3.Error, OSError) as exc:
+            log_error("backup", f"copy {src} -> {dst} failed: {exc}")
+            return False, f"Database copy failed: {exc}"
+        finally:
+            for conn in (source, destination):
+                if conn is not None:
+                    conn.close()
+
+    def backup_database(self):
+        """Create a timestamped backup. Returns (success, message)."""
+        try:
+            os.makedirs(FILE_PATHS["backup_dir"], exist_ok=True)
+        except OSError as exc:
+            return False, f"Cannot create backup directory: {exc}"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = os.path.join(FILE_PATHS["backup_dir"], f"library_backup_{stamp}.db")
+        ok, message = self._copy(db_manager.db_path, path)
+        if not ok:
+            return False, message
+        log_system_event("BACKUP", f"backup created at {path}")
+        return True, f"Backup saved to {path}"
+
+    @staticmethod
+    def _has_library_tables(path) -> bool:
+        try:
+            conn = sqlite3.connect(path, timeout=5)
+            try:
+                names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+        return LIBRARY_TABLES.issubset(names)
+
+    def restore_database(self, backup_path):
+        """Restore the database from a backup file. A safety backup is made first."""
+        path = (backup_path or "").strip().strip('"')
+        if not path or not os.path.isfile(path):
+            return False, "Backup file not found."
+        try:
+            with open(path, "rb") as handle:
+                header = handle.read(16)
+        except PermissionError:
+            return False, "Permission denied when reading the backup file."
+        except OSError as exc:
+            return False, f"Cannot read backup file: {exc}"
+        if header != SQLITE_HEADER:
+            return False, "The selected file is not a valid SQLite database backup."
+        if not self._has_library_tables(path):
+            return False, "The backup does not contain the library tables (user, book, user_book)."
+        ok, message = self.backup_database()
+        if not ok:
+            return False, f"Restore aborted: could not create a safety backup first ({message})."
+        ok, message = self._copy(path, db_manager.db_path)
+        if not ok:
+            return False, f"Restore failed: {message}"
+        log_system_event("RESTORE", f"database restored from {path}")
+        return True, f"Database restored from {path}. The previous data was saved as a safety backup."
+
+    def list_backups(self):
+        """Return backup file paths, newest first."""
+        directory = FILE_PATHS["backup_dir"]
+        try:
+            names = [n for n in os.listdir(directory) if n.startswith("library_backup_") and n.endswith(".db")]
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            log_error("backup", f"cannot list backups: {exc}")
+            return []
+        return [os.path.join(directory, n) for n in sorted(names, reverse=True)]
+
+    def start_periodic_backup(self, interval_seconds=None):
+        """Start the daily (or configured) automatic backup thread. Returns (started, message)."""
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False, "Periodic backup is already running."
+            self.interval_seconds = max(60, int(interval_seconds or self.interval_seconds))
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._loop, name="periodic-backup", daemon=True)
+            self._thread.start()
+        return True, f"Periodic backup started (every {self.interval_seconds} seconds)."
+
+    def is_periodic_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _loop(self):
+        while not self._stop_event.wait(self.interval_seconds):
+            ok, message = self.backup_database()
+            if not ok:
+                log_error("periodic_backup", message)
+
+    def stop_periodic_backup(self) -> None:
+        self._stop_event.set()
+
+
+backup_service = BackupService()
+</file>
+
+<file path="src/ui/__init__.py">
+"""Command-line user interface package."""
+</file>
+
+<file path="src/ui/help.py">
+"""Help information: input formats, function descriptions and shortcut keys."""
+
+HELP_TEXT = {
+    "input": """
+INPUT FORMAT INSTRUCTIONS
+  Student ID : 1-20 characters, letters and digits only (no special characters).
+  Name       : 1-20 characters, Chinese characters, English letters and spaces.
+  Password   : 6-32 characters.
+  Contact    : optional; phone number (digits, spaces, '-', '+') or e-mail address.
+  Book ID    : 1-30 characters, letters, digits and hyphens (ISBN format recommended).
+  Title      : 1-30 characters.   Author: 1-20 characters.
+  Category   : optional, 1-10 characters.   Publisher: optional, 1-30 characters.
+  Date       : YYYY-MM-DD (the date must exist, e.g. 2024-02-29).
+  Stock      : non-negative integer.
+  Any prompt : type !cancel to abandon the current operation.
+""",
+    "functions": """
+FUNCTION DESCRIPTIONS
+  Main menu        : log in, register, view system information, help and exit.
+  Regular user     : borrow (max 5 books), return, reserve (queue when out of stock),
+                     cancel a reservation, search books, book status, personal records.
+  Administrator    : user management (CRUD, roles), book management (CRUD, import/export),
+                     circulation management (active and overdue loans), system statistics,
+                     charts, backup/restore, system logs (administrators may borrow up to 10).
+  Loan period      : 30 days. Books with 0 stock cannot be borrowed but can be reserved.
+  Search           : title (partial match), author (exact), category, publisher, book ID (exact).
+""",
+    "shortcuts": """
+SHORTCUT KEYS
+  Enter the menu number, or the shortcut shown in brackets, e.g. 'bo' for Borrow.
+  0 or b  : go back to the previous menu (exit from the main menu).
+  q       : exit the system from any menu.
+  h       : show help.
+  !cancel : cancel the current input or operation.
+""",
+}
+
+
+def show_help(topic=None):
+    """Show a help topic. If no topic is given, ask which topic to display."""
+    if topic is None:
+        print("\nHELP TOPICS")
+        print("  1. Input format instructions")
+        print("  2. Function descriptions")
+        print("  3. Shortcut keys")
+        print("  Press Enter to return.")
+        try:
+            choice = input("Topic: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return None
+        topic = {"1": "input", "2": "functions", "3": "shortcuts"}.get(choice)
+        if topic is None:
+            return None
+    print(HELP_TEXT.get(topic, "No help available for this topic."))
+    return None
+</file>
+
+<file path="src/ui/console.py">
+"""Console helpers: menus, prompts, confirmations and table output."""
+
+import getpass
+
+from services.auth_service import auth_service
+from ui.help import show_help
+from utils.logger import log_error
+
+BACK_KEYS = ("0", "b", "back")
+QUIT_KEYS = ("q", "quit", "exit")
+HELP_KEYS = ("h", "help", "?")
+CANCEL_TOKEN = "!cancel"
+
+
+class ExitProgram(Exception):
+    """Raised to shut the application down gracefully."""
+
+
+class OperationCancelled(Exception):
+    """Raised when the user types !cancel at a prompt."""
+
+
+def read_input(prompt: str = "") -> str:
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print()
+        raise ExitProgram()
+
+
+def ask(label, validate=None, required=True):
+    """Prompt for a value, validating it in real time. Raises OperationCancelled on !cancel."""
+    while True:
+        value = read_input(f"{label} [{CANCEL_TOKEN} to cancel]: ").strip()
+        if value.lower() == CANCEL_TOKEN:
+            raise OperationCancelled()
+        if not value:
+            if not required:
+                return ""
+            print("Error: this field cannot be empty.")
+            continue
+        if validate is not None:
+            ok, message = validate(value)
+            if not ok:
+                print(f"Error: {message}")
+                continue
+        return value
+
+
+def ask_password(label, validate=None, required=True):
+    """Prompt for a password without echoing it."""
+    while True:
+        try:
+            value = getpass.getpass(f"{label} [{CANCEL_TOKEN} to cancel]: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise ExitProgram()
+        if value.strip().lower() == CANCEL_TOKEN:
+            raise OperationCancelled()
+        if not value:
+            if not required:
+                return ""
+            print("Error: password cannot be empty.")
+            continue
+        if validate is not None:
+            ok, message = validate(value)
+            if not ok:
+                print(f"Error: {message}")
+                continue
+        return value
+
+
+def confirm(message: str) -> bool:
+    """Ask for explicit confirmation of a critical operation."""
+    answer = read_input(f"{message} Type 'yes' to confirm, anything else to cancel: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def report_result(ok: bool, message: str) -> None:
+    print(("[SUCCESS] " if ok else "[FAILED] ") + message)
+
+
+def require_login():
+    """Return the logged-in user, or print an error and return None."""
+    user = auth_service.current_user
+    if user is None:
+        print("Error: you must log in first.")
+    return user
+
+
+def require_admin() -> bool:
+    """Verify administrator privileges before a privileged operation."""
+    user = auth_service.current_user
+    if user is None or not user.admin:
+        print("Access denied: administrator privileges are required.")
+        return False
+    return True
+
+
+def print_title(text: str) -> None:
+    print()
+    print(f"--- {text} ---")
+
+
+def _cell(value) -> str:
+    return "" if value is None else str(value)
+
+
+def print_table(rows, columns) -> None:
+    """Print dictionaries as an aligned table. columns: list of (key, title)."""
+    if not rows:
+        print("  (no records)")
+        return
+    widths = []
+    for key, title in columns:
+        width = len(title)
+        for row in rows:
+            width = max(width, min(len(_cell(row.get(key))), 30))
+        widths.append(width)
+    header = " | ".join(title.ljust(w) for (_, title), w in zip(columns, widths))
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        print(" | ".join(_cell(row.get(key))[:w].ljust(w) for (key, _), w in zip(columns, widths)))
+
+
+class MenuItem:
+    """One selectable entry in a menu."""
+
+    def __init__(self, label, action, shortcut=None):
+        self.label = label
+        self.action = action
+        self.shortcut = shortcut
+
+
+class Menu:
+    """A command-line menu with numbers, shortcut keys, help and back/exit navigation."""
+
+    def __init__(self, title, items, is_root=False):
+        self.title = title
+        self.items = list(items)
+        self.is_root = is_root
+
+    def _find(self, choice):
+        if choice.isdigit():
+            index = int(choice) - 1
+            if 0 <= index < len(self.items):
+                return self.items[index]
+            return None
+        for item in self.items:
+            if item.shortcut and item.shortcut == choice:
+                return item
+        return None
+
+    def show(self) -> None:
+        print()
+        print("=" * 60)
+        print(self.title.center(60))
+        print("=" * 60)
+        for index, item in enumerate(self.items, start=1):
+            key = f" [{item.shortcut}]" if item.shortcut else ""
+            print(f"  {index:>2}. {item.label}{key}")
+        back = "Exit system" if self.is_root else "Back to previous menu"
+        print(f"   0. {back}   (q = exit system)")
+        print("   h. Help")
+
+    def run(self) -> str:
+        """Run the menu loop. Returns 'back' or 'exit'."""
+        while True:
+            self.show()
+            choice = read_input("Select option: ").strip().lower()
+            if not choice:
+                continue
+            if choice in BACK_KEYS:
+                return "exit" if self.is_root else "back"
+            if choice in QUIT_KEYS:
+                return "exit"
+            if choice in HELP_KEYS:
+                show_help()
+                continue
+            item = self._find(choice)
+            if item is None:
+                print("Invalid option. Please try again or press h for help.")
+                continue
+            try:
+                result = item.action()
+            except ExitProgram:
+                raise
+            except OperationCancelled:
+                print("Operation cancelled.")
+                continue
+            except Exception as exc:  # keep the program running on unexpected errors
+                log_error("menu", f"{self.title}: {exc!r}")
+                print("An unexpected error occurred. Please try again.")
+                continue
+            if result == "exit":
+                return "exit"
+</file>
+
+<file path="src/ui/main_menu.py">
+"""Main menu: login, registration, system information, help and exit."""
+
+from config.database_mode import db_mode_manager
+from config.settings import APP_NAME, APP_VERSION, FILE_PATHS
+from services.auth_service import auth_service
+from services.book_service import book_service
+from services.user_service import user_service
+from ui.admin_menu import build_admin_menu
+from ui.console import Menu, MenuItem, ask, ask_password, print_title, report_result
+from ui.help import show_help
+from ui.user_admin_menu import register_flow
+from ui.user_menu import build_user_menu
+from utils.database import db_manager
+from utils.validators import validator
+
+
+def login_flow():
+    """Authenticate and open the role-specific menu. Returns 'back' or 'exit'."""
+    print_title("User login")
+    student_id = ask("Student ID", validator.validate_student_id)
+    password = ask_password("Password", required=True)
+    ok, message = auth_service.login(student_id, password)
+    print(message)
+    if not ok:
+        return None
+    if auth_service.is_admin():
+        result = build_admin_menu().run()
+    else:
+        result = build_user_menu().run()
+    auth_service.logout()
+    print("You have been logged out.")
+    return result
+
+
+def system_info():
+    """Display system information and database status."""
+    print_title(f"{APP_NAME} information")
+    print(f"Version           : {APP_VERSION}")
+    print(f"Database mode     : {db_mode_manager.current_mode}")
+    print(f"Database file     : {db_manager.db_path}")
+    print(f"Database status   : {'connected' if db_manager.test_connection() else 'UNAVAILABLE'}")
+    print(f"Registered users  : {user_service.count_users()}")
+    print(f"Catalogued books  : {book_service.count_books()}")
+    print(f"Log file          : {FILE_PATHS['log_file']}")
+    print(f"Charts directory  : {FILE_PATHS['charts_dir']}")
+    print(f"Backup directory  : {FILE_PATHS['backup_dir']}")
+    return None
+
+
+def build_main_menu() -> Menu:
+    return Menu(
+        f"{APP_NAME.upper()} - MAIN MENU",
+        [
+            MenuItem("User login", login_flow, shortcut="li"),
+            MenuItem("User registration", register_flow, shortcut="rg"),
+            MenuItem("System information", system_info, shortcut="si"),
+            MenuItem("Help information", show_help, shortcut="hp"),
+            MenuItem("Exit system", lambda: "exit", shortcut="ex"),
+        ],
+        is_root=True,
+    )
+</file>
+
+<file path="src/ui/user_menu.py">
+"""Regular user menu: borrow, return, reserve, search and personal records."""
+
+from services.borrow_service import borrow_service
+from services.query_service import query_service
+from ui.book_menu import search_books_flow, show_book_status_flow
+from ui.console import (
+    Menu,
+    MenuItem,
+    ask,
+    print_table,
+    print_title,
+    report_result,
+    require_login,
+)
+from utils.validators import validator
+
+
+def borrow_flow():
+    user = require_login()
+    if user is None:
+        return None
+    book_id = ask("Book ID", validator.validate_book_id)
+    ok, message = borrow_service.borrow_book(user.student_id, book_id)
+    report_result(ok, message)
+    return None
+
+
+def return_flow():
+    user = require_login()
+    if user is None:
+        return None
+    book_id = ask("Book ID", validator.validate_book_id)
+    ok, message = borrow_service.return_book(user.student_id, book_id)
+    report_result(ok, message)
+    return None
+
+
+def reserve_flow():
+    user = require_login()
+    if user is None:
+        return None
+    book_id = ask("Book ID", validator.validate_book_id)
+    ok, message = borrow_service.reserve_book(user.student_id, book_id)
+    report_result(ok, message)
+    return None
+
+
+def cancel_reservation_flow():
+    user = require_login()
+    if user is None:
+        return None
+    book_id = ask("Book ID", validator.validate_book_id)
+    ok, message = borrow_service.cancel_reservation(user.student_id, book_id)
+    report_result(ok, message)
+    return None
+
+
+def records_flow():
+    user = require_login()
+    if user is None:
+        return None
+    records = borrow_service.get_user_records(user.student_id)
+    print_title(f"Currently borrowed ({len(records['borrowed'])})")
+    print_table(records["borrowed"], [
+        ("BookId", "Book ID"), ("BookName", "Title"),
+        ("BorrowTime", "Borrowed"), ("DueDate", "Due date"), ("Overdue", "Overdue"),
+    ])
+    print_title(f"Reservation queue ({len(records['reserved'])})")
+    print_table(records["reserved"], [
+        ("BookId", "Book ID"), ("BookName", "Title"), ("BookingState", "Queue no."),
+    ])
+    print_title(f"Returned history ({len(records['returned'])})")
+    print_table(records["returned"], [
+        ("BookId", "Book ID"), ("BookName", "Title"),
+        ("BorrowTime", "Borrowed"), ("ReturnTime", "Returned"),
+    ])
+    return None
+
+
+def build_user_menu() -> Menu:
+    return Menu(
+        "REGULAR USER MENU",
+        [
+            MenuItem("Borrow a book", borrow_flow, shortcut="bo"),
+            MenuItem("Return a book", return_flow, shortcut="rt"),
+            MenuItem("Reserve a book (queue)", reserve_flow, shortcut="rv"),
+            MenuItem("Cancel a reservation", cancel_reservation_flow, shortcut="cr"),
+            MenuItem("Search books", search_books_flow, shortcut="se"),
+            MenuItem("Book status", show_book_status_flow, shortcut="bs"),
+            MenuItem("My circulation records", records_flow, shortcut="rc"),
+        ],
+    )
+</file>
+
+<file path="src/ui/book_menu.py">
+"""Book management menu (administrator) and book search/status (all users)."""
+
+from services.book_service import book_service
+from services.query_service import query_service
+from services.import_export_service import import_export_service
+from ui.console import (
+    Menu,
+    MenuItem,
+    ask,
+    confirm,
+    print_table,
+    print_title,
+    read_input,
+    report_result,
+    require_admin,
+)
+from utils.validators import validator
+
+BOOK_COLUMNS = [
+    ("BookId", "Book ID"), ("BookName", "Title"), ("Author", "Author"),
+    ("Category", "Category"), ("Publisher", "Publisher"), ("PublishTime", "Published"),
+    ("Stock", "Stock"), ("Available", "Available"), ("Reserved", "Reserved"),
+]
+
+
+def print_books(books):
+    print_table([book.to_display() for book in books], BOOK_COLUMNS)
+    print(f"  Total: {len(books)} book(s)")
+
+
+def search_books_flow():
+    """Multi-condition search: title (fuzzy), author, category, publisher, book ID."""
+    print_title("Search books")
+    print("  1. Title (partial match)")
+    print("  2. Author (exact match)")
+    print("  3. Category")
+    print("  4. Publisher")
+    print("  5. Book ID (exact match)")
+    choice = read_input("Search by (1-5): ").strip()
+    if choice == "1":
+        keyword = ask("Title keyword", validator.validate_book_name)
+        results = book_service.search_by_title(keyword)
+    elif choice == "2":
+        author = ask("Author name", validator.validate_author)
+        results = book_service.search_by_author(author)
+    elif choice == "3":
+        category = ask("Category", validator.validate_category)
+        results = book_service.search_by_category(category)
+    elif choice == "4":
+        publisher = ask("Publisher", validator.validate_publisher)
+        results = book_service.search_by_publisher(publisher)
+    elif choice == "5":
+        book_id = ask("Book ID", validator.validate_book_id)
+        book = book_service.get_book_by_id(book_id)
+        results = [book] if book else []
+    else:
+        print("Error: please choose a number from 1 to 5.")
+        return None
+    print_books(results)
+    return None
+
+
+def show_book_status_flow():
+    print_title("Book status")
+    book_id = ask("Book ID", validator.validate_book_id)
+    status = query_service.get_book_status(book_id)
+    if status is None:
+        print("Book not found.")
+        return None
+    book = status["book"]
+    print(f"  Book ID        : {book.book_id}")
+    print(f"  Title          : {book.book_name}")
+    print(f"  Author         : {book.author}")
+    print(f"  Category       : {book.category or '-'}")
+    print(f"  Publisher      : {book.publisher or '-'}")
+    print(f"  Publish date   : {book.publish_time or '-'}")
+    print(f"  Stock          : {book.num_storage}")
+    print(f"  Available      : {book.num_can_borrow}")
+    print(f"  Reserved       : {book.num_booked}")
+    print_title("Current borrowers")
+    print_table(status["loans"], [
+        ("StudentId", "Student ID"), ("Name", "Name"),
+        ("BorrowTime", "Borrowed"), ("DueDate", "Due date"), ("Overdue", "Overdue"),
+    ])
+    print_title("Reservation queue")
+    print_table(status["queue"], [
+        ("QueueNo", "Queue no."), ("StudentId", "Student ID"), ("Name", "Name"),
+    ])
+    return None
+
+
+def add_book_flow():
+    if not require_admin():
+        return None
+    print_title("Add a new book")
+    book_id = ask("Book ID (letters, digits, hyphens)", validator.validate_book_id)
+    if book_service.get_book_by_id(book_id) is not None:
+        print(f"Error: book ID '{book_id}' already exists.")
+        return None
+    title = ask("Book title", validator.validate_book_name)
+    author = ask("Author", validator.validate_author)
+    category = ask("Category (optional)", validator.validate_category, required=False)
+    publisher = ask("Publisher (optional)", validator.validate_publisher, required=False)
+    publish_time = ask("Publication date YYYY-MM-DD (optional)", validator.validate_date, required=False)
+    stock = ask("Stock quantity", validator.validate_stock)
+    ok, message = book_service.add_book(
+        book_name=title,
+        book_id=book_id,
+        auth=author,
+        category=category or None,
+        publisher=publisher or None,
+        publish_time=publish_time or None,
+        num_storage=int(stock),
+    )
+    report_result(ok, message)
+    return None
+
+
+def update_book_flow():
+    if not require_admin():
+        return None
+    print_title("Update book information")
+    book_id = ask("Book ID to update", validator.validate_book_id)
+    book = book_service.get_book_by_id(book_id)
+    if book is None:
+        print("Book not found.")
+        return None
+    print_books([book])
+    print("  1. Title   2. Author   3. Category   4. Publisher   5. Publication date   6. Stock")
+    choice = read_input("Field to change (1-6): ").strip()
+    fields = {
+        "1": ("book_name", "title", validator.validate_book_name, True),
+        "2": ("author", "author", validator.validate_author, True),
+        "3": ("category", "category", validator.validate_category, False),
+        "4": ("publisher", "publisher", validator.validate_publisher, False),
+        "5": ("publish_time", "publication date (YYYY-MM-DD)", validator.validate_date, False),
+        "6": ("num_storage", "stock quantity", validator.validate_stock, True),
+    }
+    if choice not in fields:
+        print("Error: please choose a number from 1 to 6.")
+        return None
+    field, label, validate, required = fields[choice]
+    value = ask(f"New {label}" + ("" if required else " (blank to clear)"), validate, required=required)
+    ok, message = book_service.update_book(book_id, **{field: value})
+    report_result(ok, message)
+    return None
+
+
+def delete_book_flow():
+    if not require_admin():
+        return None
+    print_title("Delete a book")
+    book_id = ask("Book ID to delete", validator.validate_book_id)
+    book = book_service.get_book_by_id(book_id)
+    if book is None:
+        print("Book not found.")
+        return None
+    if not confirm(f"Delete book '{book.book_name}' ({book.book_id})? This cannot be undone."):
+        print("Deletion cancelled.")
+        return None
+    ok, message = book_service.delete_book(book.book_id)
+    report_result(ok, message)
+    return None
+
+
+def list_books_flow():
+    print_title("All books")
+    print_books(book_service.get_all_books())
+    return None
+
+
+def import_books_flow():
+    if not require_admin():
+        return None
+    print_title("Import books (JSON or CSV)")
+    path = ask("Path to the file")
+    ok, message = import_export_service.import_books(path)
+    report_result(ok, message)
+    return None
+
+
+def export_books_flow():
+    if not require_admin():
+        return None
+    print_title("Export books")
+    fmt = ask("Format (json or csv)", lambda v: (v.lower() in ("json", "csv"), "Enter json or csv."))
+    path = ask("Output file path (blank for default)", required=False)
+    if fmt.lower() == "json":
+        ok, message = import_export_service.export_books_json(path or None)
+    else:
+        ok, message = import_export_service.export_books_csv(path or None)
+    report_result(ok, message)
+    return None
+
+
+def build_book_menu() -> Menu:
+    return Menu(
+        "BOOK MANAGEMENT",
+        [
+            MenuItem("Add a book", add_book_flow, shortcut="ad"),
+            MenuItem("Update book information", update_book_flow, shortcut="up"),
+            MenuItem("Delete a book", delete_book_flow, shortcut="dl"),
+            MenuItem("Search books", search_books_flow, shortcut="se"),
+            MenuItem("List all books", list_books_flow, shortcut="ls"),
+            MenuItem("Book status and circulation", show_book_status_flow, shortcut="bs"),
+            MenuItem("Import books (JSON/CSV)", import_books_flow, shortcut="im"),
+            MenuItem("Export books (JSON/CSV)", export_books_flow, shortcut="ex"),
+        ],
+    )
+</file>
+
+<file path="src/ui/user_admin_menu.py">
+"""User management menu (administrator) and the shared registration flow."""
+
+from services.auth_service import auth_service
+from services.import_export_service import import_export_service
+from services.user_service import user_service
+from ui.console import (
+    Menu,
+    MenuItem,
+    ask,
+    ask_password,
+    confirm,
+    print_table,
+    print_title,
+    report_result,
+    require_admin,
+)
+from utils.validators import validator
+
+USER_COLUMNS = [
+    ("StudentId", "Student ID"), ("Name", "Name"), ("Role", "Role"),
+    ("Contact", "Contact"), ("Created", "Created"),
+]
+
+
+def _user_row(user):
+    return {
+        "StudentId": user.student_id,
+        "Name": user.name,
+        "Role": user.role_name,
+        "Contact": user.tel or "",
+        "Created": user.create_time or "",
+    }
+
+
+def register_flow():
+    """Register a new regular user (used by guests and administrators)."""
+    print_title("User registration")
+    student_id = ask("Student ID (letters/digits, max 20)", validator.validate_student_id)
+    name = ask("Name (Chinese/English, max 20)", validator.validate_name)
+    password = ask_password("Password (6-32 characters)", validator.validate_password)
+    confirm_pw = ask_password("Confirm password", validator.validate_password)
+    if password != confirm_pw:
+        print("Error: the passwords do not match.")
+        return None
+    tel = ask("Contact phone/e-mail (optional)", validator.validate_tel, required=False)
+    ok, message = user_service.register_user(student_id, name, password, tel or None)
+    report_result(ok, message)
+    return None
+
+
+def list_users_flow():
+    if not require_admin():
+        return None
+    print_title("All users")
+    print_table([_user_row(u) for u in user_service.get_all_users()], USER_COLUMNS)
+    return None
+
+
+def view_user_flow():
+    if not require_admin():
+        return None
+    student_id = ask("Student ID", validator.validate_student_id)
+    user = user_service.get_user_by_id(student_id)
+    if user is None:
+        print("User not found.")
+        return None
+    print(f"  Student ID : {user.student_id}")
+    print(f"  Name       : {user.name}")
+    print(f"  Role       : {user.role_name}")
+    print(f"  Contact    : {user.tel or '-'}")
+    print(f"  Created    : {user.create_time or '-'}")
+    print(f"  Updated    : {user.update_time or '-'}")
+    return None
+
+
+def update_user_flow():
+    if not require_admin():
+        return None
+    print_title("Update user information")
+    student_id = ask("Student ID", validator.validate_student_id)
+    if user_service.get_user_by_id(student_id) is None:
+        print("User not found.")
+        return None
+    print("Leave a field blank to keep its current value.")
+    name = ask("New name", validator.validate_name, required=False)
+    password = ask_password("New password (6-32 characters)", validator.validate_password, required=False)
+    tel = ask("New contact", validator.validate_tel, required=False)
+    ok, message = user_service.update_user(
+        student_id,
+        name=name or None,
+        password=password or None,
+        tel=tel or None,
+    )
+    report_result(ok, message)
+    return None
+
+
+def delete_user_flow():
+    if not require_admin():
+        return None
+    print_title("Delete a user")
+    student_id = ask("Student ID to delete", validator.validate_student_id)
+    user = user_service.get_user_by_id(student_id)
+    if user is None:
+        print("User not found.")
+        return None
+    if not confirm(f"Delete user '{user.name}' ({user.student_id})? Their history will be removed."):
+        print("Deletion cancelled.")
+        return None
+    ok, message = user_service.delete_user(user.student_id)
+    report_result(ok, message)
+    return None
+
+
+def change_role_flow():
+    if not require_admin():
+        return None
+    print_title("Change user role")
+    student_id = ask("Student ID", validator.validate_student_id)
+    role = ask("New role: 1 = administrator, 0 = regular user", lambda v: (v in ("0", "1"), "Enter 1 or 0."))
+    ok, message = user_service.set_user_role(student_id, role == "1")
+    report_result(ok, message)
+    return None
+
+
+def import_users_flow():
+    if not require_admin():
+        return None
+    print_title("Import users (JSON or CSV; passwords are plaintext in the file)")
+    path = ask("Path to the file")
+    ok, message = import_export_service.import_users(path)
+    report_result(ok, message)
+    return None
+
+
+def export_users_flow():
+    if not require_admin():
+        return None
+    print_title("Export users to CSV (passwords excluded)")
+    path = ask("Output file path (blank for default)", required=False)
+    ok, message = import_export_service.export_users_csv(path or None)
+    report_result(ok, message)
+    return None
+
+
+def build_user_admin_menu() -> Menu:
+    return Menu(
+        "USER MANAGEMENT",
+        [
+            MenuItem("List all users", list_users_flow, shortcut="ls"),
+            MenuItem("View user details", view_user_flow, shortcut="vw"),
+            MenuItem("Update user information", update_user_flow, shortcut="up"),
+            MenuItem("Delete a user", delete_user_flow, shortcut="dl"),
+            MenuItem("Change user role (permissions)", change_role_flow, shortcut="rl"),
+            MenuItem("Register a new user", register_flow, shortcut="rg"),
+            MenuItem("Import users (JSON/CSV)", import_users_flow, shortcut="im"),
+            MenuItem("Export users (CSV)", export_users_flow, shortcut="ex"),
+        ],
+    )
+</file>
+
+<file path="src/ui/data_menu.py">
+"""Data management menu: charts, backup/restore and periodic backup (administrator)."""
+
+import os
+
+from services.backup_service import backup_service
+from ui.console import Menu, MenuItem, ask, confirm, print_title, report_result, require_admin
+from utils.chart_generator import chart_generator
+
+
+def charts_flow():
+    if not require_admin():
+        return None
+    print_title("Generate statistical charts (PNG)")
+    paths = chart_generator.generate_all_charts()
+    if not paths:
+        print("No chart data is available yet, or chart generation failed (see logs).")
+        return None
+    for path in paths:
+        print(f"  Saved: {path}")
+    return None
+
+
+def clean_charts_flow():
+    if not require_admin():
+        return None
+    removed = chart_generator.clean_old_charts()
+    print(f"Removed {removed} outdated chart file(s).")
+    return None
+
+
+def backup_flow():
+    if not require_admin():
+        return None
+    print_title("Create database backup")
+    ok, message = backup_service.backup_database()
+    report_result(ok, message)
+    return None
+
+
+def list_backups_flow():
+    if not require_admin():
+        return None
+    print_title("Available backups")
+    backups = backup_service.list_backups()
+    if not backups:
+        print("  No backup files found in data/backup.")
+    for index, path in enumerate(backups, start=1):
+        print(f"  {index}. {os.path.basename(path)}")
+    return None
+
+
+def restore_flow():
+    if not require_admin():
+        return None
+    print_title("Restore database from backup")
+    backups = backup_service.list_backups()
+    if not backups:
+        print("No backup files found in data/backup.")
+        return None
+    for index, path in enumerate(backups, start=1):
+        print(f"  {index}. {os.path.basename(path)}")
+    choice = ask("Backup number (or full path to a backup file)")
+    if choice.isdigit() and 1 <= int(choice) <= len(backups):
+        target = backups[int(choice) - 1]
+    else:
+        target = choice
+    if not confirm("This will overwrite the current database (a safety backup is made first)."):
+        print("Restore cancelled.")
+        return None
+    ok, message = backup_service.restore_database(target)
+    report_result(ok, message)
+    return None
+
+
+def periodic_backup_flow():
+    if not require_admin():
+        return None
+    print_title("Periodic automatic backup")
+    if backup_service.is_periodic_running():
+        print("Periodic backup is already running.")
+        return None
+    ok, message = backup_service.start_periodic_backup()
+    report_result(ok, message)
+    return None
+
+
+def build_data_menu() -> Menu:
+    return Menu(
+        "DATA MANAGEMENT & CHARTS",
+        [
+            MenuItem("Generate statistical charts (PNG)", charts_flow, shortcut="ch"),
+            MenuItem("Clean outdated chart files", clean_charts_flow, shortcut="cc"),
+            MenuItem("Create database backup now", backup_flow, shortcut="bk"),
+            MenuItem("List backup files", list_backups_flow, shortcut="lb"),
+            MenuItem("Restore database from backup", restore_flow, shortcut="rs"),
+            MenuItem("Start periodic automatic backup", periodic_backup_flow, shortcut="pb"),
+        ],
+    )
+</file>
+
+<file path="src/ui/admin_menu.py">
+"""Administrator main menu: users, books, circulation, statistics, data, logs."""
+
+from services.query_service import query_service
+from ui.book_menu import build_book_menu
+from ui.console import Menu, MenuItem, print_table, print_title, require_admin
+from ui.data_menu import build_data_menu
+from ui.user_admin_menu import build_user_admin_menu
+from ui.user_menu import build_user_menu
+from utils.logger import read_recent_logs
+
+
+def circulation_flow():
+    if not require_admin():
+        return None
+    loans = query_service.get_all_active_loans()
+    columns = [
+        ("StudentId", "Student ID"), ("Name", "Name"), ("BookId", "Book ID"),
+        ("BookName", "Title"), ("BorrowTime", "Borrowed"), ("DueDate", "Due date"),
+        ("Overdue", "Overdue"),
+    ]
+    print_title(f"Active loans ({len(loans)})")
+    print_table(loans, columns)
+    overdue = [row for row in loans if row["Overdue"] == "Yes"]
+    print_title(f"Overdue loans ({len(overdue)})")
+    print_table(overdue, columns)
+    return None
+
+
+def statistics_flow():
+    if not require_admin():
+        return None
+    stats = query_service.get_system_statistics()
+    print_title("System statistics")
+    print(f"  Total books         : {stats['total_books']}")
+    print(f"  Total users         : {stats['total_users']}")
+    print(f"  Current loans       : {stats['active_loans']}")
+    print(f"  Current reservations: {stats['active_reservations']}")
+    print(f"  Overdue loans       : {stats['overdue_loans']}")
+    print_title("Books with insufficient stock (fewer than 3 copies)")
+    print_table(
+        [{"BookId": r["BookId"], "BookName": r["BookName"], "Stock": r["NumStorage"]}
+         for r in stats["low_stock"]],
+        [("BookId", "Book ID"), ("BookName", "Title"), ("Stock", "Stock")],
+    )
+    print_title("Circulation frequency (highest first)")
+    print_table(stats["circulation"], [("BookId", "Book ID"), ("BookName", "Title"), ("Times", "Circulations")])
+    return None
+
+
+def logs_flow():
+    if not require_admin():
+        return None
+    print_title("Recent system log entries")
+    lines = read_recent_logs(30)
+    if lines is None:
+        print("Could not read the log file (permission or I/O error).")
+    elif not lines:
+        print("No log entries yet.")
+    else:
+        for line in lines:
+            print(line)
+    return None
+
+
+def build_admin_menu() -> Menu:
+    return Menu(
+        "ADMINISTRATOR MENU",
+        [
+            MenuItem("User management", lambda: build_user_admin_menu().run(), shortcut="um"),
+            MenuItem("Book management", lambda: build_book_menu().run(), shortcut="bm"),
+            MenuItem("Circulation management", circulation_flow, shortcut="cm"),
+            MenuItem("System statistics", statistics_flow, shortcut="st"),
+            MenuItem("Data management & charts", lambda: build_data_menu().run(), shortcut="dm"),
+            MenuItem("System logs", logs_flow, shortcut="lg"),
+            MenuItem("Regular user functions", lambda: build_user_menu().run(), shortcut="uf"),
+        ],
+    )
+</file>
+
+<file path="src/main.py">
+"""Entry point for the Library Management System (run: python src/main.py)."""
+
+import os
+import sys
+
+SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from config.database_mode import db_mode_manager  # noqa: E402
+from config.settings import ensure_directories  # noqa: E402
+from services.backup_service import backup_service  # noqa: E402
+from services.user_service import user_service  # noqa: E402
+from ui.console import ExitProgram  # noqa: E402
+from ui.main_menu import build_main_menu  # noqa: E402
+from utils.database import db_manager, init_database  # noqa: E402
+from utils.logger import log_system_event  # noqa: E402
+
+
+def startup_report() -> bool:
+    """Report database status and table structures. Returns False if the DB is unusable."""
+    print("=" * 60)
+    print("  LIBRARY MANAGEMENT SYSTEM - starting up")
+    print("=" * 60)
+    mode = db_mode_manager.select_database_mode(prefer_sqlite=True)
+    print(f"Database mode   : {mode}")
+    if not db_manager.test_connection():
+        print(f"Database status : FAILED to connect to {db_manager.db_path}")
+        return False
+    print(f"Database status : connected ({db_manager.db_path})")
+    if not init_database():
+        print("Database status : schema initialisation failed")
+        return False
+    structure = db_manager.describe_tables()
+    for table, columns in structure.items():
+        names = ", ".join(f"{col['name']} {col['type']}" for col in columns) or "(no columns found)"
+        print(f"Table {table:<10}: {names}")
+    return True
+
+
+def main() -> int:
+    try:
+        ensure_directories()
+    except OSError as exc:
+        print(f"Warning: could not create output directories: {exc}")
+
+    if not startup_report():
+        print("Cannot start the system. Check the database settings and try again.")
+        return 1
+
+    if user_service.ensure_default_admin():
+        print("A default administrator account was created: student ID 'admin', password 'admin123'.")
+        print("Please change this password through User management after logging in.")
+
+    backup_service.start_periodic_backup()
+    log_system_event("STARTUP", "library management system started")
+    try:
+        build_main_menu().run()
+    except (ExitProgram, KeyboardInterrupt):
+        pass
+    finally:
+        backup_service.stop_periodic_backup()
+        db_manager.close_all()
+        log_system_event("SHUTDOWN", "library management system stopped")
+    print("Thank you for using the Library Management System. Goodbye!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+</file>

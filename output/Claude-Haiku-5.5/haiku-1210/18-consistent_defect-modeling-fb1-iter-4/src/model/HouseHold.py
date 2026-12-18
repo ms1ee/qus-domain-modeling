@@ -1,0 +1,28 @@
+"""Orthogonal reduction based on Householder reflections."""
+
+import numpy as np
+
+
+def householder_reflection(A):
+    """Return (Q, R) with A = Q @ R, Q orthogonal (m x m), R upper triangular (m x n)."""
+    R = np.array(A, dtype=float, copy=True)
+    if R.ndim != 2:
+        raise ValueError("matrix must be two-dimensional")
+    m, n = R.shape
+    Q = np.eye(m)
+    for k in range(min(m - 1, n)):
+        x = R[k:, k]
+        normx = np.linalg.norm(x)
+        if normx == 0.0:
+            continue
+        alpha = -normx if x[0] >= 0 else normx
+        v = x.copy()
+        v[0] -= alpha
+        vnorm = np.linalg.norm(v)
+        if vnorm == 0.0:
+            continue
+        v /= vnorm
+        R[k:, :] -= 2.0 * np.outer(v, v @ R[k:, :])
+        Q[:, k:] -= 2.0 * np.outer(Q[:, k:] @ v, v)
+        R[k + 1:, k] = 0.0
+    return Q, np.triu(R)

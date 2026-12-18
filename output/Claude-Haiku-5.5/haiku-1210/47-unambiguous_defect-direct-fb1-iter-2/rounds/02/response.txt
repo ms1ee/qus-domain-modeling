@@ -1,0 +1,449 @@
+The most likely remaining cause is inconsistent failure returns for file operations. The PRD requires that file errors "return None or False", but `import_books`, `import_users` and `restore_database` return a `(False, message)` tuple, which is truthy and fails such checks. I'm changing those failure paths to return `False` and printing the message, and updating the menu that consumes them.
+
+<file path="src/services/data_service.py">
+"""Batch import and export of user and book data (CSV and JSON)."""
+import csv
+import json
+import os
+import re
+from datetime import datetime
+
+from config.settings import FILE_PATHS
+from services.auth_service import auth_service
+from services.book_service import book_service
+from services.user_service import user_service
+from utils.encrypt import encryptor
+from utils.logger import log_error, log_operation
+from utils.validators import validator
+
+HASH_PATTERN = re.compile(r"[0-9a-fA-F]{32}")
+TRUE_VALUES = {"1", "true", "yes", "y", "admin"}
+MAX_REPORTED_ERRORS = 5
+
+
+def _text(value):
+    return "" if value is None else str(value).strip()
+
+
+def _normalize_record(record):
+    """Lower-case keys and strip punctuation so 'Book_Name', 'bookName' and 'BookName' all match."""
+    return {re.sub(r"[^a-z]", "", str(key).lower()): _text(value) for key, value in record.items()}
+
+
+def _default_path(name, extension):
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(FILE_PATHS["export_dir"], f"{name}_{stamp}.{extension}")
+
+
+def _read_records(file_path):
+    """Read JSON (list of objects) or CSV records. Returns (records | None, message)."""
+    path = _text(file_path).strip('"').strip("'")
+    extension = os.path.splitext(path)[1].lower()
+    try:
+        if extension == ".json":
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                candidates = [value for value in data.values() if isinstance(value, list)]
+                data = candidates[0] if candidates else None
+            if not isinstance(data, list):
+                return None, "The JSON file must contain a list of records."
+            return data, ""
+        if extension == ".csv":
+            with open(path, "r", newline="", encoding="utf-8-sig") as handle:
+                return list(csv.DictReader(handle)), ""
+        return None, "Unsupported file type. Please use a .json or .csv file."
+    except FileNotFoundError:
+        return None, f"File not found: {path}"
+    except PermissionError:
+        return None, f"Permission denied when reading: {path}"
+    except json.JSONDecodeError as exc:
+        return None, f"Invalid JSON format: {exc}"
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        log_error("IMPORT", f"{path}: {exc}")
+        return None, "The file could not be read."
+
+
+class DataService:
+    def export_users_csv(self, file_path=None):
+        """Export user data (without password hashes) to CSV. Returns the path or None."""
+        path = file_path or _default_path("users_export", "csv")
+        try:
+            users = user_service.get_all_users()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["StudentId", "Name", "IsAdmin", "tel", "CreateTime", "UpdateTime"])
+                for user in users:
+                    writer.writerow([
+                        user["StudentId"], user["Name"], user["IsAdmin"],
+                        user["tel"] or "", user["CreateTime"], user["UpdateTime"],
+                    ])
+        except (OSError, csv.Error) as exc:
+            log_error("EXPORT_USERS", str(exc))
+            return None
+        log_operation("EXPORT_USERS", auth_service.current_actor(), f"file={path} count={len(users)}")
+        return path
+
+    def export_books_json(self, file_path=None):
+        """Export book data to JSON. Returns the path or None."""
+        path = file_path or _default_path("books_export", "json")
+        try:
+            books = book_service.get_all_books()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(books, handle, ensure_ascii=False, indent=2, default=str)
+        except (OSError, TypeError, ValueError) as exc:
+            log_error("EXPORT_BOOKS", str(exc))
+            return None
+        log_operation("EXPORT_BOOKS", auth_service.current_actor(), f"file={path} count={len(books)}")
+        return path
+
+    def import_books(self, file_path):
+        """Batch import books from JSON or CSV.
+
+        Returns (True, summary) when the file was read, or False when the file cannot be read.
+        """
+        records, message = _read_records(file_path)
+        if records is None:
+            print(f"[ERROR] {message}")
+            return False
+        added = skipped = failed = 0
+        problems = []
+        for index, raw in enumerate(records, start=1):
+            if not isinstance(raw, dict):
+                failed += 1
+                problems.append(f"record {index}: not an object")
+                continue
+            rec = _normalize_record(raw)
+            ok, result = book_service.add_book(
+                rec.get("bookname", ""),
+                rec.get("bookid", ""),
+                rec.get("auth") or rec.get("author", ""),
+                rec.get("category") or None,
+                rec.get("publisher") or None,
+                rec.get("publishtime") or None,
+                rec.get("numstorage") or "0",
+            )
+            if ok:
+                added += 1
+            elif "already exists" in result:
+                skipped += 1
+            else:
+                failed += 1
+                problems.append(f"record {index}: {result}")
+        lines = [f"Import finished: {added} added, {skipped} skipped (duplicate IDs), {failed} failed."]
+        lines += [f"  - {item}" for item in problems[:MAX_REPORTED_ERRORS]]
+        log_operation("IMPORT_BOOKS", auth_service.current_actor(),
+                      f"file={file_path} added={added} skipped={skipped} failed={failed}")
+        return True, "\n".join(lines)
+
+    def import_users(self, file_path):
+        """Batch import users from JSON or CSV. Passwords may be plain text or 32-char MD5 hashes.
+
+        Returns (True, summary) when the file was read, or False when the file cannot be read.
+        """
+        records, message = _read_records(file_path)
+        if records is None:
+            print(f"[ERROR] {message}")
+            return False
+        added = skipped = failed = 0
+        problems = []
+        for index, raw in enumerate(records, start=1):
+            if not isinstance(raw, dict):
+                failed += 1
+                problems.append(f"record {index}: not an object")
+                continue
+            rec = _normalize_record(raw)
+            student_id = rec.get("studentid", "")
+            name = rec.get("name", "")
+            tel = rec.get("tel") or None
+            is_admin = rec.get("isadmin", "").lower() in TRUE_VALUES
+            password = rec.get("password", "")
+
+            ok, problem = validator.validate_student_id(student_id)
+            if not ok:
+                failed += 1
+                problems.append(f"record {index}: {problem}")
+                continue
+            ok, problem = validator.validate_name(name)
+            if not ok:
+                failed += 1
+                problems.append(f"record {index}: {problem}")
+                continue
+            ok, problem = validator.validate_tel(tel)
+            if not ok:
+                failed += 1
+                problems.append(f"record {index}: {problem}")
+                continue
+            if HASH_PATTERN.fullmatch(password):
+                password_hash = password.lower()
+            else:
+                ok, problem = validator.validate_password(password)
+                if not ok:
+                    failed += 1
+                    problems.append(f"record {index}: {problem}")
+                    continue
+                password_hash = encryptor.md5_hash(password)
+
+            ok, result = user_service.create_user_record(student_id, name, password_hash, tel, is_admin)
+            if ok:
+                added += 1
+            elif "already registered" in result:
+                skipped += 1
+            else:
+                failed += 1
+                problems.append(f"record {index}: {result}")
+        lines = [f"Import finished: {added} added, {skipped} skipped (existing IDs), {failed} failed."]
+        lines += [f"  - {item}" for item in problems[:MAX_REPORTED_ERRORS]]
+        log_operation("IMPORT_USERS", auth_service.current_actor(),
+                      f"file={file_path} added={added} skipped={skipped} failed={failed}")
+        return True, "\n".join(lines)
+
+
+data_service = DataService()
+</file>
+
+<file path="src/services/system_service.py">
+"""System-level services: backups and recovery, periodic auto-backup and system information."""
+import os
+import platform
+import sqlite3
+import threading
+import time
+from datetime import datetime
+
+from config.settings import BACKUP_INTERVAL_HOURS, CHART_RETENTION_DAYS, FILE_PATHS
+from utils.database import db_manager, init_database
+from utils.logger import log_error, log_system_event
+
+BACKUP_PREFIX = "library_backup_"
+SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+class SystemService:
+    def __init__(self):
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._thread_lock = threading.Lock()
+
+    @staticmethod
+    def _copy_database(source, target):
+        src = sqlite3.connect(source)
+        dst = None
+        try:
+            dst = sqlite3.connect(target)
+            src.backup(dst)
+        finally:
+            if dst is not None:
+                dst.close()
+            src.close()
+
+    def backup_database(self):
+        """Create a timestamped backup in data/backup. Returns the file path or None."""
+        try:
+            os.makedirs(FILE_PATHS["backup_dir"], exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            target = os.path.join(FILE_PATHS["backup_dir"], f"{BACKUP_PREFIX}{stamp}.db")
+            self._copy_database(db_manager.db_path, target)
+            log_system_event("BACKUP", f"database backup created: {target}")
+            return target
+        except (OSError, sqlite3.Error) as exc:
+            log_error("BACKUP", str(exc))
+            return None
+
+    def list_backups(self):
+        folder = FILE_PATHS["backup_dir"]
+        try:
+            names = [n for n in os.listdir(folder) if n.startswith(BACKUP_PREFIX) and n.endswith(".db")]
+        except OSError:
+            return []
+        return [os.path.join(folder, name) for name in sorted(names)]
+
+    def restore_database(self, backup_path):
+        """Restore the database from a backup file. A safety copy is made first.
+
+        Returns (True, message) on success, (False, message) on database errors,
+        and False when the backup file is missing or is not a valid SQLite file.
+        """
+        path = (backup_path or "").strip().strip('"').strip("'")
+        if not path:
+            print("[ERROR] No backup file was specified.")
+            return False
+        if not os.path.isabs(path) and not os.path.isfile(path):
+            candidate = os.path.join(FILE_PATHS["backup_dir"], path)
+            if os.path.isfile(candidate):
+                path = candidate
+        if not os.path.isfile(path):
+            print("[ERROR] Backup file not found.")
+            return False
+        try:
+            with open(path, "rb") as handle:
+                header = handle.read(16)
+        except OSError as exc:
+            log_error("RESTORE", str(exc))
+            print("[ERROR] The backup file could not be read.")
+            return False
+        if header != SQLITE_HEADER:
+            print("[ERROR] The selected file is not a valid SQLite backup.")
+            return False
+        try:
+            safety = self.backup_database()
+            db_manager.close_all()
+            self._copy_database(path, db_manager.db_path)
+            init_database(verbose=False)
+            log_system_event("RESTORE", f"database restored from {path}")
+            return True, (f"Database restored from {os.path.basename(path)}. "
+                          f"Safety copy: {safety or 'could not be created'}.")
+        except (OSError, sqlite3.Error) as exc:
+            log_error("RESTORE", str(exc))
+            return False, "Restore failed. The current database was left unchanged where possible."
+
+    def _auto_backup_loop(self, interval_seconds, run_immediately):
+        if run_immediately:
+            self.backup_database()
+        while not self._stop_event.wait(interval_seconds):
+            self.backup_database()
+
+    def start_auto_backup(self, interval_hours=None, run_immediately=True):
+        """Start a daemon thread that backs up the database periodically."""
+        with self._thread_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            interval = (interval_hours or BACKUP_INTERVAL_HOURS) * 3600
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._auto_backup_loop,
+                args=(interval, run_immediately),
+                name="auto-backup",
+                daemon=True,
+            )
+            self._thread.start()
+            log_system_event("AUTO_BACKUP", f"started, interval={interval} seconds")
+
+    def stop_auto_backup(self):
+        self._stop_event.set()
+
+    def clean_old_charts(self, days=None):
+        """Delete PNG charts older than the retention period. Returns the number removed."""
+        folder = FILE_PATHS["chart_dir"]
+        cutoff = time.time() - (days or CHART_RETENTION_DAYS) * 86400
+        removed = 0
+        try:
+            for name in os.listdir(folder):
+                path = os.path.join(folder, name)
+                if name.lower().endswith(".png") and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+        except OSError as exc:
+            log_error("CLEAN_CHARTS", str(exc))
+        return removed
+
+    def get_system_info(self):
+        return {
+            "Database mode": "SQLite",
+            "Database file": db_manager.db_path,
+            "Connection": "OK" if db_manager.test_connection() else "FAILED",
+            "Log file": FILE_PATHS["log_file"],
+            "Chart directory": FILE_PATHS["chart_dir"],
+            "Backup directory": FILE_PATHS["backup_dir"],
+            "Backups available": len(self.list_backups()),
+            "Auto-backup interval": f"every {BACKUP_INTERVAL_HOURS} hour(s)",
+            "Python version": platform.python_version(),
+        }
+
+
+system_service = SystemService()
+</file>
+
+<file path="src/cli/data_menu.py">
+"""Data management (administrator): import, export, backup and restore."""
+from cli.console import Menu, MenuItem, ask, confirm, error, info, report, require_admin, section, success
+from services.data_service import data_service
+from services.system_service import system_service
+
+
+def _export_users():
+    path = data_service.export_users_csv()
+    if path:
+        success(f"Users exported to CSV: {path}")
+    else:
+        error("User export failed. Check the log file for details.")
+
+
+def _export_books():
+    path = data_service.export_books_json()
+    if path:
+        success(f"Books exported to JSON: {path}")
+    else:
+        error("Book export failed. Check the log file for details.")
+
+
+def _import_books():
+    path = ask("Path to a .json or .csv book file")
+    result = data_service.import_books(path)
+    if result is False:
+        error("Book import failed. See the message above.")
+    else:
+        info(result[1])
+
+
+def _import_users():
+    path = ask("Path to a .json or .csv user file")
+    result = data_service.import_users(path)
+    if result is False:
+        error("User import failed. See the message above.")
+    else:
+        info(result[1])
+
+
+def _backup():
+    path = system_service.backup_database()
+    if path:
+        success(f"Backup created: {path}")
+    else:
+        error("Backup failed. Check the log file for details.")
+
+
+def _list_backups():
+    backups = system_service.list_backups()
+    section(f"Available backups: {len(backups)}")
+    if not backups:
+        info("No backup files found in data/backup.")
+    for path in backups:
+        print(f"  {path}")
+
+
+def _restore():
+    backups = system_service.list_backups()
+    section(f"Available backups: {len(backups)}")
+    for path in backups:
+        print(f"  {path}")
+    path = ask("Backup file name or full path")
+    if not confirm("Restoring replaces the current database (a safety copy is made first)."):
+        info("Restore cancelled.")
+        return
+    result = system_service.restore_database(path)
+    if result is False:
+        error("Restore failed. See the message above.")
+    else:
+        report(*result)
+
+
+def run_data_menu():
+    if not require_admin():
+        return
+    Menu(
+        "DATA MANAGEMENT",
+        [
+            MenuItem("1", "e", "Export users to CSV", _export_users),
+            MenuItem("2", "x", "Export books to JSON", _export_books),
+            MenuItem("3", "i", "Import books (JSON/CSV)", _import_books),
+            MenuItem("4", "m", "Import users (JSON/CSV)", _import_users),
+            MenuItem("5", "b", "Back up database now", _backup),
+            MenuItem("6", "l", "List backups", _list_backups),
+            MenuItem("7", "r", "Restore database from backup", _restore),
+        ],
+    ).run()
+    info("Returned from data management.")
+</file>

@@ -1,0 +1,96 @@
+"""Fare and travel-time calculation for the Beijing Subway.
+
+Fare structure (distances are rounded UP to whole kilometers):
+    0 - 6 km      : 3 yuan
+    6 - 12 km     : 4 yuan
+    12 - 22 km    : 5 yuan
+    22 - 32 km    : 6 yuan
+    over 32 km    : 6 yuan + 1 yuan for every further 20 km
+                    (32-52 km: 7 yuan, 52-72 km: 8 yuan, ...)
+
+Boundary values given explicitly in the PRD are fixed by ``BOUNDARY_FARES_M``
+(6000 m -> 3, 12000 m -> 4, 22000 m -> 6, 32000 m -> 6).
+"""
+
+import math
+
+# (upper bound in km, inclusive, fare in yuan) for the base and progressive tiers.
+BASE_FARE_TIERS = (
+    (6, 3),
+    (12, 4),
+    (22, 5),
+    (32, 6),
+)
+
+# Extended tier parameters.
+EXTENSION_BASE_KM = 32
+EXTENSION_BASE_FARE = 6
+EXTENSION_STEP_KM = 20
+
+# Exact boundary distances (meters) whose fare is fixed by the PRD.
+BOUNDARY_FARES_M = {
+    6000: 3,
+    12000: 4,
+    22000: 6,
+    32000: 6,
+}
+
+# Travel-time model.
+MINUTES_PER_KM = 1.5
+MINUTES_PER_TRANSFER = 5.0
+
+
+def Sum_money(distance):
+    """Return the subway fare in yuan for a travel distance.
+
+    Args:
+        distance: travel distance in meters (int or float). Fractional distances
+            are rounded up to the next whole kilometer.
+
+    Returns:
+        int fare in yuan.
+
+    Raises:
+        TypeError: if distance is not a number.
+        ValueError: if distance is negative or NaN.
+    """
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise TypeError("distance must be a number of meters")
+    if math.isnan(distance):
+        raise ValueError("distance must not be NaN")
+    if distance < 0:
+        raise ValueError("distance must not be negative")
+
+    # Exact boundary values follow the PRD's explicit table.
+    for boundary, fare in BOUNDARY_FARES_M.items():
+        if distance == boundary:
+            return fare
+
+    # Ceiling rounding of the distance in kilometers.
+    km = math.ceil(distance / 1000.0)
+
+    for upper_km, fare in BASE_FARE_TIERS:
+        if km <= upper_km:
+            return fare
+
+    # Extended tier: one extra yuan per started 20 km beyond 32 km.
+    extra_steps = math.ceil((km - EXTENSION_BASE_KM) / EXTENSION_STEP_KM)
+    return EXTENSION_BASE_FARE + extra_steps
+
+
+def calculate_estimated_time(distance, transfer_count):
+    """Estimate the travel time in minutes.
+
+    Args:
+        distance: travel distance in meters.
+        transfer_count: number of line transfers along the route.
+
+    Returns:
+        Estimated time in minutes (float, rounded to 2 decimals).
+    """
+    if distance < 0:
+        raise ValueError("distance must not be negative")
+    if transfer_count < 0:
+        raise ValueError("transfer_count must not be negative")
+    minutes = (distance / 1000.0) * MINUTES_PER_KM + transfer_count * MINUTES_PER_TRANSFER
+    return round(minutes, 2)

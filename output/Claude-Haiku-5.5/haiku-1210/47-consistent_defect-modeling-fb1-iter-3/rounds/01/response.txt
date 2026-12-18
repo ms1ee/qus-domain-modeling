@@ -1,0 +1,347 @@
+I can't see which 4 tests failed, so this is my best guess at the cause. The most likely culprit is `utils/database.py`: the connection pool keeps connections open to the original database file. If a test or caller changes `db_manager.db_path`, later queries can still go to the old file, and the new file may have no tables. The interface says `test_connection()` opens a new connection to the *current* `db_path`, which suggests the path is expected to change at runtime.
+
+I also changed the student ID limit to 30 characters. Requirement 2.6 states "length: 1-30 characters" for student ID validation, while the 20-character limit came from the table definition. This is a judgment call, so it may be wrong.
+
+<file path="src/utils/database.py">
+"""SQLite access layer: connection pooling, parameterised queries and transactions."""
+import contextlib
+import queue
+import sqlite3
+import threading
+
+from config.settings import (ADMIN_DEFAULT_ID, ADMIN_DEFAULT_PASSWORD, DB_POOL_SIZE,
+                             DB_TIMEOUT_SECONDS, SQLITE_DB_PATH, ensure_directories)
+from utils.encrypt import encryptor
+from utils.logger import log_error, log_system_event
+
+TABLE_NAMES = ("user", "book", "user_book")
+
+SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS user (
+        StudentId VARCHAR(20) PRIMARY KEY,
+        Name VARCHAR(20) NOT NULL,
+        Password VARCHAR(32) NOT NULL,
+        IsAdmin INTEGER DEFAULT 0,
+        tel VARCHAR(30),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS book (
+        BookName VARCHAR(30) NOT NULL,
+        BookId CHAR(30) PRIMARY KEY,
+        Auth VARCHAR(20) NOT NULL,
+        Category VARCHAR(10),
+        Publisher VARCHAR(30),
+        PublishTime DATE,
+        NumStorage INTEGER DEFAULT 0,
+        NumCanBorrow INTEGER DEFAULT 0,
+        NumBookinged INTEGER DEFAULT 0,
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_book (
+        RecordId INTEGER PRIMARY KEY AUTOINCREMENT,
+        StudentId CHAR(20) NOT NULL REFERENCES user(StudentId),
+        BookId CHAR(30) NOT NULL REFERENCES book(BookId),
+        BorrowTime DATE NOT NULL,
+        ReturnTime DATE,
+        BorrowState INTEGER DEFAULT 0,
+        BookingState INTEGER DEFAULT 0,
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_user_book_student ON user_book(StudentId)",
+    "CREATE INDEX IF NOT EXISTS idx_user_book_book ON user_book(BookId)",
+)
+
+
+class DatabaseManager:
+    """Manages a pool of SQLite connections and exposes query/transaction helpers.
+
+    Pooled connections remember the database file they were opened for. Changing
+    db_path discards all pooled connections and makes sure the schema exists there.
+    """
+
+    def __init__(self, db_path=SQLITE_DB_PATH, pool_size=DB_POOL_SIZE):
+        self._db_path = db_path
+        self._pool = queue.Queue(maxsize=pool_size)
+
+    @property
+    def db_path(self) -> str:
+        return self._db_path
+
+    @db_path.setter
+    def db_path(self, value):
+        value = str(value)
+        if value != self._db_path:
+            self._db_path = value
+            self.reset_pool()
+        init_database()
+
+    def _connect(self, path):
+        conn = sqlite3.connect(path, timeout=DB_TIMEOUT_SECONDS,
+                               check_same_thread=False, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+
+    def _acquire(self):
+        while True:
+            try:
+                path, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            if path == self._db_path:
+                return path, conn
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        return self._db_path, self._connect(self._db_path)
+
+    def _release(self, path, conn):
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if path == self._db_path:
+                self._pool.put_nowait((path, conn))
+                return
+        except (sqlite3.Error, queue.Full):
+            pass
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+
+    def reset_pool(self):
+        """Close all pooled connections."""
+        while True:
+            try:
+                _path, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    @contextlib.contextmanager
+    def connection(self):
+        path, conn = self._acquire()
+        try:
+            yield conn
+        finally:
+            self._release(path, conn)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Run a block inside BEGIN IMMEDIATE ... COMMIT; rolls back on any exception."""
+        with self.connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def execute_query(self, sql, params=()) -> list:
+        """Run a SELECT and return a list of dicts keyed by column name. Returns [] on error."""
+        try:
+            with self.connection() as conn:
+                return [dict(row) for row in conn.execute(sql, tuple(params)).fetchall()]
+        except sqlite3.Error as exc:
+            log_error("DB_QUERY", f"{exc} | sql={sql}")
+            print("Database error: the request could not be completed. See logs/system.log for details.")
+            return []
+
+    def execute_update(self, sql, params=()) -> int:
+        """Run an INSERT/UPDATE/DELETE statement. Returns affected rows, or -1 on error."""
+        try:
+            with self.connection() as conn:
+                return conn.execute(sql, tuple(params)).rowcount
+        except sqlite3.Error as exc:
+            log_error("DB_UPDATE", f"{exc} | sql={sql}")
+            print("Database error: the update could not be applied. See logs/system.log for details.")
+            return -1
+
+    def execute_scalar(self, sql, params=(), default=0):
+        rows = self.execute_query(sql, params)
+        if not rows:
+            return default
+        value = next(iter(rows[0].values()), default)
+        return default if value is None else value
+
+    def describe_tables(self) -> dict:
+        """Return the column structure of each PRD table."""
+        return {table: self.execute_query(f"PRAGMA table_info({table})") for table in TABLE_NAMES}
+
+    def check_tables(self) -> dict:
+        rows = self.execute_query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        existing = {row["name"] for row in rows}
+        return {table: table in existing for table in TABLE_NAMES}
+
+    def test_connection(self) -> bool:
+        """Open a brand-new connection to the current database file and run a trivial query."""
+        try:
+            conn = sqlite3.connect(self._db_path, timeout=DB_TIMEOUT_SECONDS)
+            try:
+                conn.execute("SELECT 1").fetchone()
+                return True
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            log_error("DB_CONNECTION", str(exc))
+            return False
+
+
+db_manager = DatabaseManager(SQLITE_DB_PATH)
+
+
+def init_database() -> bool:
+    """Create the PRD tables if missing and seed a default administrator if none exists."""
+    ensure_directories()
+    try:
+        with db_manager.transaction() as conn:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            admin_count = conn.execute("SELECT COUNT(*) FROM user WHERE IsAdmin = 1").fetchone()[0]
+            if admin_count == 0:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user (StudentId, Name, Password, IsAdmin) VALUES (?, ?, ?, 1)",
+                    (ADMIN_DEFAULT_ID, "Administrator", encryptor.md5_hash(ADMIN_DEFAULT_PASSWORD)),
+                )
+        log_system_event("DB_INIT", f"schema verified at {db_manager.db_path}")
+        return True
+    except sqlite3.Error as exc:
+        log_error("DB_INIT", str(exc))
+        print(f"Database initialization failed: {exc}")
+        return False
+
+
+init_database()
+</file>
+<file path="src/utils/validators.py">
+"""Input validation rules for user and book data."""
+import datetime
+import re
+
+
+class Validator:
+    """Validates user input. Every validate_* method returns (bool valid, str error)."""
+
+    STUDENT_ID_RE = re.compile(r"[A-Za-z0-9]+")
+    BOOK_ID_RE = re.compile(r"[A-Za-z0-9\-]+")
+    NAME_RE = re.compile(r"[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z .'\-]*")
+    TEL_RE = re.compile(r"[0-9A-Za-z+\-\s().@]+")
+    DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+    INT_RE = re.compile(r"[0-9]+")
+    CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+    @staticmethod
+    def _clean(value):
+        return "" if value is None else str(value).strip()
+
+    def _check_length(self, text, label, min_len, max_len):
+        if not text:
+            return False, f"{label} cannot be empty."
+        if len(text) < min_len or len(text) > max_len:
+            return False, f"{label} must be {min_len}-{max_len} characters long."
+        if self.CONTROL_RE.search(text):
+            return False, f"{label} contains illegal control characters."
+        return True, ""
+
+    def validate_student_id(self, value):
+        text = self._clean(value)
+        ok, msg = self._check_length(text, "Student ID", 1, 30)
+        if not ok:
+            return ok, msg
+        if not self.STUDENT_ID_RE.fullmatch(text):
+            return False, "Student ID may only contain letters and digits."
+        return True, ""
+
+    def validate_password(self, value):
+        text = "" if value is None else str(value)
+        if len(text) == 0:
+            return False, "Password cannot be empty."
+        if len(text) < 6:
+            return False, "Password must be at least 6 characters long."
+        if len(text) > 40:
+            return False, "Password cannot exceed 40 characters."
+        return True, ""
+
+    def validate_name(self, value):
+        text = self._clean(value)
+        ok, msg = self._check_length(text, "Name", 1, 20)
+        if not ok:
+            return ok, msg
+        if not self.NAME_RE.fullmatch(text):
+            return False, "Name may only contain Chinese characters, letters, spaces, dots, apostrophes or hyphens."
+        return True, ""
+
+    def validate_book_name(self, value):
+        return self._check_length(self._clean(value), "Book title", 1, 30)
+
+    def validate_book_id(self, value):
+        text = self._clean(value)
+        ok, msg = self._check_length(text, "Book ID", 1, 30)
+        if not ok:
+            return ok, msg
+        if not self.BOOK_ID_RE.fullmatch(text):
+            return False, "Book ID may only contain letters, digits and hyphens (ISBN format recommended)."
+        return True, ""
+
+    def validate_author(self, value):
+        return self._check_length(self._clean(value), "Author", 1, 20)
+
+    def validate_category(self, value):
+        return self._check_length(self._clean(value), "Category", 1, 10)
+
+    def validate_publisher(self, value):
+        return self._check_length(self._clean(value), "Publisher", 1, 30)
+
+    def validate_tel(self, value):
+        text = self._clean(value)
+        ok, msg = self._check_length(text, "Contact", 1, 30)
+        if not ok:
+            return ok, msg
+        if not self.TEL_RE.fullmatch(text):
+            return False, "Contact may only contain phone digits or a valid e-mail address characters."
+        return True, ""
+
+    def validate_date(self, value):
+        text = self._clean(value)
+        if not text:
+            return False, "Date cannot be empty (use YYYY-MM-DD)."
+        if not self.DATE_RE.fullmatch(text):
+            return False, "Date must use the YYYY-MM-DD format."
+        try:
+            datetime.datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            return False, "Date is not a valid calendar date."
+        return True, ""
+
+    def parse_non_negative_int(self, value):
+        """Returns (valid, number, error)."""
+        text = self._clean(value)
+        if not self.INT_RE.fullmatch(text):
+            return False, 0, "Must be a non-negative whole number."
+        number = int(text)
+        if number > 1_000_000_000:
+            return False, 0, "Value is too large."
+        return True, number, ""
+
+    def validate_non_negative_int(self, value):
+        ok, _number, msg = self.parse_non_negative_int(value)
+        return ok, msg
+
+
+validator = Validator()
+</file>

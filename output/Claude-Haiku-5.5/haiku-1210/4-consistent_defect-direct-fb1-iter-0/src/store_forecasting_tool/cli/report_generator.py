@@ -1,0 +1,277 @@
+"""Markdown feasibility report and break-even chart generation."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+from ..core.project_models import Project, FIELD_ORDER  # noqa: E402
+from ..core.settings import FORECAST_SETTINGS  # noqa: E402
+from ..analysis.prediction_engine import predict_daily_orders  # noqa: E402
+from ..analysis.cost_analyzer import perform_sensitivity_analysis, SENSITIVITY_FACTORS  # noqa: E402
+
+# <task root>/evaluation
+EVALUATION_DIR = Path(__file__).resolve().parents[3] / "evaluation"
+
+KEY_FACTOR_COUNT = 5
+FIXED_COST_KEYS = ("fixed_rent", "fixed_labor", "fixed_marketing", "fixed_equipment_depreciation")
+COST_LABELS = {
+    "fixed_rent": "Rent",
+    "fixed_labor": "Core personnel salaries",
+    "fixed_marketing": "Promotional expenses",
+    "fixed_equipment_depreciation": "Equipment depreciation",
+    "variable_ingredients": "Ingredients",
+    "variable_packaging": "Packaging",
+    "variable_commission": "Commission",
+    "variable_platform_fee": "Platform fee",
+}
+
+
+def _num(value: float, digits: int = 2) -> str:
+    value = float(value)
+    if not math.isfinite(value):
+        return "N/A"
+    return f"{value:,.{digits}f}"
+
+
+def _pct(value: float) -> str:
+    value = float(value)
+    if not math.isfinite(value):
+        return "N/A"
+    return f"{value * 100:.2f}%"
+
+
+def _payback_text(months: float) -> str:
+    return f"{_num(months, 1)} months" if math.isfinite(float(months)) else "Never pays back"
+
+
+def _break_even_text(orders: float) -> str:
+    return f"{_num(orders, 1)} orders/day" if math.isfinite(float(orders)) else "Not reachable"
+
+
+def _table(headers: list[str], rows: list[list[object]]) -> list[str]:
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(str(c).replace("|", "/") for c in row) + " |")
+    return lines
+
+
+def _key_factors(impacts: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """Top factors by impact, listed in the fixed order in which parameters are entered."""
+    order = {label: FIELD_ORDER.index(field) for field, label in SENSITIVITY_FACTORS}
+    positive = [item for item in impacts if item[1] > 0]
+    top = positive[:KEY_FACTOR_COUNT]
+    return sorted(top, key=lambda item: order.get(item[0], len(order)))
+
+
+def _write_break_even_chart(project: Project, analysis: dict) -> Path:
+    """Draw revenue and total cost against daily order volume and save as PNG."""
+    EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    path = EVALUATION_DIR / f"{project.name}_break_even_chart.png"
+
+    days = FORECAST_SETTINGS.days_per_month
+    price = float(analysis["avg_item_price"])
+    fixed = float(analysis["monthly_fixed_costs"])
+    variable_ratio = float(analysis["variable_cost_ratio"])
+    predicted = float(analysis["predicted_daily_orders"])
+    break_even = float(analysis["break_even_daily_orders"])
+    anchor = break_even if math.isfinite(break_even) else predicted
+
+    x_max = max(predicted, anchor, 1.0) * 2.0
+    steps = 100
+    xs = [x_max * i / steps for i in range(steps + 1)]
+    revenue = [x * days * price for x in xs]
+    total_cost = [fixed + r * variable_ratio for r in revenue]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.plot(xs, revenue, label="Monthly revenue")
+    ax.plot(xs, total_cost, label="Monthly total cost")
+    ax.axvline(predicted, color="green", linestyle="--", label=f"Predicted orders ({predicted:.1f}/day)")
+    if math.isfinite(break_even):
+        ax.scatter([break_even], [break_even * days * price], color="red", zorder=5,
+                   label=f"Break-even ({break_even:.1f}/day)")
+    ax.set_xlabel("Daily orders")
+    ax.set_ylabel("Monthly amount")
+    ax.set_title(f"Break-even analysis: {project.name}")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    return path
+
+
+def generate_md_report(project: Project, analysis_results: dict) -> str:
+    """Write a Markdown feasibility report (text and tables only).
+
+    Args:
+        project: the project being evaluated.
+        analysis_results: output of analyze_costs_and_profits, optionally merged
+            with the perform_sensitivity_analysis output.
+
+    Returns:
+        Path (as string) of the written .md file.
+    """
+    merged = dict(analysis_results)
+    if "sensitivity_analysis" not in merged or "suggestions" not in merged:
+        merged.update(perform_sensitivity_analysis(project, merged))
+
+    prediction = predict_daily_orders(project)
+    chart_path = _write_break_even_chart(project, merged)
+
+    lines: list[str] = []
+    add = lines.append
+
+    add(f"# Feasibility Analysis Report: {project.name}")
+    add("")
+    add("Generated by the Satellite Store Business Planning and Forecasting System.")
+    add("")
+
+    # 1. Store profile
+    add("## 1. Store Profile")
+    add("")
+    lines.extend(_table(["Item", "Value"], [
+        ["Project name", project.name],
+        ["City", project.city],
+        ["Region", project.area],
+        ["Business district type", project.business_circle_type],
+        ["Longitude", _num(project.longitude, 6)],
+        ["Latitude", _num(project.latitude, 6)],
+        ["Average item price (list)", _num(project.avg_item_price)],
+        ["Daily customer exposure", _num(project.daily_customers, 0)],
+        ["Initial investment", _num(project.initial_investment, 0)],
+    ]))
+    add("")
+    add("### Category composition")
+    add("")
+    lines.extend(_table(["Category", "Proportion"], [
+        [name, _pct(ratio)] for name, ratio in project.categories.items()
+    ]))
+    add("")
+
+    # 2. KPIs
+    add("## 2. Key Performance Indicators")
+    add("")
+    lines.extend(_table(["Indicator", "Value"], [
+        ["Average daily orders", _num(merged["predicted_daily_orders"], 1)],
+        ["Customer unit price (after platform subsidy)", _num(merged["avg_item_price"])],
+        ["Monthly revenue", _num(merged["monthly_revenue"], 0)],
+        ["Gross profit margin", _pct(merged["gross_profit_margin"])],
+        ["Monthly net profit", _num(merged["net_profit"], 0)],
+        ["Payback period", _payback_text(merged["payback_period_months"])],
+        ["Break-even daily orders", _break_even_text(merged["break_even_daily_orders"])],
+    ]))
+    add("")
+
+    # 3. Order forecast
+    add("## 3. Order Volume Forecast")
+    add("")
+    lines.extend(_table(["Day type", "Daily orders"], [
+        ["Weekday (average)", _num(prediction["weekday_orders"], 1)],
+        ["Weekend (average)", _num(prediction["weekend_orders"], 1)],
+        ["Holiday", _num(prediction["holiday_orders"], 1)],
+    ]))
+    add("")
+    lines.extend(_table(["Day", "Daily orders"], [
+        [day, _num(value, 1)] for day, value in prediction["fluctuation_curve"].items()
+    ]))
+    add("")
+    add("### Forecast assumptions")
+    add("")
+    lines.extend(_table(["Assumption", "Value"], [
+        ["Exposure (location factor applied)", _num(prediction["exposure"], 1)],
+        ["Category match factor", _num(prediction["category_match_factor"], 3)],
+        ["Category influence factor", _num(prediction["category_influence"], 2)],
+        ["In-store conversion rate", _pct(prediction["in_store_conversion_rate"])],
+        ["Platform subsidy rate", _pct(prediction["platform_subsidy_rate"])],
+        ["Price elasticity coefficient", _num(prediction["price_elasticity"], 2)],
+        ["Order conversion rate", _pct(prediction["order_conversion_rate"])],
+    ]))
+    add("")
+
+    # 4. Cost structure
+    add("## 4. Cost Structure")
+    add("")
+    breakdown = merged["monthly_cost_breakdown"]
+    rows: list[list[object]] = []
+    for key in FIXED_COST_KEYS + tuple(k for k in breakdown if k.startswith("variable_")):
+        if key not in breakdown:
+            continue
+        cost_type = "Fixed" if key.startswith("fixed_") else "Variable"
+        rows.append([COST_LABELS.get(key, key), cost_type, _num(breakdown[key], 0)])
+    lines.extend(_table(["Cost item", "Type", "Monthly amount"], rows))
+    add("")
+    lines.extend(_table(["Metric", "Value"], [
+        ["Monthly fixed costs", _num(merged["monthly_fixed_costs"], 0)],
+        ["Monthly variable costs", _num(merged["monthly_variable_costs"], 0)],
+        ["Variable cost ratio", _pct(merged["variable_cost_ratio"])],
+        ["Contribution margin ratio", _pct(merged["contribution_margin_ratio"])],
+        ["Unit contribution per order", _num(merged["unit_contribution"])],
+    ]))
+    add("")
+    add("### Unit contribution by category")
+    add("")
+    lines.extend(_table(["Category", "Unit contribution per order"], [
+        [name, _num(value)] for name, value in merged["category_unit_contribution"].items()
+    ]))
+    add("")
+
+    # 5. Break-even
+    add("## 5. Break-even Analysis")
+    add("")
+    predicted = float(merged["predicted_daily_orders"])
+    break_even = float(merged["break_even_daily_orders"])
+    if math.isfinite(break_even) and predicted > 0:
+        safety = (predicted - break_even) / predicted
+        safety_text = _pct(safety)
+    else:
+        safety_text = "N/A"
+    lines.extend(_table(["Metric", "Value"], [
+        ["Predicted daily orders", _num(predicted, 1)],
+        ["Break-even daily orders", _break_even_text(break_even)],
+        ["Safety margin", safety_text],
+        ["Monthly fixed costs", _num(merged["monthly_fixed_costs"], 0)],
+        ["Break-even chart file", str(chart_path)],
+    ]))
+    add("")
+
+    # 6. Sensitivity ranking
+    add("## 6. Sensitivity Ranking")
+    add("")
+    add("Impact is the average change in monthly net profit caused by a 10% change in the parameter.")
+    add("")
+    impacts = list(merged["sensitivity_analysis"])
+    lines.extend(_table(["Rank", "Factor", "Impact on monthly net profit"], [
+        [i + 1, label, _num(value, 0)] for i, (label, value) in enumerate(impacts)
+    ]))
+    add("")
+
+    # 7. Key factors in input order
+    add("## 7. Key Profitability Factors (in input order)")
+    add("")
+    key_factors = _key_factors(impacts)
+    if key_factors:
+        for i, (label, value) in enumerate(key_factors, start=1):
+            add(f"{i}. {label} (impact {_num(value, 0)} per month)")
+    else:
+        add("No parameter has a measurable impact on profit.")
+    add("")
+
+    # 8. Suggestions
+    add("## 8. Improvement Suggestions")
+    add("")
+    for suggestion in merged["suggestions"]:
+        add(f"- {suggestion}")
+    add("")
+
+    EVALUATION_DIR.mkdir(parents=True, exist_ok=True)
+    report_path = EVALUATION_DIR / f"{project.name}_feasibility_report.md"
+    report_path.write_text("\n".join(lines), encoding="utf-8")
+    return str(report_path)

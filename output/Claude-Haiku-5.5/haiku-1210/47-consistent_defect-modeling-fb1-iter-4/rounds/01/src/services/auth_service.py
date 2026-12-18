@@ -1,0 +1,38 @@
+"""Login, logout and the currently logged-in user."""
+
+from services.user_service import user_service
+from utils.encrypt import encryptor
+from utils.logger import log_operation
+from utils.validators import validator
+
+
+class AuthService:
+    def __init__(self):
+        self.current_user = None
+
+    def login(self, student_id, password):
+        """Authenticate a user with MD5-hashed password comparison. Returns (bool, message)."""
+        ok, error = validator.validate_student_id(student_id)
+        if not ok:
+            return False, f"Invalid student ID: {error}"
+        if not password:
+            return False, "Password cannot be empty."
+        sid = str(student_id).strip()
+        user = user_service.get_user_by_id(sid)
+        if user is None or user.password != encryptor.md5_hash(password):
+            log_operation("LOGIN_FAILED", sid, "invalid student ID or password")
+            return False, "Invalid student ID or password."
+        self.current_user = user
+        log_operation("LOGIN", user.student_id, f"login success, role={user.role_name}")
+        return True, f"Welcome, {user.name}! ({user.role_name})"
+
+    def logout(self):
+        if self.current_user is not None:
+            log_operation("LOGOUT", self.current_user.student_id, "user logged out")
+        self.current_user = None
+
+    def is_logged_in(self):
+        return self.current_user is not None
+
+
+auth_service = AuthService()

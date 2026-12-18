@@ -1,0 +1,98 @@
+"""Lottery rule engine: eligibility filtering and winner drawing."""
+
+from __future__ import annotations
+
+import random
+
+from lottery_system.models import (
+    CHEN_QIXIAN,
+    CHENG_RU_GROUP,
+    JIN_DUO,
+    LI_BIN,
+    MA_JIAQI,
+    Prize,
+    User,
+)
+
+
+class LotteryManager:
+    """Draws winners while enforcing all lottery rules."""
+
+    def __init__(self, users: list[User], rng: random.Random | None = None) -> None:
+        self._users: list[User] = list(users)
+        self._winners: list[User] = []
+        self._winner_names: set[str] = set()
+        # Records whether each of the most recent Chen Qixian / Jin Duo draws
+        # produced a Cheng Ru group member (keeps at most the last two entries).
+        self.last_two_draw_results: list[bool] = []
+        self._rng = rng if rng is not None else random.Random()
+
+    @property
+    def winners(self) -> list[User]:
+        """All users who have won so far, in winning order."""
+        return list(self._winners)
+
+    def _available_users(self) -> list[User]:
+        """Users who have not won yet (anti-duplication)."""
+        return [u for u in self._users if u.name not in self._winner_names]
+
+    def _cheng_ru_fallback_active(self) -> bool:
+        """True when neither of the last two Chen/Jin draws included Cheng Ru members."""
+        return (
+            len(self.last_two_draw_results) == 2
+            and not any(self.last_two_draw_results)
+        )
+
+    def _get_eligible_pool(self, prize: Prize) -> list[User]:
+        """Return the users who may win the given prize right now."""
+        available = self._available_users()
+
+        # Fallback (Cheng Ru group protection) for Ma Jiaqi's prize.
+        if prize.associated_drawer == MA_JIAQI and self._cheng_ru_fallback_active():
+            return [u for u in available if u.department == CHENG_RU_GROUP]
+
+        # Special rule: Li Bin only filters previous winners.
+        if prize.associated_drawer == LI_BIN:
+            return available
+
+        # Default rule: exclude previous winners and avoidance groups.
+        avoid = set(prize.avoid_groups)
+        return [u for u in available if u.department not in avoid]
+
+    def get_eligible_pool(self, prize: Prize) -> list[User]:
+        """Public accessor for the eligible pool of a prize."""
+        return self._get_eligible_pool(prize)
+
+    def describe_rules(self, prize: Prize) -> str:
+        """Human-readable description of the rules applied to a prize."""
+        rules: list[str] = []
+        if prize.associated_drawer == LI_BIN:
+            rules.append(
+                "Special rule: only previous winners are excluded; "
+                "avoidance groups are not applied"
+            )
+        else:
+            rules.append("Previous winners are excluded")
+            if prize.avoid_groups:
+                rules.append("Avoidance groups excluded: " + ", ".join(prize.avoid_groups))
+            else:
+                rules.append("No avoidance groups")
+        if prize.associated_drawer == MA_JIAQI and self._cheng_ru_fallback_active():
+            rules.append(f"Fallback active: only {CHENG_RU_GROUP} members are eligible")
+        if prize.associated_drawer:
+            rules.append(f"Associated lottery person: {prize.associated_drawer}")
+        return "; ".join(rules)
+
+    def draw_winner(self, prize: Prize) -> User | None:
+        """Draw one winner for the prize. Returns None if the pool is empty."""
+        pool = self._get_eligible_pool(prize)
+        if not pool:
+            return None
+        user = self._rng.choice(pool)
+        self._winners.append(user)
+        self._winner_names.add(user.name)
+
+        if prize.associated_drawer in (CHEN_QIXIAN, JIN_DUO):
+            self.last_two_draw_results.append(user.department == CHENG_RU_GROUP)
+            self.last_two_draw_results = self.last_two_draw_results[-2:]
+        return user

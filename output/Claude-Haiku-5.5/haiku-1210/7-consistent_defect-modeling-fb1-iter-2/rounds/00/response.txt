@@ -1,0 +1,1656 @@
+<file path="src/data/__init__.py">
+</file>
+
+<file path="src/data/database.py">
+"""SQLite persistence layer: players, battles, moves, battle cache and operation logs."""
+
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS players (
+        player_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS games (
+        game_id TEXT PRIMARY KEY,
+        game_type TEXT NOT NULL,
+        player1_id TEXT NOT NULL,
+        player2_id TEXT NOT NULL,
+        start_time REAL NOT NULL,
+        end_time REAL,
+        total_moves INTEGER NOT NULL DEFAULT 0,
+        winner_id TEXT,
+        victory_result TEXT,
+        key_move_sequence TEXT,
+        status TEXT NOT NULL DEFAULT 'ongoing'
+    )""",
+    """CREATE TABLE IF NOT EXISTS moves (
+        game_id TEXT NOT NULL,
+        sequence_number INTEGER NOT NULL,
+        player_id TEXT NOT NULL,
+        notation TEXT NOT NULL,
+        timestamp REAL NOT NULL,
+        is_undone INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (game_id, sequence_number)
+    )""",
+    """CREATE TABLE IF NOT EXISTS operation_logs (
+        log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        game_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        timestamp REAL NOT NULL,
+        detail TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS battle_cache (
+        game_id TEXT PRIMARY KEY,
+        cached_move_count INTEGER NOT NULL,
+        saved_at REAL NOT NULL
+    )""",
+]
+
+TABLES = ("battle_cache", "operation_logs", "moves", "games", "players")
+
+
+class DatabaseManager:
+    """Owns the SQLite connection and exposes persistence operations."""
+
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self.transaction() as conn:
+            for statement in SCHEMA:
+                conn.execute(statement)
+
+    # ------------------------------------------------------------------ infra
+    @contextmanager
+    def transaction(self):
+        """Run a block inside a transaction; commit on success, rollback on error."""
+        try:
+            yield self._conn
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def query(self, sql, params=()):
+        rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def close(self):
+        try:
+            self._conn.close()
+        except sqlite3.ProgrammingError:
+            pass
+
+    # ---------------------------------------------------------------- players
+    def add_player(self, player_id, name, created_at):
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO players (player_id, name, created_at) VALUES (?, ?, ?)",
+                (player_id, name, created_at))
+
+    def get_player(self, player_id):
+        rows = self.query("SELECT * FROM players WHERE player_id = ?", (player_id,))
+        return rows[0] if rows else None
+
+    def list_players(self):
+        return self.query("SELECT * FROM players ORDER BY created_at, player_id")
+
+    def delete_player(self, player_id):
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM players WHERE player_id = ?", (player_id,))
+            return cur.rowcount > 0
+
+    # ----------------------------------------------------------------- games
+    def create_game_record(self, game_type, player1_id, player2_id, start_time):
+        """Create a new ongoing battle record and return its game_id."""
+        game_id = uuid.uuid4().hex
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO games (game_id, game_type, player1_id, player2_id, start_time, status) "
+                "VALUES (?, ?, ?, ?, ?, 'ongoing')",
+                (game_id, game_type, player1_id, player2_id, start_time))
+        return game_id
+
+    def finish_game(self, game_id, winner_id, end_time, total_moves, move_sequence):
+        """Mark a battle as finished. winner_id None means a draw."""
+        victory = f"win:{winner_id}" if winner_id else "draw"
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE games SET winner_id = ?, end_time = ?, total_moves = ?, "
+                "key_move_sequence = ?, victory_result = ?, status = 'finished' "
+                "WHERE game_id = ?",
+                (winner_id, end_time, total_moves, move_sequence, victory, game_id))
+            conn.execute("DELETE FROM battle_cache WHERE game_id = ?", (game_id,))
+
+    def update_status(self, game_id, status):
+        with self.transaction() as conn:
+            conn.execute("UPDATE games SET status = ? WHERE game_id = ?", (status, game_id))
+
+    def get_game(self, game_id):
+        rows = self.query("SELECT * FROM games WHERE game_id = ?", (game_id,))
+        return rows[0] if rows else None
+
+    def get_unfinished_games(self):
+        return self.query("SELECT * FROM games WHERE status = 'ongoing' ORDER BY start_time")
+
+    def get_battle_history(self):
+        return self.query(
+            "SELECT g.*, p1.name AS player1_name, p2.name AS player2_name "
+            "FROM games g "
+            "LEFT JOIN players p1 ON g.player1_id = p1.player_id "
+            "LEFT JOIN players p2 ON g.player2_id = p2.player_id "
+            "ORDER BY g.start_time DESC")
+
+    # ----------------------------------------------------------------- moves
+    def append_moves(self, game_id, records):
+        """records: iterable of (sequence_number, player_id, notation, timestamp)."""
+        records = list(records)
+        if not records:
+            return
+        with self.transaction() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO moves (game_id, sequence_number, player_id, notation, timestamp) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [(game_id, seq, pid, notation, ts) for seq, pid, notation, ts in records])
+            last_seq = records[-1][0]
+            conn.execute(
+                "INSERT INTO battle_cache (game_id, cached_move_count, saved_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(game_id) DO UPDATE SET cached_move_count = excluded.cached_move_count, "
+                "saved_at = excluded.saved_at",
+                (game_id, last_seq, time.time()))
+
+    def delete_moves_from(self, game_id, sequence_number):
+        """Remove stored moves with sequence_number >= the given value (used by undo)."""
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM moves WHERE game_id = ? AND sequence_number >= ?",
+                (game_id, sequence_number))
+            conn.execute(
+                "UPDATE battle_cache SET cached_move_count = ?, saved_at = ? WHERE game_id = ?",
+                (max(0, sequence_number - 1), time.time(), game_id))
+
+    def get_moves(self, game_id):
+        return self.query(
+            "SELECT * FROM moves WHERE game_id = ? ORDER BY sequence_number", (game_id,))
+
+    def get_battle_cache(self, game_id):
+        rows = self.query("SELECT * FROM battle_cache WHERE game_id = ?", (game_id,))
+        return rows[0] if rows else None
+
+    # ------------------------------------------------------------------ logs
+    def log_operation(self, game_id, action, detail=""):
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO operation_logs (game_id, action, timestamp, detail) VALUES (?, ?, ?, ?)",
+                (game_id, action, time.time(), detail))
+
+    def get_operation_logs(self, game_id):
+        return self.query(
+            "SELECT * FROM operation_logs WHERE game_id = ? ORDER BY log_id", (game_id,))
+
+    # ---------------------------------------------------------------- admin
+    def clear_all_data(self):
+        with self.transaction() as conn:
+            for table in TABLES:
+                conn.execute(f"DELETE FROM {table}")
+</file>
+
+<file path="src/data/analytics.py">
+"""Data analysis center: activity ranking, win rates, opening heatmap,
+sequence pattern mining and CSV export."""
+
+import bisect
+import collections
+import csv
+import re
+import time
+
+SECONDS_PER_DAY = 86400
+HEAT_RAMP = " .:-=+*#%@"
+FINISHED_STATUSES = ("finished", "forfeited")
+BOARD_SHAPES = {"gomoku": (15, 15), "xiangqi": (10, 9)}
+MAX_LEVEL = 10
+
+_GOMOKU_RE = re.compile(r"\s*([A-Oa-o])\s*(\d{1,2})\s*")
+_XIANGQI_RE = re.compile(r"\s*([a-iA-I])\s*(\d)\s*[-,\s]*\s*([a-iA-I])\s*(\d)\s*")
+
+
+def parse_destination(game_type, notation):
+    """Return (row, col) of the square a move places a piece on, or None."""
+    if game_type == "gomoku":
+        m = _GOMOKU_RE.fullmatch(notation or "")
+        if not m:
+            return None
+        col = ord(m.group(1).upper()) - ord("A")
+        row = int(m.group(2)) - 1
+        rows, cols = BOARD_SHAPES["gomoku"]
+    elif game_type == "xiangqi":
+        m = _XIANGQI_RE.fullmatch(notation or "")
+        if not m:
+            return None
+        col = ord(m.group(3).lower()) - ord("a")
+        row = int(m.group(4))
+        rows, cols = BOARD_SHAPES["xiangqi"]
+    else:
+        return None
+    if 0 <= row < rows and 0 <= col < cols:
+        return row, col
+    return None
+
+
+class AnalyticsCenter:
+    """Computes statistics from the battle database."""
+
+    def __init__(self, db_manager):
+        self.db = db_manager
+
+    # ------------------------------------------------------------ helpers
+    def _name_map(self):
+        return {p["player_id"]: p["name"] for p in self.db.list_players()}
+
+    def _finished_games(self, player_id=None, game_type=None):
+        clauses = ["status IN ('finished', 'forfeited')"]
+        params = []
+        if player_id is not None:
+            clauses.append("(player1_id = ? OR player2_id = ?)")
+            params += [player_id, player_id]
+        if game_type is not None:
+            clauses.append("game_type = ?")
+            params.append(game_type)
+        sql = "SELECT * FROM games WHERE " + " AND ".join(clauses) + " ORDER BY start_time"
+        return self.db.query(sql, tuple(params))
+
+    def _all_win_counts(self):
+        return collections.Counter(
+            g["winner_id"] for g in self._finished_games() if g["winner_id"])
+
+    # ---------------------------------------------------- activity ranking
+    def get_activity_ranking(self, days=7):
+        """Sliding-window frequency ranking: list of (player name, battle count)
+        for battles that started within the last `days` days, most active first."""
+        if days <= 0:
+            raise ValueError("days must be positive")
+        cutoff = time.time() - days * SECONDS_PER_DAY
+        names = self._name_map()
+        timeline = collections.defaultdict(list)
+        for g in self.db.query("SELECT player1_id, player2_id, start_time FROM games"):
+            for pid in (g["player1_id"], g["player2_id"]):
+                timeline[pid].append(g["start_time"])
+        ranking = []
+        for pid, times in timeline.items():
+            times.sort()
+            # Window [cutoff, now]: every timestamp at/after the left edge is inside.
+            count = len(times) - bisect.bisect_left(times, cutoff)
+            if count > 0:
+                ranking.append((names.get(pid, pid), count))
+        ranking.sort(key=lambda item: (-item[1], item[0]))
+        return ranking
+
+    # ------------------------------------------------------------ win rate
+    def get_win_rate(self, player_id, game_type=None):
+        games = self._finished_games(player_id, game_type)
+        if not games:
+            return 0.0
+        wins = sum(1 for g in games if g["winner_id"] == player_id)
+        return wins / len(games)
+
+    def get_win_rate_by_period(self, player_id, period_type="monthly", game_type=None):
+        """Return {period label: win rate}; period_type is 'weekly' or 'monthly'."""
+        if period_type not in ("weekly", "monthly"):
+            raise ValueError("period_type must be 'weekly' or 'monthly'")
+        fmt = "%Y-W%W" if period_type == "weekly" else "%Y-%m"
+        stats = collections.defaultdict(lambda: [0, 0])
+        for g in self._finished_games(player_id, game_type):
+            key = time.strftime(fmt, time.localtime(g["start_time"]))
+            stats[key][1] += 1
+            if g["winner_id"] == player_id:
+                stats[key][0] += 1
+        return {k: w / t for k, (w, t) in sorted(stats.items())}
+
+    def get_player_level(self, player_id):
+        """Level derived from career wins: 1 + wins // 3, capped at MAX_LEVEL."""
+        wins = self._all_win_counts()[player_id]
+        return min(MAX_LEVEL, 1 + wins // 3)
+
+    def get_win_rate_by_opponent_level(self, player_id, game_type=None):
+        """Return {opponent level: win rate} for the given player."""
+        win_counts = self._all_win_counts()
+        buckets = collections.defaultdict(lambda: [0, 0])
+        for g in self._finished_games(player_id, game_type):
+            opponent = g["player2_id"] if g["player1_id"] == player_id else g["player1_id"]
+            level = min(MAX_LEVEL, 1 + win_counts[opponent] // 3)
+            buckets[level][1] += 1
+            if g["winner_id"] == player_id:
+                buckets[level][0] += 1
+        return {lvl: w / t for lvl, (w, t) in sorted(buckets.items())}
+
+    # ---------------------------------------------------- opening heatmap
+    def get_opening_heatmap(self, game_type):
+        """Count how often each square is played across all games of a type.
+        Returns (rows, cols, grid) where grid[row][col] is the count."""
+        if game_type not in BOARD_SHAPES:
+            raise ValueError("unknown game type")
+        rows, cols = BOARD_SHAPES[game_type]
+        grid = [[0] * cols for _ in range(rows)]
+        games = self.db.query("SELECT game_id FROM games WHERE game_type = ?", (game_type,))
+        for g in games:
+            for move in self.db.get_moves(g["game_id"]):
+                pos = parse_destination(game_type, move["notation"])
+                if pos is not None:
+                    grid[pos[0]][pos[1]] += 1
+        return rows, cols, grid
+
+    def render_heatmap(self, game_type):
+        """ASCII visual heatmap of the opening / move distribution."""
+        rows, cols, grid = self.get_opening_heatmap(game_type)
+        max_value = max((max(r) for r in grid), default=0)
+        if game_type == "gomoku":
+            col_labels = [chr(ord("A") + c) for c in range(cols)]
+            row_labels = [str(r + 1) for r in range(rows)]
+        else:
+            col_labels = [chr(ord("a") + c) for c in range(cols)]
+            row_labels = [str(r) for r in range(rows)]
+        lines = [f"Opening Heatmap [{game_type}]  (max count = {max_value})",
+                 "Legend: ' ' = 0, '.' low ... '@' = max"]
+        lines.append("    " + " ".join(f"{c:>3}" for c in col_labels))
+        for r in range(rows):
+            cells = []
+            for c in range(cols):
+                value = grid[r][c]
+                if max_value == 0 or value == 0:
+                    ch = HEAT_RAMP[0]
+                else:
+                    idx = 1 + (value * (len(HEAT_RAMP) - 2)) // max_value
+                    ch = HEAT_RAMP[min(idx, len(HEAT_RAMP) - 1)]
+                cells.append(f"{ch * 1}{value:>2}" if value else f"{ch}{'0':>2}")
+            lines.append(f"{row_labels[r]:>3} " + " ".join(f"{x:>3}" for x in cells))
+        return "\n".join(lines)
+
+    # ------------------------------------------------- sequence mining
+    def mine_move_sequences(self, game_type, opening_moves=12, min_support=2, max_length=3):
+        """SPMF-style frequent contiguous move-sequence mining over opening moves.
+        Returns a list of (sequence, support) sorted by support descending."""
+        counter = collections.Counter()
+        for g in self.db.query("SELECT game_id FROM games WHERE game_type = ?", (game_type,)):
+            notations = [m["notation"] for m in self.db.get_moves(g["game_id"])][:opening_moves]
+            seen = set()
+            for length in range(2, max_length + 1):
+                for i in range(len(notations) - length + 1):
+                    seen.add(" -> ".join(notations[i:i + length]))
+            counter.update(seen)
+        patterns = [(seq, sup) for seq, sup in counter.items() if sup >= min_support]
+        patterns.sort(key=lambda item: (-item[1], item[0]))
+        return patterns
+
+    # ------------------------------------------------------------ export
+    def export_csv(self, file_path, game_type="gomoku"):
+        """Export analysis results to CSV with a field description header.
+        Returns the written file path."""
+        names = self._name_map()
+        with open(file_path, "w", newline="", encoding="utf-8") as fh:
+            fh.write("# Board game battle analysis export\n")
+            fh.write(f"# generated_at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            fh.write("# category: activity_7d | win_rate | sequence_pattern | opening_heatmap\n")
+            fh.write("# key: rank/player/sequence/coordinate depending on category\n")
+            fh.write("# value: battle count, win rate (0-1), support count, or move count\n")
+            fh.write("# description: human readable meaning of the row\n")
+            writer = csv.writer(fh)
+            writer.writerow(["category", "key", "value", "description"])
+            for rank, (name, count) in enumerate(self.get_activity_ranking(7), start=1):
+                writer.writerow(["activity_7d", f"rank{rank}:{name}", count,
+                                 "Battles started in the last 7 days (sliding window)"])
+            for pid, name in names.items():
+                if not self._finished_games(pid):
+                    continue
+                writer.writerow(["win_rate", f"{pid}:{name}", f"{self.get_win_rate(pid):.4f}",
+                                 "Overall win rate of the player"])
+            for seq, sup in self.mine_move_sequences(game_type):
+                writer.writerow(["sequence_pattern", seq, sup,
+                                 f"Frequent move sequence in {game_type} openings (support)"])
+            rows, cols, grid = self.get_opening_heatmap(game_type)
+            for r in range(rows):
+                for c in range(cols):
+                    if grid[r][c]:
+                        writer.writerow(["opening_heatmap", f"{r},{c}", grid[r][c],
+                                         "Number of times this square was played"])
+        return file_path
+</file>
+
+<file path="src/game/__init__.py">
+</file>
+
+<file path="src/game/player.py">
+"""Player profiles and player ID management."""
+
+import time
+import uuid
+
+MAX_NAME_LENGTH = 20
+
+
+class Player:
+    """A player profile."""
+
+    def __init__(self, player_id, name):
+        self.player_id = player_id
+        self.name = name
+
+    def __repr__(self):
+        return f"Player(player_id={self.player_id!r}, name={self.name!r})"
+
+
+class PlayerManager:
+    """Creates, looks up and deletes player profiles stored in the database."""
+
+    def __init__(self, db_manager):
+        self.db = db_manager
+
+    def _generate_id(self):
+        while True:
+            player_id = "P" + uuid.uuid4().hex[:6].upper()
+            if self.db.get_player(player_id) is None:
+                return player_id
+
+    def create_player(self, name):
+        """Create a new player with a fresh ID. Returns None for invalid names."""
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        if not name or len(name) > MAX_NAME_LENGTH:
+            return None
+        player_id = self._generate_id()
+        self.db.add_player(player_id, name, time.time())
+        return Player(player_id, name)
+
+    def get_player(self, player_id):
+        row = self.db.get_player(player_id)
+        if row is None:
+            return None
+        return Player(row["player_id"], row["name"])
+
+    def list_players(self):
+        return [Player(r["player_id"], r["name"]) for r in self.db.list_players()]
+
+    def delete_player(self, player_id):
+        return self.db.delete_player(player_id)
+</file>
+
+<file path="src/game/base.py">
+"""Shared battle-session logic: move records, cache flushing, undo, recovery, finish."""
+
+import time
+
+
+class BattleSession:
+    """Base class for a two-player board battle.
+
+    Player 1 always makes the first move. Each recorded move is a tuple
+    (sequence_number, player_id, notation, timestamp). Moves are buffered and
+    written to the database every CACHE_INTERVAL moves."""
+
+    GAME_TYPE = "generic"
+    CACHE_INTERVAL = 5
+
+    def __init__(self, player1, player2, db_manager, config_manager):
+        self.player1 = player1
+        self.player2 = player2
+        self.db = db_manager
+        self.config = config_manager
+        self.game_id = None
+        self.start_time = None
+        self.end_time = None
+        self.records = []
+        self.flushed = 0
+        self.finished = False
+        self.winner = None
+        self.result_text = ""
+        self._undo_info = None
+
+    # ------------------------------------------------------------ utilities
+    def _style(self):
+        if self.config is None:
+            return "standard"
+        return self.config.get_display_style()
+
+    def _red_or_first_turn(self):
+        return len(self.records) % 2 == 0
+
+    def current_player(self):
+        return self.player1 if self._red_or_first_turn() else self.player2
+
+    def other_player(self, player):
+        return self.player2 if player is self.player1 else self.player1
+
+    def log(self, action, detail=""):
+        if self.game_id is not None:
+            self.db.log_operation(self.game_id, action, detail)
+
+    # --------------------------------------------------------------- start
+    def start_new(self):
+        self.start_time = time.time()
+        self.game_id = self.db.create_game_record(
+            self.GAME_TYPE, self.player1.player_id, self.player2.player_id, self.start_time)
+        self.log("start", f"{self.player1.name} vs {self.player2.name}")
+
+    def restore(self, game_row, moves):
+        """Recover an unfinished battle from database rows (data recovery)."""
+        self.game_id = game_row["game_id"]
+        self.start_time = game_row["start_time"]
+        self.records = []
+        self._undo_info = None
+        for move in moves:
+            if not self._apply_notation(move["notation"]):
+                break
+            self.records.append((len(self.records) + 1, move["player_id"],
+                                 move["notation"], move["timestamp"]))
+        self.flushed = len(self.records)
+        if len(moves) > len(self.records):
+            self.db.delete_moves_from(self.game_id, len(self.records) + 1)
+        self.log("resume", f"recovered {len(self.records)} moves")
+
+    # ------------------------------------------------------- record keeping
+    def _record_move(self, notation):
+        seq = len(self.records) + 1
+        self.records.append((seq, self.current_player().player_id, notation, time.time()))
+        if len(self.records) - self.flushed >= self.CACHE_INTERVAL:
+            self.flush()
+
+    def flush(self):
+        if self.game_id is None:
+            return
+        pending = self.records[self.flushed:]
+        if pending:
+            self.db.append_moves(self.game_id, pending)
+            self.flushed = len(self.records)
+
+    def _drop_last_record(self):
+        if not self.records:
+            return
+        self.records.pop()
+        if self.flushed > len(self.records):
+            self.db.delete_moves_from(self.game_id, len(self.records) + 1)
+            self.flushed = len(self.records)
+
+    def can_undo(self):
+        return self._undo_info is not None and bool(self.records)
+
+    # --------------------------------------------------------------- finish
+    def finish(self, winner, status, reason):
+        """End the battle. winner None means a draw. status: finished | forfeited."""
+        if self.finished:
+            return
+        self.flush()
+        self.finished = True
+        self.winner = winner
+        self.end_time = time.time()
+        self.result_text = reason
+        sequence = " ".join(r[2] for r in self.records)
+        winner_id = winner.player_id if winner is not None else None
+        self.db.finish_game(self.game_id, winner_id, self.end_time, len(self.records), sequence)
+        if status != "finished":
+            self.db.update_status(self.game_id, status)
+        self.log(status, reason)
+
+    def suspend(self):
+        """Save progress and leave the battle unfinished (can be continued later)."""
+        if self.game_id is None or self.finished:
+            return
+        self.flush()
+        self.log("suspend", f"saved {len(self.records)} moves")
+
+    # ------------------------------------------------------ subclass hooks
+    def _apply_notation(self, notation):  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def undo(self):  # pragma: no cover - abstract
+        raise NotImplementedError
+</file>
+
+<file path="src/game/gomoku.py">
+"""Gomoku (five-in-a-row) battle module on a 15x15 board."""
+
+import re
+
+from game.base import BattleSession
+
+SIZE = 15
+COLUMN_LETTERS = "ABCDEFGHIJKLMNO"
+BLACK = "B"
+WHITE = "W"
+SYMBOLS = {None: "+", BLACK: "●", WHITE: "○"}
+DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
+POSITION_PATTERN = re.compile(r"\s*([A-Oa-o])\s*(\d{1,2})\s*")
+PAD = {"compact": 1, "standard": 2, "expanded": 4}
+
+
+class GomokuBoard:
+    """15x15 grid; cells hold None, BLACK or WHITE."""
+
+    SIZE = SIZE
+
+    def __init__(self):
+        self.grid = [[None] * self.SIZE for _ in range(self.SIZE)]
+
+    def place_piece(self, row, col, piece):
+        self.grid[row][col] = piece
+
+    def get_piece(self, row, col):
+        return self.grid[row][col]
+
+    def is_full(self):
+        return all(cell is not None for row in self.grid for cell in row)
+
+
+class GomokuGame(BattleSession):
+    """A Gomoku battle between two players. Player1 plays black."""
+
+    GAME_TYPE = "gomoku"
+    SIZE = SIZE
+
+    def __init__(self, player1, player2, db_manager, config_manager):
+        super().__init__(player1, player2, db_manager, config_manager)
+        self.board = GomokuBoard()
+
+    # ---------------------------------------------------------- coordinates
+    def _side_for_turn(self):
+        return BLACK if self._red_or_first_turn() else WHITE
+
+    def _in_bounds(self, row, col):
+        return 0 <= row < self.SIZE and 0 <= col < self.SIZE
+
+    def _parse_position(self, text):
+        """Parse 'A10' style input into 0-based (row, col); None when invalid."""
+        if not isinstance(text, str):
+            return None
+        match = POSITION_PATTERN.fullmatch(text)
+        if not match:
+            return None
+        col = COLUMN_LETTERS.index(match.group(1).upper())
+        row = int(match.group(2)) - 1
+        if not self._in_bounds(row, col):
+            return None
+        return row, col
+
+    def _notation(self, row, col):
+        return f"{COLUMN_LETTERS[col]}{row + 1}"
+
+    def _is_valid_move(self, row, col):
+        """Bounds check; a cell may be taken if it is not already the mover's own piece
+        (placing on an opponent piece replaces it)."""
+        if self.finished or not self._in_bounds(row, col):
+            return False
+        return self.board.get_piece(row, col) != self._side_for_turn()
+
+    # ---------------------------------------------------- win determination
+    def _dfs_line(self, row, col, dr, dc, piece):
+        """Depth-first walk along one direction counting consecutive same-colour stones."""
+        nr, nc = row + dr, col + dc
+        if not self._in_bounds(nr, nc) or self.board.get_piece(nr, nc) != piece:
+            return 0
+        return 1 + self._dfs_line(nr, nc, dr, dc, piece)
+
+    def _check_win(self, row, col):
+        piece = self.board.get_piece(row, col)
+        if piece is None:
+            return False
+        for dr, dc in DIRECTIONS:
+            total = 1 + self._dfs_line(row, col, dr, dc, piece) + self._dfs_line(row, col, -dr, -dc, piece)
+            if total >= 5:
+                return True
+        return False
+
+    def _pre_check(self, row, col):
+        """Advance warning when a four-in-a-row with an open extension exists."""
+        piece = self.board.get_piece(row, col)
+        for dr, dc in DIRECTIONS:
+            fwd = self._dfs_line(row, col, dr, dc, piece)
+            back = self._dfs_line(row, col, -dr, -dc, piece)
+            if 1 + fwd + back == 4:
+                ends = [(row + dr * (fwd + 1), col + dc * (fwd + 1)),
+                        (row - dr * (back + 1), col - dc * (back + 1))]
+                if any(self._in_bounds(r, c) and self.board.get_piece(r, c) is None
+                       for r, c in ends):
+                    return "预警：已形成四连，下一手可能形成五连！"
+        return None
+
+    # ----------------------------------------------------------- actions
+    def _place(self, row, col):
+        side = self._side_for_turn()
+        prev = self.board.get_piece(row, col)
+        self.board.place_piece(row, col, side)
+        self._undo_info = (row, col, prev)
+
+    def _apply_notation(self, notation):
+        pos = self._parse_position(notation)
+        if pos is None or not self._is_valid_move(*pos):
+            return False
+        self._place(*pos)
+        return True
+
+    def undo(self):
+        """Undo only the last move."""
+        if not self.can_undo():
+            return False
+        row, col, prev = self._undo_info
+        self.board.place_piece(row, col, prev)
+        self._undo_info = None
+        self._drop_last_record()
+        self.log("undo", self._notation(row, col))
+        return True
+
+    def play_move(self, text):
+        """Process a coordinate move; returns (ok, message)."""
+        pos = self._parse_position(text)
+        if pos is None:
+            return False, "坐标格式错误，请输入如 H8 的坐标（列 A-O，行 1-15）。"
+        row, col = pos
+        if not self._is_valid_move(row, col):
+            return False, "该位置不可落子（已是同色棋子）。"
+        mover = self.current_player()
+        self._place(row, col)
+        notation = self._notation(row, col)
+        warning = self._pre_check(row, col)
+        self._record_move(notation)
+        if self._check_win(row, col):
+            self.finish(mover, "finished", f"{mover.name} 五连获胜")
+        elif self.board.is_full():
+            self.finish(None, "finished", "棋盘已满，平局")
+        return True, warning or f"{mover.name} 落子 {notation}"
+
+    # ----------------------------------------------------------- display
+    def render_board(self):
+        pad = PAD.get(self._style(), 2)
+        lines = ["   " + "".join(letter.ljust(pad) for letter in COLUMN_LETTERS)]
+        for r in range(self.SIZE):
+            cells = "".join(SYMBOLS[self.board.get_piece(r, c)].ljust(pad) for c in range(self.SIZE))
+            lines.append(f"{r + 1:>2} {cells}".rstrip())
+        return "\n".join(lines)
+
+    def _print_board(self):
+        print(self.render_board())
+        if self.records:
+            seq, pid, notation, _ = self.records[-1]
+            print(f"上一手: 第{seq}手 {notation}")
+
+    def _help(self):
+        print("输入坐标落子（如 H8），命令: u=悔棋(仅上一步)  f=认输  q=暂存退出  h=帮助")
+
+    def run(self):
+        """Interactive battle loop."""
+        if self.game_id is None:
+            self.start_new()
+        print(f"对局开始  ●黑(先手): {self.player1.name}   ○白(后手): {self.player2.name}")
+        self._help()
+        try:
+            while not self.finished:
+                self._print_board()
+                mover = self.current_player()
+                symbol = SYMBOLS[self._side_for_turn()]
+                text = input(f"[{mover.name}{symbol}] 请落子: ").strip()
+                if not self._handle_command(text):
+                    return
+        except (EOFError, KeyboardInterrupt):
+            print("\n检测到中断，对局进度已暂存，可通过“继续对局”恢复。")
+            self.suspend()
+            return
+        self._print_board()
+        print(f"对局结束：{self.result_text}")
+
+    def _handle_command(self, text):
+        """Returns False when the loop should stop (suspend)."""
+        low = text.lower()
+        if low == "q":
+            self.suspend()
+            print("对局已暂存。")
+            return False
+        if low == "u":
+            print("已悔棋。" if self.undo() else "无法悔棋（仅可撤销上一步，且需存在上一手）。")
+        elif low == "f":
+            mover = self.current_player()
+            self.finish(self.other_player(mover), "forfeited", f"{mover.name} 认输")
+        elif low == "h":
+            self._help()
+        else:
+            _, message = self.play_move(text)
+            print(message)
+        return True
+</file>
+
+<file path="src/game/xiangqi.py">
+"""Chinese Chess (Xiangqi) battle module on a 9x10 board."""
+
+import re
+
+from game.base import BattleSession
+
+ROWS = 10
+COLS = 9
+COL_LETTERS = "abcdefghi"
+NOTATION_RE = re.compile(r"\s*([a-iA-I])\s*(\d)\s*[-,\s]*\s*([a-iA-I])\s*(\d)\s*")
+INF = float("inf")
+MATE_SCORE = 100000
+NO_CAPTURE_DRAW = 120
+
+PIECE_NAMES = {
+    "K": "帅", "A": "仕", "E": "相", "H": "马", "R": "车", "C": "炮", "P": "兵",
+    "k": "将", "a": "士", "e": "象", "h": "马", "r": "车", "c": "炮", "p": "卒",
+}
+PIECE_VALUES = {"K": 1000, "A": 20, "E": 20, "H": 40, "R": 90, "C": 45, "P": 10}
+
+# row 0 = Black's back rank, row 9 = Red's back rank
+INITIAL_LAYOUT = [
+    "rheakaehr",
+    ".........",
+    ".c.....c.",
+    "p.p.p.p.p",
+    ".........",
+    ".........",
+    "P.P.P.P.P",
+    ".C.....C.",
+    ".........",
+    "RHEAKAEHR",
+]
+
+
+def is_red(piece):
+    return piece is not None and piece.isupper()
+
+
+def same_side(a, b):
+    return a is not None and b is not None and a.isupper() == b.isupper()
+
+
+def in_palace(row, col, red):
+    if not 3 <= col <= 5:
+        return False
+    return 7 <= row <= 9 if red else 0 <= row <= 2
+
+
+def on_own_side(row, red):
+    """True when the square is on the mover's own half (not across the river)."""
+    return row >= 5 if red else row <= 4
+
+
+def count_between(grid, fr, fc, tr, tc):
+    count = 0
+    if fr == tr:
+        for c in range(min(fc, tc) + 1, max(fc, tc)):
+            if grid[fr][c] is not None:
+                count += 1
+    elif fc == tc:
+        for r in range(min(fr, tr) + 1, max(fr, tr)):
+            if grid[r][fc] is not None:
+                count += 1
+    return count
+
+
+def pattern_ok(grid, fr, fc, tr, tc):
+    """Movement-pattern check for the piece at (fr, fc) moving to (tr, tc).
+    Does not check ownership of the target or king safety."""
+    piece = grid[fr][fc]
+    if piece is None:
+        return False
+    if not (0 <= tr < ROWS and 0 <= tc < COLS):
+        return False
+    dr, dc = tr - fr, tc - fc
+    if dr == 0 and dc == 0:
+        return False
+    red = piece.isupper()
+    kind = piece.upper()
+
+    if kind == "K":  # General / King
+        return abs(dr) + abs(dc) == 1 and in_palace(tr, tc, red)
+    if kind == "A":  # Advisor
+        return abs(dr) == 1 and abs(dc) == 1 and in_palace(tr, tc, red)
+    if kind == "E":  # Elephant: diagonal two, eye blocked, cannot cross river
+        if abs(dr) != 2 or abs(dc) != 2 or not on_own_side(tr, red):
+            return False
+        return grid[fr + dr // 2][fc + dc // 2] is None
+    if kind == "H":  # Horse: L-shape, leg blocked
+        if (abs(dr), abs(dc)) not in ((1, 2), (2, 1)):
+            return False
+        if abs(dc) == 2:
+            leg = (fr, fc + dc // 2)
+        else:
+            leg = (fr + dr // 2, fc)
+        return grid[leg[0]][leg[1]] is None
+    if kind == "R":  # Chariot
+        if dr != 0 and dc != 0:
+            return False
+        return count_between(grid, fr, fc, tr, tc) == 0
+    if kind == "C":  # Cannon: moves like chariot, captures by jumping exactly one
+        if dr != 0 and dc != 0:
+            return False
+        between = count_between(grid, fr, fc, tr, tc)
+        if grid[tr][tc] is None:
+            return between == 0
+        return between == 1
+    if kind == "P":  # Soldier: forward only, sideways after crossing the river
+        forward = -1 if red else 1
+        crossed = fr <= 4 if red else fr >= 5
+        if dr == forward and dc == 0:
+            return True
+        return crossed and dr == 0 and abs(dc) == 1
+    return False
+
+
+class XiangqiBoard:
+    """10 rows x 9 columns. grid[row][col] holds a piece code or None."""
+
+    ROWS = ROWS
+    COLS = COLS
+
+    def __init__(self):
+        self.grid = [[None] * COLS for _ in range(ROWS)]
+        for r, line in enumerate(INITIAL_LAYOUT):
+            for c, ch in enumerate(line):
+                self.grid[r][c] = None if ch == "." else ch
+
+    def place_piece(self, row, col, piece):
+        self.grid[row][col] = piece
+
+    def get_piece(self, row, col):
+        return self.grid[row][col]
+
+
+class XiangqiGame(BattleSession):
+    """A Chinese Chess battle. Player1 plays Red (moves first)."""
+
+    GAME_TYPE = "xiangqi"
+
+    def __init__(self, player1, player2, db_manager, config_manager):
+        super().__init__(player1, player2, db_manager, config_manager)
+        self.board = XiangqiBoard()
+        self.no_capture_count = 0
+
+    # ------------------------------------------------------------- rules
+    @property
+    def grid(self):
+        return self.board.grid
+
+    def _red_to_move(self):
+        return self._red_or_first_turn()
+
+    def find_king(self, red):
+        target = "K" if red else "k"
+        for r in range(ROWS):
+            for c in range(COLS):
+                if self.grid[r][c] == target:
+                    return r, c
+        return None
+
+    def is_attacked(self, row, col, by_red):
+        for r in range(ROWS):
+            for c in range(COLS):
+                p = self.grid[r][c]
+                if p is not None and p.isupper() == by_red and pattern_ok(self.grid, r, c, row, col):
+                    return True
+        return False
+
+    def in_check(self, red):
+        """True when the king of `red` side is attacked, including the flying-generals rule."""
+        king = self.find_king(red)
+        if king is None:
+            return True
+        kr, kc = king
+        opp = self.find_king(not red)
+        if opp is not None and opp[1] == kc and count_between(self.grid, kr, kc, opp[0], opp[1]) == 0:
+            return True
+        return self.is_attacked(kr, kc, by_red=not red)
+
+    def _is_valid_move(self, from_row, from_col, to_row, to_col):
+        if not all(isinstance(v, int) for v in (from_row, from_col, to_row, to_col)):
+            return False
+        if not (0 <= from_row < ROWS and 0 <= from_col < COLS and
+                0 <= to_row < ROWS and 0 <= to_col < COLS):
+            return False
+        piece = self.grid[from_row][from_col]
+        if piece is None:
+            return False
+        target = self.grid[to_row][to_col]
+        if same_side(piece, target):
+            return False
+        if not pattern_ok(self.grid, from_row, from_col, to_row, to_col):
+            return False
+        # Simulate and reject moves that leave the own king in check (or facing).
+        self.grid[to_row][to_col] = piece
+        self.grid[from_row][from_col] = None
+        try:
+            legal = not self.in_check(piece.isupper())
+        finally:
+            self.grid[from_row][from_col] = piece
+            self.grid[to_row][to_col] = target
+        return legal
+
+    def legal_moves(self, red):
+        moves = []
+        for fr in range(ROWS):
+            for fc in range(COLS):
+                p = self.grid[fr][fc]
+                if p is None or p.isupper() != red:
+                    continue
+                for tr in range(ROWS):
+                    for tc in range(COLS):
+                        if self._is_valid_move(fr, fc, tr, tc):
+                            moves.append((fr, fc, tr, tc))
+        return moves
+
+    # ----------------------------------------------------------- evaluation
+    def evaluate(self):
+        """Material evaluation from Red's perspective (positive favours Red)."""
+        score = 0
+        for r in range(ROWS):
+            for c in range(COLS):
+                p = self.grid[r][c]
+                if p is None:
+                    continue
+                value = PIECE_VALUES[p.upper()]
+                if p.upper() == "P" and (r <= 4 if p.isupper() else r >= 5):
+                    value = 20
+                score += value if p.isupper() else -value
+        return score
+
+    def _push(self, move):
+        fr, fc, tr, tc = move
+        moving = self.grid[fr][fc]
+        captured = self.grid[tr][tc]
+        self.grid[tr][tc] = moving
+        self.grid[fr][fc] = None
+        return moving, captured
+
+    def _pop(self, move, undo):
+        fr, fc, tr, tc = move
+        moving, captured = undo
+        self.grid[fr][fc] = moving
+        self.grid[tr][tc] = captured
+
+    def _search(self, depth, red_to_move, alpha, beta):
+        """Minimax with alpha-beta pruning; returns score from Red's perspective."""
+        if depth == 0:
+            return self.evaluate()
+        moves = self.legal_moves(red_to_move)
+        if not moves:
+            return -MATE_SCORE if red_to_move else MATE_SCORE
+        if red_to_move:
+            best = -INF
+            for mv in moves:
+                undo = self._push(mv)
+                score = self._search(depth - 1, False, alpha, beta)
+                self._pop(mv, undo)
+                best = max(best, score)
+                alpha = max(alpha, best)
+                if beta <= alpha:
+                    break
+            return best
+        best = INF
+        for mv in moves:
+            undo = self._push(mv)
+            score = self._search(depth - 1, True, alpha, beta)
+            self._pop(mv, undo)
+            best = min(best, score)
+            beta = min(beta, best)
+            if beta <= alpha:
+                break
+        return best
+
+    def get_tip(self, depth=2):
+        """Advisory best move via minimax (not used for AI play).
+        Returns (notation, score) or (None, None) if no legal move."""
+        red = self._red_to_move()
+        best_move, best_score = None, None
+        for mv in self.legal_moves(red):
+            undo = self._push(mv)
+            score = self._search(depth - 1, not red, -INF, INF)
+            self._pop(mv, undo)
+            if best_score is None or (red and score > best_score) or (not red and score < best_score):
+                best_move, best_score = mv, score
+        if best_move is None:
+            return None, None
+        return self._notation(*best_move), best_score
+
+    # ------------------------------------------------------------ actions
+    def _notation(self, fr, fc, tr, tc):
+        return f"{COL_LETTERS[fc]}{fr}{COL_LETTERS[tc]}{tr}"
+
+    def _parse(self, text):
+        if not isinstance(text, str):
+            return None
+        m = NOTATION_RE.fullmatch(text)
+        if not m:
+            return None
+        fc = COL_LETTERS.index(m.group(1).lower())
+        fr = int(m.group(2))
+        tc = COL_LETTERS.index(m.group(3).lower())
+        tr = int(m.group(4))
+        return fr, fc, tr, tc
+
+    def _apply(self, fr, fc, tr, tc):
+        piece = self.grid[fr][fc]
+        captured = self.grid[tr][tc]
+        prev_count = self.no_capture_count
+        self.grid[tr][tc] = piece
+        self.grid[fr][fc] = None
+        self._undo_info = (fr, fc, tr, tc, piece, captured, prev_count)
+        self.no_capture_count = 0 if captured is not None else prev_count + 1
+
+    def _apply_notation(self, notation):
+        parsed = self._parse(notation)
+        if parsed is None or not self._is_valid_move(*parsed):
+            return False
+        self._apply(*parsed)
+        return True
+
+    def undo(self):
+        """Undo only the last move."""
+        if not self.can_undo():
+            return False
+        fr, fc, tr, tc, piece, captured, prev_count = self._undo_info
+        self.grid[fr][fc] = piece
+        self.grid[tr][tc] = captured
+        self.no_capture_count = prev_count
+        self._undo_info = None
+        self._drop_last_record()
+        self.log("undo", self._notation(fr, fc, tr, tc))
+        return True
+
+    def play_move(self, text):
+        """Process a user move; returns (ok, message)."""
+        parsed = self._parse(text)
+        if parsed is None:
+            return False, "走法格式错误，请输入如 b2e2 或 b2 e2（列 a-i，行 0-9）。"
+        fr, fc, tr, tc = parsed
+        if not self._is_valid_move(fr, fc, tr, tc):
+            return False, "不合法的走法（不符合棋子走法、被将军或王见王）。"
+        mover = self.current_player()
+        mover_red = is_red(self.grid[fr][fc])
+        notation = self._notation(fr, fc, tr, tc)
+        self._apply(fr, fc, tr, tc)
+        self._record_move(notation)
+        message = f"{mover.name} 走子 {notation}"
+        opp_red = not mover_red
+        if self.in_check(opp_red):
+            message += "  将军！"
+        if not self.legal_moves(opp_red):
+            self.finish(mover, "finished", f"{mover.name} 获胜（对方被将死或无子可动）")
+        elif self.no_capture_count >= NO_CAPTURE_DRAW:
+            self.finish(None, "finished", "长时间无吃子，判和")
+        return True, message
+
+    # ------------------------------------------------------------ display
+    def render_board(self):
+        style = self._style()
+        if style == "compact":
+            width = 2
+        elif style == "expanded":
+            width = 6
+        else:
+            width = 4
+        lines = ["    " + "".join(f"{c:<{width}}" for c in COL_LETTERS)]
+        for r in range(ROWS):
+            cells = []
+            for c in range(COLS):
+                p = self.grid[r][c]
+                if p is None:
+                    text = "·"
+                elif style == "compact":
+                    text = p
+                elif style == "expanded":
+                    text = f"[{PIECE_NAMES[p]}]"
+                else:
+                    text = PIECE_NAMES[p]
+                cells.append(text.ljust(width))
+            lines.append(f"{r:>2}  " + "".join(cells).rstrip())
+            if r == 4:
+                lines.append("    " + "~" * 6 + " 楚 河 " + "~" * 6 + " 汉 界 " + "~" * 6)
+        lines.append("    (Red: 大写 K A E H R C P   Black: 小写 k a e h r c p)")
+        return "\n".join(lines)
+
+    def _print_board(self):
+        print(self.render_board())
+        if self.records:
+            seq, _, notation, _ = self.records[-1]
+            print(f"上一手: 第{seq}手 {notation}")
+
+    def _help(self):
+        print("输入走法（如 b2e2 或 b2 e2），命令: u=悔棋(仅上一步) t=提示 r=认输 q=暂存退出 h=帮助")
+
+    def run(self):
+        """Interactive battle loop."""
+        if self.game_id is None:
+            self.start_new()
+        print(f"对局开始  红方(先手): {self.player1.name}   黑方(后手): {self.player2.name}")
+        self._help()
+        try:
+            while not self.finished:
+                self._print_board()
+                mover = self.current_player()
+                side = "红" if self._red_to_move() else "黑"
+                text = input(f"[{mover.name}·{side}] 请走子: ").strip()
+                if not self._handle_command(text):
+                    return
+        except (EOFError, KeyboardInterrupt):
+            print("\n检测到中断，对局进度已暂存，可通过“继续对局”恢复。")
+            self.suspend()
+            return
+        self._print_board()
+        print(f"对局结束：{self.result_text}")
+
+    def _handle_command(self, text):
+        """Returns False when the loop should stop (suspend)."""
+        low = text.lower()
+        if low == "q":
+            self.suspend()
+            print("对局已暂存。")
+            return False
+        if low == "u":
+            print("已悔棋。" if self.undo() else "无法悔棋（仅可撤销上一步，且需存在上一手）。")
+        elif low == "r":
+            mover = self.current_player()
+            self.finish(self.other_player(mover), "forfeited", f"{mover.name} 认输")
+        elif low == "t":
+            notation, score = self.get_tip()
+            if notation is None:
+                print("没有可用提示。")
+            else:
+                print(f"提示（minimax 深度2）: 建议走法 {notation}，局面评分 {score}")
+        elif low == "h":
+            self._help()
+        else:
+            _, message = self.play_move(text)
+            print(message)
+        return True
+</file>
+
+<file path="src/utils/__init__.py">
+</file>
+
+<file path="src/utils/config.py">
+"""System configuration persisted as a JSON file in the working directory."""
+
+import json
+import os
+
+DISPLAY_STYLES = ("compact", "standard", "expanded")
+DEFAULT_SETTINGS = {
+    "display_style": "standard",
+    "max_player_profiles": 10,
+}
+
+
+class ConfigManager:
+    """Holds board display style and other system settings."""
+
+    FILE_NAME = "battle_config.json"
+
+    def __init__(self):
+        self._path = os.path.join(os.getcwd(), self.FILE_NAME)
+        self._settings = dict(DEFAULT_SETTINGS)
+        self._load()
+
+    def _load(self):
+        try:
+            with open(self._path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        style = data.get("display_style")
+        if style in DISPLAY_STYLES:
+            self._settings["display_style"] = style
+        profiles = data.get("max_player_profiles")
+        if isinstance(profiles, int) and profiles > 0:
+            self._settings["max_player_profiles"] = profiles
+
+    def save(self):
+        try:
+            with open(self._path, "w", encoding="utf-8") as fh:
+                json.dump(self._settings, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            return False
+        return True
+
+    def get(self, key, default=None):
+        return self._settings.get(key, default)
+
+    def set(self, key, value):
+        self._settings[key] = value
+        return self.save()
+
+    def get_display_style(self):
+        return self._settings["display_style"]
+
+    def set_display_style(self, style):
+        if style not in DISPLAY_STYLES:
+            return False
+        return self.set("display_style", style)
+
+    def get_max_player_profiles(self):
+        return self._settings["max_player_profiles"]
+
+    def reset_to_defaults(self):
+        self._settings = dict(DEFAULT_SETTINGS)
+        return self.save()
+</file>
+
+<file path="src/main.py">
+"""Entry point: command-line menu for board battles and battle data statistics."""
+
+import os
+import time
+
+from data.database import DatabaseManager
+from data.analytics import AnalyticsCenter
+from game.player import Player, PlayerManager
+from game.gomoku import GomokuGame
+from game.xiangqi import XiangqiGame
+from utils.config import ConfigManager, DISPLAY_STYLES
+
+DB_FILE_NAME = "battle_data.db"
+GAME_CLASSES = {"gomoku": GomokuGame, "xiangqi": XiangqiGame}
+GAME_NAMES = {"gomoku": "五子棋", "xiangqi": "中国象棋"}
+MAIN_MENU = """
+==================== 棋类对战与数据统计系统 ====================
+1. 开始新对局 (Start New Battle)
+2. 继续对局 (Continue Battle)
+3. 查看历史数据 (View Historical Data)
+4. 数据分析中心 (Data Analysis Center)
+5. 退出系统 (Exit System)
+==============================================================="""
+BATTLE_MENU = """
+--- 开始新对局 / 系统配置 ---
+1. 五子棋 (Gomoku)
+2. 中国象棋 (Chinese Chess)
+3. 玩家管理 (Player Profiles)
+4. 棋盘显示样式 (Board Style)
+5. 清空所有数据 (Clear All Data)
+0. 返回主菜单"""
+ANALYSIS_MENU = """
+--- 数据分析中心 ---
+1. 7日对战频率排行 (Activity Ranking)
+2. 胜率统计 (Win Rate)
+3. 开局热力图与走法序列挖掘 (Opening Heatmap & Sequences)
+4. 导出 CSV (Export CSV)
+0. 返回主菜单"""
+
+
+def ask(prompt=""):
+    return input(prompt).strip()
+
+
+def ask_index(prompt, valid):
+    """Ask until the user enters one of the valid integer options."""
+    valid = set(valid)
+    while True:
+        text = ask(prompt)
+        if text.isdigit() and int(text) in valid:
+            return int(text)
+        print("输入无效，请输入菜单中的数字选项。")
+
+
+def fmt_time(ts):
+    if not ts:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+class App:
+    def __init__(self, db_path):
+        self.db = DatabaseManager(db_path)
+        self.config = ConfigManager()
+        self.players = PlayerManager(self.db)
+        self.analytics = AnalyticsCenter(self.db)
+
+    def close(self):
+        self.db.close()
+
+    def _name_of(self, player_id):
+        player = self.players.get_player(player_id)
+        return player.name if player else f"{player_id}(已删除)"
+
+    # ---------------------------------------------------------- main loop
+    def run(self):
+        self._check_unfinished()
+        while True:
+            print(MAIN_MENU)
+            choice = ask_index("请选择功能编号: ", range(1, 6))
+            if choice == 1:
+                self.start_battle_menu()
+            elif choice == 2:
+                self.continue_battle()
+            elif choice == 3:
+                self.view_history()
+            elif choice == 4:
+                self.analysis_menu()
+            else:
+                print("感谢使用，再见！")
+                return
+
+    def _check_unfinished(self):
+        count = len(self.db.get_unfinished_games())
+        if count:
+            print(f"提示：检测到 {count} 场未完成的对局（可能因异常退出），可在“继续对局”中恢复。")
+
+    # ------------------------------------------------------- new battle
+    def start_battle_menu(self):
+        while True:
+            print(BATTLE_MENU)
+            choice = ask_index("请选择: ", range(0, 6))
+            if choice == 0:
+                return
+            if choice in (1, 2):
+                self.start_new_battle("gomoku" if choice == 1 else "xiangqi")
+            elif choice == 3:
+                self.player_menu()
+            elif choice == 4:
+                self.style_menu()
+            elif choice == 5:
+                self.clear_all_data()
+
+    def _pick_player(self, label, exclude_id=None):
+        while True:
+            players = self.players.list_players()
+            print(f"--- 选择{label} ---")
+            if not players:
+                print("  (暂无玩家)")
+            for p in players:
+                print(f"  {p.player_id}  {p.name}")
+            print("  输入玩家ID选择；输入 new 创建新玩家；输入 0 取消")
+            text = ask("> ")
+            if text == "0":
+                return None
+            if text.lower() == "new":
+                player = self.players.create_player(ask("请输入新玩家名称(1-20字符): "))
+                if player is None:
+                    print("名称无效（不能为空，最长20字符）。")
+                    continue
+                print(f"已创建玩家 {player.name}，ID: {player.player_id}")
+                return player
+            player = self.players.get_player(text.upper())
+            if player is None:
+                print("未找到该玩家ID。")
+                continue
+            if exclude_id is not None and player.player_id == exclude_id:
+                print("不能选择同一位玩家。")
+                continue
+            return player
+
+    def start_new_battle(self, game_type):
+        p1 = self._pick_player("第一位玩家（先手）")
+        if p1 is None:
+            return
+        p2 = self._pick_player("第二位玩家", exclude_id=p1.player_id)
+        if p2 is None:
+            return
+        game = GAME_CLASSES[game_type](p1, p2, self.db, self.config)
+        game.run()
+
+    # ---------------------------------------------------- continue battle
+    def continue_battle(self):
+        games = self.db.get_unfinished_games()
+        if not games:
+            print("没有未完成的对局。")
+            return
+        print("--- 未完成的对局 ---")
+        for i, g in enumerate(games, start=1):
+            moves = len(self.db.get_moves(g["game_id"]))
+            print(f"{i}. [{GAME_NAMES.get(g['game_type'], g['game_type'])}] "
+                  f"{self._name_of(g['player1_id'])} vs {self._name_of(g['player2_id'])}  "
+                  f"开始于 {fmt_time(g['start_time'])}  已记录 {moves} 步")
+        print("0. 返回")
+        idx = ask_index("请选择对局编号: ", range(0, len(games) + 1))
+        if idx == 0:
+            return
+        row = games[idx - 1]
+        game_class = GAME_CLASSES.get(row["game_type"])
+        if game_class is None:
+            print("无法识别的对局类型。")
+            return
+        p1 = self.players.get_player(row["player1_id"]) or Player(row["player1_id"], "未知玩家")
+        p2 = self.players.get_player(row["player2_id"]) or Player(row["player2_id"], "未知玩家")
+        game = game_class(p1, p2, self.db, self.config)
+        game.restore(row, self.db.get_moves(row["game_id"]))
+        print(f"已恢复对局，共 {len(game.records)} 步。")
+        game.run()
+
+    # ------------------------------------------------------------ history
+    def view_history(self):
+        rows = self.db.get_battle_history()
+        if not rows:
+            print("暂无对战记录。")
+            return
+        print(f"{'对局ID':<10}{'类型':<8}{'红/黑或黑/白':<24}{'开始时间':<21}{'结束时间':<21}"
+              f"{'步数':>6}  {'结果':<22}{'状态':<10}")
+        for r in rows:
+            players = f"{r['player1_name'] or r['player1_id']} vs {r['player2_name'] or r['player2_id']}"
+            print(f"{r['game_id'][:8]:<10}{GAME_NAMES.get(r['game_type'], r['game_type']):<8}"
+                  f"{players[:22]:<24}{fmt_time(r['start_time']):<21}{fmt_time(r['end_time']):<21}"
+                  f"{r['total_moves']:>6}  {(r['victory_result'] or '-'):<22}{r['status']:<10}")
+        print(f"共 {len(rows)} 条记录")
+
+    # ----------------------------------------------------------- settings
+    def player_menu(self):
+        while True:
+            print("--- 玩家管理 ---")
+            for p in self.players.list_players():
+                print(f"  {p.player_id}  {p.name}")
+            print("1. 创建玩家  2. 删除玩家  0. 返回")
+            choice = ask_index("请选择: ", range(0, 3))
+            if choice == 0:
+                return
+            if choice == 1:
+                player = self.players.create_player(ask("玩家名称: "))
+                print(f"已创建 {player.name}，ID: {player.player_id}" if player else "名称无效。")
+            else:
+                pid = ask("请输入要删除的玩家ID: ").upper()
+                print("已删除。" if self.players.delete_player(pid) else "未找到该玩家ID。")
+
+    def style_menu(self):
+        print("--- 棋盘显示样式 ---")
+        print(f"当前样式: {self.config.get_display_style()}")
+        print("1. compact(紧凑)  2. standard(标准)  3. expanded(扩展)  0. 返回")
+        choice = ask_index("请选择: ", range(0, 4))
+        if choice == 0:
+            return
+        style = DISPLAY_STYLES[choice - 1]
+        print("样式已切换为 " + style if self.config.set_display_style(style) else "保存失败。")
+
+    def clear_all_data(self):
+        if ask("警告：将清空所有对战数据与玩家，并恢复默认设置。输入 YES 确认: ") != "YES":
+            print("已取消。")
+            return
+        self.db.clear_all_data()
+        self.config.reset_to_defaults()
+        print("系统数据已清空并恢复默认状态。")
+
+    # ----------------------------------------------------------- analysis
+    def analysis_menu(self):
+        while True:
+            print(ANALYSIS_MENU)
+            choice = ask_index("请选择: ", range(0, 5))
+            if choice == 0:
+                return
+            if choice == 1:
+                self.report_activity()
+            elif choice == 2:
+                self.report_win_rate()
+            elif choice == 3:
+                self.report_heatmap()
+            else:
+                self.report_export()
+
+    def report_activity(self):
+        ranking = self.analytics.get_activity_ranking(7)
+        if not ranking:
+            print("最近7天没有对战记录。")
+            return
+        print("--- 最近7天对战频率排行 ---")
+        for rank, (name, count) in enumerate(ranking, start=1):
+            print(f"第{rank}名  {name}  对战 {count} 场")
+
+    def _player_for_report(self):
+        text = ask("请输入玩家ID（留空查看全部玩家）: ").upper()
+        if not text:
+            return self.players.list_players()
+        player = self.players.get_player(text)
+        if player is None:
+            print("未找到该玩家ID。")
+            return []
+        return [player]
+
+    def report_win_rate(self):
+        for p in self._player_for_report():
+            print(f"=== {p.name} ({p.player_id}) 胜率统计 ===")
+            print(f"  总体胜率: {self.analytics.get_win_rate(p.player_id):.1%}")
+            for gt, label in GAME_NAMES.items():
+                print(f"  {label}胜率: {self.analytics.get_win_rate(p.player_id, gt):.1%}")
+            for period, label in (("weekly", "周"), ("monthly", "月")):
+                stats = self.analytics.get_win_rate_by_period(p.player_id, period)
+                for key, rate in stats.items():
+                    print(f"  {label}度 {key}: {rate:.1%}")
+            for level, rate in self.analytics.get_win_rate_by_opponent_level(p.player_id).items():
+                print(f"  对手等级 Lv.{level}: {rate:.1%}")
+
+    def _pick_game_type(self):
+        print("1. 五子棋  2. 中国象棋")
+        return "gomoku" if ask_index("请选择类型: ", (1, 2)) == 1 else "xiangqi"
+
+    def report_heatmap(self):
+        game_type = self._pick_game_type()
+        print(self.analytics.render_heatmap(game_type))
+        patterns = self.analytics.mine_move_sequences(game_type)
+        print("--- 高频走法序列 (support >= 2) ---")
+        if not patterns:
+            print("暂无满足条件的序列。")
+        for seq, sup in patterns[:20]:
+            print(f"  [{sup}] {seq}")
+
+    def report_export(self):
+        path = ask("导出文件路径(默认 battle_analysis.csv): ") or "battle_analysis.csv"
+        game_type = self._pick_game_type()
+        try:
+            written = self.analytics.export_csv(path, game_type)
+        except OSError as exc:
+            print(f"导出失败: {exc}")
+            return
+        print(f"已导出到 {written}")
+
+
+def main():
+    app = App(os.path.join(os.getcwd(), DB_FILE_NAME))
+    try:
+        app.run()
+    except (EOFError, KeyboardInterrupt):
+        print("\n程序已退出。")
+    finally:
+        app.close()
+
+
+if __name__ == "__main__":
+    main()
+</file>

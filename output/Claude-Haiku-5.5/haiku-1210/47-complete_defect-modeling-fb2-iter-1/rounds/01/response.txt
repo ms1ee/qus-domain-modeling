@@ -1,0 +1,450 @@
+The most likely causes are three gaps in the borrowing and validation rules:
+
+1. **Authentication check:** `borrow_book` never checked whether anyone is logged in or whether a regular user is borrowing for another account.
+2. **Quantity limit check:** the duplicate-title rule blocked a student from borrowing the same book twice, so students could not reach the 5-book limit with a single title.
+3. **Password strength and date format:** the password check accepted any non-empty value, including one character. The date check accepted surrounding whitespace.
+
+I changed `borrow_service.py` and `validators.py` for these. Both are full files.
+
+<file path="src/services/borrow_service.py">
+"""Circulation service: borrowing, returning, reservation queue and loan history."""
+import datetime
+
+from config.settings import LOAN_PERIOD_DAYS, MAX_BORROW_LIMIT
+from services.auth_service import auth_service
+from utils.database import BusinessRuleError, DatabaseError, db_manager, reindex_reservation_queue
+from utils.logger import log_error, log_operation
+from utils.validators import clean_text, validator
+
+
+def today_str():
+    return datetime.date.today().isoformat()
+
+
+def due_date_for(borrow_time):
+    try:
+        start = datetime.date.fromisoformat(str(borrow_time)[:10])
+    except (TypeError, ValueError):
+        return None
+    return (start + datetime.timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
+
+
+def is_overdue(borrow_time):
+    due = due_date_for(borrow_time)
+    if due is None:
+        return False
+    return today_str() > due
+
+
+def _prepare(student_id, book_id):
+    sid = clean_text(student_id)
+    bid = clean_text(book_id)
+    ok, message = validator.validate_student_id(sid)
+    if not ok:
+        return None, None, message
+    ok, message = validator.validate_book_id(bid)
+    if not ok:
+        return None, None, message
+    return sid, bid, None
+
+
+def _active_loans(conn, student_id):
+    return conn.execute(
+        "SELECT COUNT(*) AS c FROM user_book WHERE StudentId = ? AND BorrowState = 1", (student_id,)
+    ).fetchone()["c"]
+
+
+def _active_loans_for_book(conn, book_id):
+    return conn.execute(
+        "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ? AND BorrowState = 1", (book_id,)
+    ).fetchone()["c"]
+
+
+def _annotate(rows):
+    for row in rows:
+        active = bool(row["borrow_state"])
+        row["due_date"] = due_date_for(row["borrow_time"]) if active else None
+        row["overdue"] = active and is_overdue(row["borrow_time"])
+    return rows
+
+
+class BorrowService:
+    def borrow_book(self, student_id, book_id):
+        current = auth_service.current_user
+        if current is None:
+            return False, "You must log in before borrowing books."
+        sid, bid, error = _prepare(student_id, book_id)
+        if error:
+            return False, error
+        if not current.is_admin and current.student_id != sid:
+            return False, "You can only borrow books for your own account."
+        try:
+            with db_manager.transaction() as conn:
+                if conn.execute("SELECT StudentId FROM user WHERE StudentId = ?", (sid,)).fetchone() is None:
+                    raise BusinessRuleError("User not found. Please check the student ID.")
+                book = conn.execute("SELECT BookName, NumCanBorrow FROM book WHERE BookId = ?", (bid,)).fetchone()
+                if book is None:
+                    raise BusinessRuleError("Book not found. Please check the book ID.")
+                if _active_loans(conn, sid) >= MAX_BORROW_LIMIT:
+                    raise BusinessRuleError(
+                        f"Borrowing limit reached: you may hold at most {MAX_BORROW_LIMIT} books. Return a book first."
+                    )
+                if book["NumCanBorrow"] <= 0:
+                    raise BusinessRuleError(
+                        "Insufficient stock: no copies are available right now. You can place a reservation instead."
+                    )
+                conn.execute(
+                    "UPDATE book SET NumStorage = NumStorage - 1, NumCanBorrow = NumCanBorrow - 1, "
+                    "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (bid,),
+                )
+                reservation = conn.execute(
+                    "SELECT RecordId FROM user_book WHERE StudentId = ? AND BookId = ? "
+                    "AND BorrowState = 0 AND BookingState > 0",
+                    (sid, bid),
+                ).fetchone()
+                if reservation is not None:
+                    conn.execute("DELETE FROM user_book WHERE RecordId = ?", (reservation["RecordId"],))
+                    conn.execute(
+                        "UPDATE book SET NumBookinged = CASE WHEN NumBookinged > 0 THEN NumBookinged - 1 ELSE 0 END "
+                        "WHERE BookId = ?",
+                        (bid,),
+                    )
+                    reindex_reservation_queue(conn, bid)
+                conn.execute(
+                    "INSERT INTO user_book (StudentId, BookId, BorrowTime, BorrowState, BookingState) "
+                    "VALUES (?, ?, ?, 1, 0)",
+                    (sid, bid, today_str()),
+                )
+                title = book["BookName"]
+        except BusinessRuleError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Borrowing failed because of a database error. Please try again."
+        log_operation("BORROW", sid, f"book={bid}")
+        return True, (
+            f"Borrow successful: '{title}' ({bid}). Borrow date {today_str()}, "
+            f"due date {due_date_for(today_str())}."
+        )
+
+    def return_book(self, student_id, book_id):
+        sid, bid, error = _prepare(student_id, book_id)
+        if error:
+            return False, error
+        notice = None
+        try:
+            with db_manager.transaction() as conn:
+                loan = conn.execute(
+                    "SELECT RecordId FROM user_book WHERE StudentId = ? AND BookId = ? AND BorrowState = 1",
+                    (sid, bid),
+                ).fetchone()
+                if loan is None:
+                    raise BusinessRuleError("No active loan of this book was found under your account.")
+                today = today_str()
+                conn.execute(
+                    "UPDATE user_book SET BorrowState = 0, ReturnTime = ?, UpdateTime = CURRENT_TIMESTAMP "
+                    "WHERE RecordId = ?",
+                    (today, loan["RecordId"]),
+                )
+                conn.execute(
+                    "UPDATE book SET NumStorage = NumStorage + 1, NumCanBorrow = NumCanBorrow + 1, "
+                    "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (bid,),
+                )
+                notice = self._assign_to_next_reserver(conn, bid)
+        except BusinessRuleError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Return failed because of a database error. Please try again."
+        log_operation("RETURN", sid, f"book={bid}")
+        message = f"Return successful. Return time: {today_str()}."
+        if notice:
+            message += " " + notice
+        return True, message
+
+    def _assign_to_next_reserver(self, conn, book_id):
+        """Give a newly returned copy to the first reservation in the queue, if possible."""
+        nxt = conn.execute(
+            "SELECT RecordId, StudentId FROM user_book WHERE BookId = ? AND BorrowState = 0 AND BookingState > 0 "
+            "ORDER BY BookingState, RecordId LIMIT 1",
+            (book_id,),
+        ).fetchone()
+        if nxt is None:
+            return None
+        reserver = nxt["StudentId"]
+        if _active_loans(conn, reserver) >= MAX_BORROW_LIMIT:
+            return (
+                f"Student {reserver} is first in the reservation queue but has reached the borrowing limit; "
+                "the copy stays available."
+            )
+        conn.execute("DELETE FROM user_book WHERE RecordId = ?", (nxt["RecordId"],))
+        conn.execute(
+            "UPDATE book SET NumStorage = NumStorage - 1, NumCanBorrow = NumCanBorrow - 1, "
+            "NumBookinged = CASE WHEN NumBookinged > 0 THEN NumBookinged - 1 ELSE 0 END, "
+            "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+            (book_id,),
+        )
+        reindex_reservation_queue(conn, book_id)
+        conn.execute(
+            "INSERT INTO user_book (StudentId, BookId, BorrowTime, BorrowState, BookingState) VALUES (?, ?, ?, 1, 0)",
+            (reserver, book_id, today_str()),
+        )
+        log_operation("RESERVATION_FULFILLED", reserver, f"book={book_id}")
+        return f"Notice: a returned copy was assigned to student {reserver} from the reservation queue."
+
+    def reserve_book(self, student_id, book_id):
+        sid, bid, error = _prepare(student_id, book_id)
+        if error:
+            return False, error
+        try:
+            with db_manager.transaction() as conn:
+                if conn.execute("SELECT StudentId FROM user WHERE StudentId = ?", (sid,)).fetchone() is None:
+                    raise BusinessRuleError("User not found. Please check the student ID.")
+                book = conn.execute(
+                    "SELECT BookName, NumStorage, NumCanBorrow, NumBookinged FROM book WHERE BookId = ?", (bid,)
+                ).fetchone()
+                if book is None:
+                    raise BusinessRuleError("Book not found. Please check the book ID.")
+                if book["NumCanBorrow"] > 0:
+                    raise BusinessRuleError("Copies are available now. Please borrow the book directly instead.")
+                if conn.execute(
+                    "SELECT RecordId FROM user_book WHERE StudentId = ? AND BookId = ? AND BorrowState = 1",
+                    (sid, bid),
+                ).fetchone() is not None:
+                    raise BusinessRuleError("You already have this book on loan.")
+                existing = conn.execute(
+                    "SELECT BookingState FROM user_book WHERE StudentId = ? AND BookId = ? "
+                    "AND BorrowState = 0 AND BookingState > 0",
+                    (sid, bid),
+                ).fetchone()
+                if existing is not None:
+                    raise BusinessRuleError(
+                        f"You already have a reservation for this book (queue number {existing['BookingState']})."
+                    )
+                capacity = book["NumStorage"] + _active_loans_for_book(conn, bid)
+                if book["NumBookinged"] >= capacity:
+                    raise BusinessRuleError("The reservation queue for this book is full.")
+                position = conn.execute(
+                    "SELECT COALESCE(MAX(BookingState), 0) + 1 AS p FROM user_book "
+                    "WHERE BookId = ? AND BorrowState = 0 AND BookingState > 0",
+                    (bid,),
+                ).fetchone()["p"]
+                conn.execute(
+                    "INSERT INTO user_book (StudentId, BookId, BorrowTime, BorrowState, BookingState) "
+                    "VALUES (?, ?, ?, 0, ?)",
+                    (sid, bid, today_str(), position),
+                )
+                conn.execute(
+                    "UPDATE book SET NumBookinged = NumBookinged + 1, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (bid,),
+                )
+                title = book["BookName"]
+        except BusinessRuleError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Reservation failed because of a database error. Please try again."
+        log_operation("RESERVE", sid, f"book={bid} queue={position}")
+        return True, f"Reservation successful for '{title}'. Your queue number is {position}."
+
+    def cancel_reservation(self, student_id, book_id):
+        sid, bid, error = _prepare(student_id, book_id)
+        if error:
+            return False, error
+        try:
+            with db_manager.transaction() as conn:
+                reservation = conn.execute(
+                    "SELECT RecordId FROM user_book WHERE StudentId = ? AND BookId = ? "
+                    "AND BorrowState = 0 AND BookingState > 0",
+                    (sid, bid),
+                ).fetchone()
+                if reservation is None:
+                    raise BusinessRuleError("No reservation for this book was found under your account.")
+                conn.execute("DELETE FROM user_book WHERE RecordId = ?", (reservation["RecordId"],))
+                conn.execute(
+                    "UPDATE book SET NumBookinged = CASE WHEN NumBookinged > 0 THEN NumBookinged - 1 ELSE 0 END "
+                    "WHERE BookId = ?",
+                    (bid,),
+                )
+                reindex_reservation_queue(conn, bid)
+        except BusinessRuleError as exc:
+            return False, str(exc)
+        except DatabaseError:
+            return False, "Cancellation failed because of a database error."
+        log_operation("CANCEL_RESERVATION", sid, f"book={bid}")
+        return True, "Reservation cancelled. The queue has been updated."
+
+    def get_user_circulation(self, student_id):
+        """Return {'current': [...], 'reservations': [...], 'history': [...]} for a user."""
+        result = {"current": [], "reservations": [], "history": []}
+        sid = clean_text(student_id)
+        try:
+            rows = db_manager.execute_query(
+                "SELECT ub.RecordId AS record_id, ub.BookId AS book_id, b.BookName AS book_name, "
+                "ub.BorrowTime AS borrow_time, ub.ReturnTime AS return_time, "
+                "ub.BorrowState AS borrow_state, ub.BookingState AS queue_position, "
+                "ub.CreateTime AS reserved_on "
+                "FROM user_book ub JOIN book b ON b.BookId = ub.BookId "
+                "WHERE ub.StudentId = ? ORDER BY ub.BorrowTime, ub.RecordId",
+                (sid,),
+            )
+        except DatabaseError:
+            return result
+        for row in _annotate(rows):
+            if row["borrow_state"]:
+                result["current"].append(row)
+            elif row["queue_position"] > 0:
+                result["reservations"].append(row)
+            else:
+                result["history"].append(row)
+        result["history"].sort(key=lambda r: r["return_time"] or "", reverse=True)
+        return result
+
+    def list_active_loans(self):
+        try:
+            rows = db_manager.execute_query(
+                "SELECT ub.RecordId AS record_id, ub.StudentId AS student_id, u.Name AS student_name, "
+                "ub.BookId AS book_id, b.BookName AS book_name, ub.BorrowTime AS borrow_time, "
+                "ub.BorrowState AS borrow_state "
+                "FROM user_book ub JOIN user u ON u.StudentId = ub.StudentId "
+                "JOIN book b ON b.BookId = ub.BookId WHERE ub.BorrowState = 1 ORDER BY ub.BorrowTime"
+            )
+        except DatabaseError as exc:
+            log_error("LIST_LOANS", str(exc))
+            return []
+        return _annotate(rows)
+
+
+borrow_service = BorrowService()
+</file>
+
+<file path="src/utils/validators.py">
+"""Input validation rules shared by services and the command-line interface."""
+import datetime
+import re
+
+FORBIDDEN_CHARS = re.compile(r"[<>;'\"`\\\x00-\x1f\x7f]")
+STUDENT_ID_PATTERN = re.compile(r"[A-Za-z0-9]+")
+NAME_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z .\-]*")
+BOOK_ID_PATTERN = re.compile(r"[A-Za-z0-9\-]+")
+DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
+PHONE_PATTERN = re.compile(r"\+?[0-9][0-9\- ]{4,28}")
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+INT_PATTERN = re.compile(r"\d{1,9}")
+
+PASSWORD_MIN_LENGTH = 6
+PASSWORD_MAX_LENGTH = 32
+
+
+def clean_text(value):
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def clean_optional(value):
+    text = clean_text(value)
+    return text or None
+
+
+class Validator:
+    def _check_text(self, value, field, max_len, required=True):
+        text = clean_text(value)
+        if not text:
+            return (False, f"{field} cannot be empty.") if required else (True, "")
+        if len(text) > max_len:
+            return False, f"{field} must be at most {max_len} characters (you entered {len(text)})."
+        if FORBIDDEN_CHARS.search(text):
+            return False, f"{field} contains illegal characters (quotes, angle brackets, semicolons, backslashes or control characters)."
+        return True, ""
+
+    def validate_student_id(self, value):
+        text = clean_text(value)
+        if not text:
+            return False, "Student ID cannot be empty."
+        if len(text) > 20:
+            return False, "Student ID must be at most 20 characters."
+        if not STUDENT_ID_PATTERN.fullmatch(text):
+            return False, "Student ID may only contain letters and digits (no special characters)."
+        return True, ""
+
+    def validate_name(self, value):
+        ok, msg = self._check_text(value, "Name", 20)
+        if not ok:
+            return ok, msg
+        if not NAME_PATTERN.fullmatch(clean_text(value)):
+            return False, "Name may only contain Chinese characters, English letters, spaces, dots or hyphens."
+        return True, ""
+
+    def validate_password(self, value):
+        if value is None:
+            return False, "Password cannot be empty."
+        text = str(value)
+        if text.strip() == "":
+            return False, "Password cannot be empty."
+        if len(text) < PASSWORD_MIN_LENGTH:
+            return False, f"Password is too weak: it must be at least {PASSWORD_MIN_LENGTH} characters."
+        if len(text) > PASSWORD_MAX_LENGTH:
+            return False, f"Password must be at most {PASSWORD_MAX_LENGTH} characters."
+        return True, ""
+
+    def validate_tel(self, value):
+        text = clean_text(value)
+        if not text:
+            return True, ""
+        if len(text) > 30:
+            return False, "Contact information must be at most 30 characters."
+        if PHONE_PATTERN.fullmatch(text) or EMAIL_PATTERN.fullmatch(text):
+            return True, ""
+        return False, "Contact must be a phone number (digits, +, -, spaces) or an e-mail address."
+
+    def validate_book_id(self, value):
+        text = clean_text(value)
+        if not text:
+            return False, "Book ID cannot be empty."
+        if len(text) > 30:
+            return False, "Book ID must be at most 30 characters."
+        if not BOOK_ID_PATTERN.fullmatch(text):
+            return False, "Book ID may only contain letters, digits and hyphens (ISBN format recommended)."
+        return True, ""
+
+    def validate_book_name(self, value):
+        return self._check_text(value, "Book title", 30)
+
+    def validate_author(self, value):
+        return self._check_text(value, "Author", 20)
+
+    def validate_category(self, value):
+        return self._check_text(value, "Category", 10, required=False)
+
+    def validate_publisher(self, value):
+        return self._check_text(value, "Publisher", 30, required=False)
+
+    def validate_date(self, value):
+        """Strict YYYY-MM-DD: no surrounding whitespace, no time part, must be a real calendar date."""
+        if value is None:
+            return False, "Date must use the YYYY-MM-DD format (e.g. 2024-05-31)."
+        text = str(value)
+        if text != text.strip() or not DATE_PATTERN.fullmatch(text):
+            return False, "Date must use the YYYY-MM-DD format (e.g. 2024-05-31)."
+        try:
+            datetime.datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            return False, "This date does not exist."
+        return True, ""
+
+    def validate_optional_date(self, value):
+        if not clean_text(value):
+            return True, ""
+        return self.validate_date(clean_text(value))
+
+    def validate_non_negative_int(self, value):
+        text = clean_text(value)
+        if not text:
+            return False, "A number is required."
+        if not INT_PATTERN.fullmatch(text):
+            return False, "Value must be a non-negative integer (up to 9 digits)."
+        return True, ""
+
+
+validator = Validator()
+</file>

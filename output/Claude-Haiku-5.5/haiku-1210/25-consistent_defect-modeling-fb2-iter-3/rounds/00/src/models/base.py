@@ -1,0 +1,106 @@
+"""Shared infrastructure for the epidemic models.
+
+Provides the base class, configuration merging helpers, validation hook and
+a daily-output ODE integrator built on ``scipy.integrate.solve_ivp``.
+"""
+
+import logging
+
+import numpy as np
+from scipy.integrate import solve_ivp
+
+from parameter_validator import ParameterValidator
+
+logger = logging.getLogger(__name__)
+
+
+class EpidemicModel:
+    """Base class holding the attributes shared by all epidemic models.
+
+    Attributes
+    ----------
+    name : str
+        Human readable model name.
+    simulation_days : int
+        Number of simulated days; outputs cover day 0 to this value.
+    time_step_days : float
+        Maximum integration step in days (also used as the Brownian step bound).
+    """
+
+    def __init__(self, name, simulation_days, time_step_days):
+        self.name = str(name)
+        self.simulation_days = int(simulation_days)
+        self.time_step_days = float(time_step_days)
+
+    def run_simulation(self):
+        """Run the simulation; implemented by subclasses."""
+        raise NotImplementedError("Subclasses must implement run_simulation()")
+
+
+def build_config(defaults, config=None, remainder=None):
+    """Merge user configuration into the defaults.
+
+    Parameters
+    ----------
+    defaults : dict
+        Default parameter values.
+    config : dict or None
+        User supplied values that override the defaults.
+    remainder : tuple(str, list[str]) or None
+        ``(target, others)``: if ``target`` was not supplied by the user it is
+        set to ``N - sum(others)``. This derives the susceptible count.
+    """
+    user = dict(config or {})
+    cfg = dict(defaults)
+    cfg.update(user)
+    if remainder is not None:
+        target, others = remainder
+        if target not in user:
+            try:
+                cfg[target] = cfg["N"] - sum(cfg[key] for key in others)
+            except (TypeError, KeyError):
+                cfg[target] = None
+    return cfg
+
+
+def raise_on_invalid(validator):
+    """Log warnings and raise ValueError if the validator found errors."""
+    for message in validator.warnings:
+        logger.warning(message)
+    if not validator.isValid:
+        raise ValueError("Invalid model parameters: " + validator.message())
+
+
+def integrate_daily(rhs, y0, days, max_step):
+    """Integrate an ODE system and return the state at every integer day.
+
+    Parameters
+    ----------
+    rhs : callable
+        Right-hand side ``rhs(t, y)``.
+    y0 : sequence of float
+        Initial state.
+    days : int
+        Final time (days). Output has ``days + 1`` rows.
+    max_step : float
+        Maximum internal step size in days.
+
+    Returns
+    -------
+    numpy.ndarray
+        Array of shape ``(days + 1, n_states)``, clipped at zero.
+    """
+    t_eval = np.arange(days + 1, dtype=float)
+    solution = solve_ivp(
+        rhs,
+        (0.0, float(days)),
+        np.asarray(y0, dtype=float),
+        t_eval=t_eval,
+        method="LSODA",
+        max_step=float(max_step),
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    if not solution.success or solution.y.shape[1] != days + 1:
+        raise RuntimeError(f"ODE integration failed: {solution.message}")
+    return np.clip(solution.y.T, 0.0, None)

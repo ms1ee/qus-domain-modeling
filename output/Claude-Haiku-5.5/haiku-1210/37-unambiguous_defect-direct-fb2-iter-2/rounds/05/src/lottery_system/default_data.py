@@ -1,0 +1,28 @@
+"""Built-in default team building list."""
+
+DEFAULT_USERS: list[tuple[str, str]] = [
+    ("Zhang Wei", "Technology Department"),
+    ("Li Na", "Technology Department"),
+    ("Wang Hao", "Technology Department"),
+    ("Liu Yang", "Product Department"),
+    ("Chen Jing", "Product Department"),
+    ("Zhao Lei", "Product Department"),
+    ("Sun Mei", "Marketing Department"),
+    ("Zhou Tao", "Marketing Department"),
+    ("Wu Xia", "Marketing Department"),
+    ("Li Bin", "Operations Department"),
+    ("Huang Ming", "Operations Department"),
+    ("Xu Ling", "Operations Department"),
+    ("Chen Qixian", "Cheng Ru Group"),
+    ("Jin Duo", "Cheng Ru Group"),
+    ("Ma Jiaqi", "Cheng Ru Group"),
+    ("Gao Feng", "Cheng Ru Group"),
+    ("Lin Qiao", "Cheng Ru Group"),
+    ("Zheng Yu", "Finance Department"),
+    ("Hu Jun", "Finance Department"),
+    ("Guo Min", "Finance Department"),
+    ("He Ting", "Human Resources Department"),
+    ("Luo Yan", "Human Resources Department"),
+    ("Song Kai", "Human Resources Department"),
+    ("Tang Rui", "Administration Department"),
+]

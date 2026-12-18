@@ -1,0 +1,31 @@
+"""Built-in default data for the lottery system."""
+
+# Built-in team building participant list. Format per line: Name,Department
+DEFAULT_LIST_LINES: list[str] = [
+    "# Built-in team building participant list (Name,Department)",
+    "Wang Hao,Technology Department",
+    "Zhang Yu,Technology Department",
+    "Liu Chen,Technology Department",
+    "Sun Ke,Technology Department",
+    "Zhou Lei,Technology Department",
+    "Li Na,Product Department",
+    "Zhao Min,Product Department",
+    "Qian Wei,Product Department",
+    "Wu Tong,Product Department",
+    "Feng Jing,Product Department",
+    "Han Xue,Cheng Ru Group",
+    "Lu Feng,Cheng Ru Group",
+    "Tang Rui,Cheng Ru Group",
+    "He Ling,Cheng Ru Group",
+    "Chen Qixian,Marketing Department",
+    "Yang Hui,Marketing Department",
+    "Xiao Jun,Marketing Department",
+    "Jin Duo,Operations Department",
+    "Ma Jiaqi,Operations Department",
+    "Lin Mei,Operations Department",
+    "Guo Peng,Operations Department",
+    "Li Bin,Finance Department",
+    "Song Wei,Finance Department",
+    "Zheng Hong,Finance Department",
+    "Hu Xin,Finance Department",
+]

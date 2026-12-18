@@ -1,0 +1,68 @@
+"""Operation queue stored as small JSON files in temp/.
+
+Each operation creates a queue file recording client id, request timestamp,
+operation type and target. Operations on the same target wait for earlier
+pending operations (within the timeout) so that they run in order. Queue
+files remain in temp/ after completion.
+"""
+import os
+import time
+import uuid
+
+from .paths import TEMP_DIR
+from .settings import read_json, write_json
+
+QUEUE_PREFIX = "opqueue_"
+
+
+class OperationQueue:
+    def __init__(self):
+        os.makedirs(TEMP_DIR, exist_ok=True)
+
+    def submit(self, client_id, username, op_type, target):
+        timestamp = time.time()
+        name = f"{QUEUE_PREFIX}{timestamp:.6f}_{client_id}_{uuid.uuid4().hex[:8]}.json"
+        path = os.path.join(TEMP_DIR, name)
+        write_json(path, {
+            "client_id": client_id,
+            "username": username,
+            "timestamp": timestamp,
+            "op_type": op_type,
+            "target": target,
+            "status": "pending",
+        })
+        return path
+
+    def complete(self, path, status, message):
+        record = read_json(path, {})
+        record.update({"status": status, "message": str(message), "completed_at": time.time()})
+        write_json(path, record)
+
+    def wait_turn(self, path, target, timeout):
+        """Wait until no earlier pending operation on `target` is still running."""
+        my_ts = read_json(path, {}).get("timestamp", 0)
+        deadline = time.time() + timeout
+        while self._has_blocker(path, target, my_ts, timeout) and time.time() < deadline:
+            time.sleep(0.05)
+
+    @staticmethod
+    def _has_blocker(my_path, target, my_ts, timeout):
+        now = time.time()
+        try:
+            names = os.listdir(TEMP_DIR)
+        except OSError:
+            return False
+        my_abs = os.path.abspath(my_path)
+        for name in names:
+            if not (name.startswith(QUEUE_PREFIX) and name.endswith(".json")):
+                continue
+            path = os.path.join(TEMP_DIR, name)
+            if os.path.abspath(path) == my_abs:
+                continue
+            rec = read_json(path, {})
+            if rec.get("status") != "pending" or rec.get("target") != target:
+                continue
+            ts = rec.get("timestamp", 0)
+            if ts < my_ts and now - ts < timeout:
+                return True
+        return False

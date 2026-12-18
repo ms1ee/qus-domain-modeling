@@ -1,0 +1,247 @@
+"""Expression tree, runtime values, and built-in functions for PyCombinator."""
+import math
+import operator
+
+
+class Value:
+    """Base class of all runtime values."""
+
+    def apply(self, args):
+        raise TypeError(f"Invalid arguments: {self} is not a function")
+
+
+class Number(Value):
+    """A numeric value."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __str__(self):
+        return str(self.value)
+
+    def __repr__(self):
+        return f"Number({self.value!r})"
+
+    def __eq__(self, other):
+        return isinstance(other, Number) and self.value == other.value
+
+    def __hash__(self):
+        return hash(("Number", self.value))
+
+
+class PrimitiveFunction(Value):
+    """A function implemented in Python.
+
+    arity is the required number of arguments, or None for a variadic
+    function that accepts one or more arguments.
+    """
+
+    def __init__(self, name, fn, arity):
+        self.name = name
+        self.fn = fn
+        self.arity = arity
+
+    def apply(self, args):
+        if self.arity is None:
+            if len(args) < 1:
+                raise TypeError(
+                    f"Invalid arguments: {self.name} expects at least 1 argument, got 0"
+                )
+        elif len(args) != self.arity:
+            raise TypeError(
+                f"Invalid arguments: {self.name} expects {self.arity} argument(s), got {len(args)}"
+            )
+        return self.fn(*args)
+
+    def __str__(self):
+        return f"<primitive {self.name}>"
+
+    def __repr__(self):
+        return f"PrimitiveFunction({self.name!r}, arity={self.arity!r})"
+
+
+class LambdaFunction(Value):
+    """A user-defined function that closes over its defining environment."""
+
+    def __init__(self, parameters, body, env):
+        self.parameters = list(parameters)
+        self.body = body
+        self.env = env
+
+    def apply(self, args):
+        if len(args) != len(self.parameters):
+            raise TypeError(
+                f"Invalid arguments: expected {len(self.parameters)} argument(s), got {len(args)}"
+            )
+        local_env = self.env.copy()
+        local_env.update(zip(self.parameters, args))
+        return self.body.eval(local_env)
+
+    def __str__(self):
+        return f"<lambda({', '.join(self.parameters)})>"
+
+    def __repr__(self):
+        return f"LambdaFunction({self.parameters!r}, {self.body!r})"
+
+
+class Expr:
+    """Base class of all expression nodes."""
+
+    def eval(self, env):
+        raise NotImplementedError
+
+    def __eq__(self, other):
+        return type(self) is type(other) and self.__dict__ == other.__dict__
+
+
+class Literal(Expr):
+    """A numeric literal."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def eval(self, env):
+        return Number(self.value)
+
+    def __repr__(self):
+        return f"Literal({self.value!r})"
+
+
+class Name(Expr):
+    """A variable or function name. Evaluates to None if undefined."""
+
+    def __init__(self, string):
+        self.string = string
+
+    def eval(self, env):
+        return env.get(self.string)
+
+    def __repr__(self):
+        return f"Name({self.string!r})"
+
+
+class CallExpr(Expr):
+    """A function call expression."""
+
+    def __init__(self, operator, operands):
+        self.operator = operator
+        self.operands = list(operands)
+
+    def eval(self, env):
+        fn = self.operator.eval(env)
+        if fn is None:
+            return None
+        args = []
+        for operand in self.operands:
+            value = operand.eval(env)
+            if value is None:
+                return None
+            args.append(value)
+        if not isinstance(fn, Value):
+            raise TypeError(f"Invalid arguments: {fn!r} is not a function")
+        return fn.apply(args)
+
+    def __repr__(self):
+        return f"CallExpr({self.operator!r}, {self.operands!r})"
+
+
+class LambdaExpr(Expr):
+    """An anonymous function definition."""
+
+    def __init__(self, parameters, body):
+        self.parameters = list(parameters)
+        self.body = body
+
+    def eval(self, env):
+        return LambdaFunction(self.parameters, self.body, env)
+
+    def __repr__(self):
+        return f"LambdaExpr({self.parameters!r}, {self.body!r})"
+
+
+def _type_name(value):
+    if isinstance(value, Number):
+        return "number"
+    if isinstance(value, (LambdaFunction, PrimitiveFunction)):
+        return "function"
+    return type(value).__name__
+
+
+def _numeric_args(name, args):
+    values = []
+    for arg in args:
+        if not isinstance(arg, Number):
+            raise TypeError(
+                f"Invalid arguments: {name} expects numbers, got {_type_name(arg)}"
+            )
+        values.append(arg.value)
+    return values
+
+
+def _binary(name, op):
+    def primitive(a, b):
+        x, y = _numeric_args(name, (a, b))
+        return Number(op(x, y))
+    return primitive
+
+
+def _unary(name, op):
+    def primitive(a):
+        (x,) = _numeric_args(name, (a,))
+        return Number(op(x))
+    return primitive
+
+
+def _variadic(name, op):
+    def primitive(*args):
+        values = _numeric_args(name, args)
+        return Number(op(values))
+    return primitive
+
+
+def _div(x, y):
+    if y == 0:
+        raise ZeroDivisionError("division by zero")
+    return x / y
+
+
+def _pow(x, y):
+    result = x ** y
+    if isinstance(result, complex):
+        raise ValueError("math domain error: result is not a real number")
+    return result
+
+
+def _build_global_env():
+    env = {}
+    binary_ops = {
+        "add": operator.add,
+        "sub": operator.sub,
+        "mul": operator.mul,
+        "div": _div,
+        "mod": operator.mod,
+        "pow": _pow,
+    }
+    for name, op in binary_ops.items():
+        env[name] = PrimitiveFunction(name, _binary(name, op), 2)
+
+    unary_ops = {
+        "neg": operator.neg,
+        "abs": abs,
+        "floor": math.floor,
+        "ceil": math.ceil,
+        "sqrt": math.sqrt,
+        "round": round,
+        "int": int,
+        "float": float,
+    }
+    for name, op in unary_ops.items():
+        env[name] = PrimitiveFunction(name, _unary(name, op), 1)
+
+    variadic_ops = {"max": max, "min": min}
+    for name, op in variadic_ops.items():
+        env[name] = PrimitiveFunction(name, _variadic(name, op), None)
+    return env
+
+
+global_env = _build_global_env()

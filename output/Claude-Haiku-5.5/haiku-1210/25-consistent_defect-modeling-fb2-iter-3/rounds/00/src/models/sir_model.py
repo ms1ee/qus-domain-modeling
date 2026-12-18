@@ -1,0 +1,93 @@
+"""Susceptible-Infectious-Recovered (SIR) model with parameter validation.
+
+Equations:
+    dS/dt = -beta * S * I / N
+    dI/dt = beta * S * I / N - gamma * I
+    dR/dt = gamma * I
+"""
+
+import math
+
+from models.base import EpidemicModel, build_config, integrate_daily, raise_on_invalid
+from parameter_validator import ParameterValidator
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.05,
+    "gamma": 0.1,
+    "I0": 1,
+    "R0": 0,
+    "days": 100,
+    "dt": 1.0,
+}
+
+
+class SIRModel(EpidemicModel):
+    """SIR model; ``R0`` in the config is the initial recovered count."""
+
+    def __init__(self, config=None):
+        """Create the model, validating every parameter.
+
+        Raises
+        ------
+        ValueError
+            If any parameter is invalid; the message lists every problem.
+        """
+        cfg = build_config(DEFAULT_CONFIG, config, ("S0", ["I0", "R0"]))
+        validator = ParameterValidator()
+        validator.validate_sir(cfg)
+        raise_on_invalid(validator)
+
+        super().__init__("SIR", cfg["days"], cfg["dt"])
+        self.N = cfg["N"]
+        self.beta = float(cfg["beta"])
+        self.gamma = float(cfg["gamma"])
+        self.S0 = cfg["S0"]
+        self.I0 = cfg["I0"]
+        self.R0 = cfg["R0"]
+        self.basic_reproduction_number = self.compute_basic_reproduction_number(
+            self.beta, self.gamma
+        )
+        self.result = None
+
+    @staticmethod
+    def compute_basic_reproduction_number(beta, gamma):
+        """Compute R0 = beta / gamma without dividing by zero.
+
+        Returns ``inf`` when gamma == 0 and beta > 0, and 0.0 when both are zero.
+        """
+        if gamma == 0:
+            return math.inf if beta > 0 else 0.0
+        return beta / gamma
+
+    def _rhs(self):
+        """Return the right-hand side function of the SIR equations."""
+        population = float(self.N)
+        beta = self.beta
+        gamma = self.gamma
+
+        def rhs(_t, y):
+            s_val, i_val, _r_val = y
+            new_infections = beta * s_val * i_val / population
+            recoveries = gamma * i_val
+            return [-new_infections, new_infections - recoveries, recoveries]
+
+        return rhs
+
+    def run_simulation(self):
+        """Integrate the model.
+
+        Returns
+        -------
+        dict
+            ``"S"``, ``"I"``, ``"R"``: numpy arrays with one value per day.
+        """
+        trajectory = integrate_daily(
+            self._rhs(), [self.S0, self.I0, self.R0], self.simulation_days, self.time_step_days
+        )
+        self.result = {
+            "S": trajectory[:, 0],
+            "I": trajectory[:, 1],
+            "R": trajectory[:, 2],
+        }
+        return self.result

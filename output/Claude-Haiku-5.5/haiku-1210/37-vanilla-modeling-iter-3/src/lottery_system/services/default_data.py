@@ -1,0 +1,27 @@
+"""Built-in default team building participant list."""
+
+DEFAULT_PARTICIPANTS = [
+    ("Zhang San", "Technology Department"),
+    ("Li Si", "Technology Department"),
+    ("Wang Wu", "Technology Department"),
+    ("Zhao Liu", "Technology Department"),
+    ("Sun Qi", "Product Department"),
+    ("Zhou Ba", "Product Department"),
+    ("Li Bin", "Product Department"),
+    ("Wu Jiu", "Product Department"),
+    ("Zheng Shi", "Marketing Department"),
+    ("Chen Qixian", "Marketing Department"),
+    ("Feng Yi", "Marketing Department"),
+    ("Chu Er", "Marketing Department"),
+    ("Jin Duo", "Finance Department"),
+    ("Wei San", "Finance Department"),
+    ("Shen Si", "Finance Department"),
+    ("Han Wu", "Human Resources Department"),
+    ("Yang Liu", "Human Resources Department"),
+    ("Zhu Qi", "Human Resources Department"),
+    ("Ma Jiaqi", "Cheng Ru Group"),
+    ("Zhou Yan", "Cheng Ru Group"),
+    ("Wu Hao", "Cheng Ru Group"),
+    ("Sun Lei", "Cheng Ru Group"),
+    ("Xu Ming", "Cheng Ru Group"),
+]

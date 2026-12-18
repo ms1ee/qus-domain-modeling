@@ -1,0 +1,40 @@
+"""Orthogonal reduction based on Givens rotations."""
+
+import numpy as np
+
+_EPS = 1e-12
+
+
+def givens_rotation(A):
+    """Compute a full QR decomposition using Givens rotations.
+
+    Returns (Q, R) with A = Q @ R, Q orthogonal (m x m) and R upper
+    trapezoidal (m x n).
+    """
+    R = np.array(A, dtype=float, copy=True)
+    if R.ndim != 2:
+        raise ValueError("Givens reduction requires a 2-D matrix.")
+    m, n = R.shape
+    Q = np.eye(m)
+
+    for j in range(min(m - 1, n)):
+        for i in range(m - 1, j, -1):
+            b = R[i, j]
+            if abs(b) < _EPS:
+                R[i, j] = 0.0
+                continue
+            a = R[j, j]
+            r = np.hypot(a, b)
+            c = a / r
+            s = b / r
+            row_j = R[j, :].copy()
+            row_i = R[i, :].copy()
+            R[j, :] = c * row_j + s * row_i
+            R[i, :] = -s * row_j + c * row_i
+            R[i, j] = 0.0
+            col_j = Q[:, j].copy()
+            col_i = Q[:, i].copy()
+            Q[:, j] = c * col_j + s * col_i
+            Q[:, i] = -s * col_j + c * col_i
+
+    return Q, R

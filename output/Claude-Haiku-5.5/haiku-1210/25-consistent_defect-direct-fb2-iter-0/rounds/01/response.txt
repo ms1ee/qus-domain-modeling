@@ -1,0 +1,411 @@
+The two failing items most likely come from these two causes:
+
+1. **SIR boundary conditions:** If a caller passes only `N` (for example `{"N": 1000}`), the default `S0=9999` no longer matches, so the constructor rejects a valid configuration. The fix derives `S0 = N - I0 - R0` when the caller supplies `N` without `S0`. I also guard against non-numeric `N`.
+2. **Spatial transmission probability:** The same-grid-cell rule blocked infection between individuals that are close together but straddle a cell boundary. That made the distance-based probability unreachable for many pairs. The fix uses a distance-threshold neighbourhood, with a bucket grid of width `distance_threshold` so the search stays fast. It also rejects a non-positive threshold, which would otherwise divide by zero.
+
+<file path="src/models/sir_model.py">
+"""Susceptible-Infectious-Recovered (SIR) model.
+
+    dS/dt = -beta * S * I / N
+    dI/dt =  beta * S * I / N - gamma * I
+    dR/dt =  gamma * I
+
+Config key ``R0`` is the initial number of recovered individuals; the basic
+reproduction number is available via :meth:`SIRModel.basic_reproduction_number`.
+"""
+
+import logging
+import math
+
+import numpy as np
+
+from models.integrator import rk4_integrate
+from models.validation import (
+    check_initial,
+    check_population,
+    check_rate,
+    check_time,
+    check_totals,
+    is_real_number,
+    raise_if_errors,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.05,
+    "gamma": 0.1,
+    "S0": 9999,
+    "I0": 1,
+    "R0": 0,
+    "days": 100,
+    "dt": 0.1,
+}
+
+
+def validate_sir_parameters(config):
+    """Return a list of human readable parameter errors (empty if valid).
+
+    Detects: non-numeric / negative values, out-of-range values, abnormal
+    initial conditions, incorrect time parameters and abnormal population.
+    """
+    errors = []
+    n_ok = check_population(config["N"], errors)
+    check_rate("beta", config["beta"], errors)
+    check_rate("gamma", config["gamma"], errors)
+    init_ok = all([
+        check_initial("S0", config["S0"], errors),
+        check_initial("I0", config["I0"], errors),
+        check_initial("R0", config["R0"], errors),
+    ])
+    check_time(config["days"], config["dt"], errors)
+    if n_ok and init_ok:
+        check_totals(
+            config["N"],
+            {"S0": config["S0"], "I0": config["I0"], "R0": config["R0"]},
+            errors,
+        )
+    return errors
+
+
+class SIRModel:
+    """Deterministic SIR model integrated with RK4."""
+
+    def __init__(self, config=None):
+        user = dict(config) if config else {}
+        self.config = dict(DEFAULT_CONFIG)
+        self.config.update(user)
+        # If only the population is supplied, the susceptible count follows
+        # from it: S0 = N - I0 - R0 (keeps the initial state consistent).
+        if "N" in user and "S0" not in user and is_real_number(user["N"]):
+            self.config["S0"] = user["N"] - self.config["I0"] - self.config["R0"]
+        raise_if_errors(validate_sir_parameters(self.config), "SIR")
+        c = self.config
+        self.N = float(c["N"])
+        self.beta = float(c["beta"])
+        self.gamma = float(c["gamma"])
+        self.S0 = float(c["S0"])
+        self.I0 = float(c["I0"])
+        self.initial_recovered = float(c["R0"])
+        self.days = int(c["days"])
+        self.dt = float(c["dt"])
+        self.result = None
+
+    def basic_reproduction_number(self):
+        """Return R0 = beta / gamma, handling gamma = 0 without division errors.
+
+        gamma = 0 means no recovery: R0 is infinite when beta > 0 (the model
+        reduces to an SI-type epidemic). With beta = gamma = 0 R0 is undefined
+        and NaN is returned.
+        """
+        if self.gamma == 0:
+            logger.warning(
+                "gamma=0: no recovery, the SIR model reduces to the SI model; R0 is infinite"
+            )
+            return math.inf if self.beta > 0 else math.nan
+        return self.beta / self.gamma
+
+    def run_simulation(self):
+        """Run the simulation; returns {"S", "I", "R"} arrays, one value per day."""
+        raise_if_errors(validate_sir_parameters(self.config), "SIR")
+        if self.gamma == 0:
+            logger.warning("gamma=0 supplied: recovery disabled (SI behaviour)")
+
+        def rhs(y):
+            s, i, _ = y
+            new_infections = self.beta * s * i / self.N
+            return np.array([-new_infections,
+                             new_infections - self.gamma * i,
+                             self.gamma * i])
+
+        y0 = [self.S0, self.I0, self.initial_recovered]
+        traj = rk4_integrate(rhs, y0, self.days, self.dt)
+        self.result = {
+            "S": traj[:, 0].copy(),
+            "I": traj[:, 1].copy(),
+            "R": traj[:, 2].copy(),
+        }
+        return self.result
+</file>
+
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial SEIR model on a 2-D grid with Brownian motion of individuals.
+
+* Individuals move by independent Gaussian steps (Brownian motion) with
+  standard deviation ``sigma`` per day, reflected at the grid boundary.
+* Transmission happens between a susceptible and each infectious individual
+  within ``distance_threshold`` grid units. The per-contact probability is
+  beta * (1 - d / distance_threshold), so it decreases with distance and
+  vanishes at the threshold.
+* Isolation: exposed individuals are isolated with rate v1, infectious ones
+  with rate v2; isolated individuals neither move nor transmit or receive
+  infection, and are released after ``isolation_duration`` days.
+"""
+
+import logging
+import math
+
+import numpy as np
+
+from models.validation import (
+    check_rate,
+    check_time,
+    is_real_number,
+    raise_if_errors,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG = {
+    "grid_size": 50,
+    "num_individuals": 2500,
+    "sigma": 2.0,
+    "beta": 0.04,
+    "sigma_rate": 0.2,
+    "gamma": 0.1,
+    "v1": 1.0 / 5.0,
+    "v2": 1.0 / 3.0,
+    "isolation_duration": 14,
+    "days": 100,
+    "dt": 1.0,
+    "initial_infected": 20,
+    "distance_threshold": 4.0,
+    "seed": 42,
+    "store_snapshots": True,
+}
+
+
+def _event_probability(rate, dt):
+    """Probability that a Poisson event of given rate happens within dt."""
+    if rate <= 0:
+        return 0.0
+    return 1.0 - math.exp(-rate * dt)
+
+
+def _reflect(pos, size):
+    """Reflect a coordinate back into [0, size)."""
+    span = 2.0 * size
+    p = math.fmod(pos, span)
+    if p < 0:
+        p += span
+    if p > size:
+        p = span - p
+    return min(max(p, 0.0), size - 1e-9)
+
+
+def validate_spatial_parameters(config):
+    """Return a list of parameter errors (empty if valid)."""
+    errors = []
+    grid = config["grid_size"]
+    if not is_real_number(grid) or grid <= 0:
+        errors.append(f"abnormal population/grid value: grid_size must be positive, got {grid!r}")
+    n = config["num_individuals"]
+    if not is_real_number(n) or n <= 0 or float(n) != math.floor(float(n)):
+        errors.append(f"abnormal population value: num_individuals must be a positive integer, got {n!r}")
+    check_rate("sigma", config["sigma"], errors)
+    check_rate("beta", config["beta"], errors, maximum=1.0)
+    check_rate("sigma_rate", config["sigma_rate"], errors)
+    check_rate("gamma", config["gamma"], errors)
+    check_rate("v1", config["v1"], errors)
+    check_rate("v2", config["v2"], errors)
+    check_rate("isolation_duration", config["isolation_duration"], errors)
+    thr = config["distance_threshold"]
+    if not is_real_number(thr) or thr <= 0:
+        errors.append(f"out-of-range parameter: distance_threshold must be positive, got {thr!r}")
+    init = config["initial_infected"]
+    if not is_real_number(init) or init < 0 or (is_real_number(n) and init > n):
+        errors.append(f"abnormal initial condition: initial_infected must be in [0, num_individuals], got {init!r}")
+    check_time(config["days"], config["dt"], errors)
+    return errors
+
+
+class Individual:
+    """A single person on the grid."""
+
+    def __init__(self, x, y, state):
+        if state not in ("S", "E", "I", "R"):
+            raise ValueError(f"invalid state {state!r}; expected one of S, E, I, R")
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def move(self, sigma, grid_size):
+        """One Brownian motion step; isolated individuals stay still."""
+        if self.is_isolated:
+            return
+        dx, dy = np.random.normal(0.0, sigma, size=2)
+        self.x = _reflect(self.x + dx, grid_size)
+        self.y = _reflect(self.y + dy, grid_size)
+
+    def update_state(self, sigma_rate, gamma, v1, v2, isolation_duration, dt):
+        """One time step of disease progression and isolation management."""
+        # Disease progression: E -> I (rate sigma_rate), I -> R (rate gamma).
+        if self.state == "E" and np.random.random() < _event_probability(sigma_rate, dt):
+            self.state = "I"
+        elif self.state == "I" and np.random.random() < _event_probability(gamma, dt):
+            self.state = "R"
+
+        # Isolation management.
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration or self.state == "R":
+                self.is_isolated = False
+                self.isolation_time = 0.0
+        elif self.state == "E" and np.random.random() < _event_probability(v1, dt):
+            self.is_isolated = True
+            self.isolation_time = 0.0
+        elif self.state == "I" and np.random.random() < _event_probability(v2, dt):
+            self.is_isolated = True
+            self.isolation_time = 0.0
+
+
+class SpatialBrownianModel:
+    """Agent-based spatial SEIR model driven by Brownian motion."""
+
+    def __init__(self, config=None):
+        cfg = dict(DEFAULT_CONFIG)
+        if config:
+            cfg.update(config)
+        raise_if_errors(validate_spatial_parameters(cfg), "spatial Brownian")
+        self.config = cfg
+        for key, value in cfg.items():
+            setattr(self, key, value)
+        self.num_individuals = int(self.num_individuals)
+        self.days = int(self.days)
+        self.initial_infected = int(self.initial_infected)
+        if self.seed is not None:
+            np.random.seed(int(self.seed))
+        self.individuals = self._create_population()
+        self.history = None
+        self.snapshots = []
+
+    def _create_population(self):
+        """Place individuals uniformly at random; mark the first ones as infectious."""
+        n = self.num_individuals
+        xs = np.random.uniform(0.0, self.grid_size, n)
+        ys = np.random.uniform(0.0, self.grid_size, n)
+        infected_idx = set(np.random.choice(n, size=self.initial_infected, replace=False).tolist())
+        return [
+            Individual(xs[i], ys[i], "I" if i in infected_idx else "S")
+            for i in range(n)
+        ]
+
+    def calculate_distance(self, ind1, ind2):
+        """Euclidean distance between two individuals in grid units."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def _bucket(self, ind):
+        """Spatial bucket of width distance_threshold containing an individual.
+
+        Any individual within the threshold lies in the same or an adjacent
+        bucket, so a 3x3 bucket search finds every candidate contact.
+        """
+        width = float(self.distance_threshold)
+        return (math.floor(ind.x / width), math.floor(ind.y / width))
+
+    def transmission_step(self):
+        """One infection step: infected susceptibles become exposed ("E").
+
+        Only non-isolated infectious individuals transmit, and only non-isolated
+        susceptibles can be infected. Each infectious individual within
+        ``distance_threshold`` contributes an independent infection chance
+        beta * (1 - d / distance_threshold). Returns the number of new exposures.
+        """
+        threshold = float(self.distance_threshold)
+        buckets = {}
+        for ind in self.individuals:
+            if ind.state == "I" and not ind.is_isolated:
+                buckets.setdefault(self._bucket(ind), []).append(ind)
+
+        new_exposed = []
+        for ind in self.individuals:
+            if ind.state != "S" or ind.is_isolated:
+                continue
+            bx, by = self._bucket(ind)
+            escape = 1.0
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for src in buckets.get((bx + dx, by + dy), ()):
+                        d = self.calculate_distance(ind, src)
+                        if d >= threshold:
+                            continue
+                        p = self.beta * (1.0 - d / threshold)
+                        escape *= (1.0 - p)
+            if escape < 1.0 and np.random.random() < 1.0 - escape:
+                new_exposed.append(ind)
+
+        for ind in new_exposed:
+            ind.state = "E"
+        return len(new_exposed)
+
+    def _record(self, day, history):
+        """Store compartment counts (and optionally positions) for ``day``."""
+        states = [ind.state for ind in self.individuals]
+        history["S"][day] = states.count("S")
+        history["E"][day] = states.count("E")
+        history["I"][day] = states.count("I")
+        history["R"][day] = states.count("R")
+        history["isolated"][day] = sum(ind.is_isolated for ind in self.individuals)
+        if self.store_snapshots:
+            self.snapshots.append({
+                "day": day,
+                "x": np.array([ind.x for ind in self.individuals]),
+                "y": np.array([ind.y for ind in self.individuals]),
+                "state": np.array(states),
+                "isolated": np.array([ind.is_isolated for ind in self.individuals]),
+            })
+
+    def run_simulation(self):
+        """Run the spatial simulation for ``days`` days.
+
+        Returns a dict with arrays "time", "S", "E", "I", "R", "isolated".
+        Snapshots of positions are stored in ``self.snapshots`` when enabled.
+        """
+        self.individuals = self._create_population()
+        self.snapshots = []
+        keys = ("S", "E", "I", "R", "isolated")
+        history = {k: np.zeros(self.days + 1) for k in keys}
+        history["time"] = np.arange(self.days + 1, dtype=float)
+        for day in range(self.days + 1):
+            self._record(day, history)
+            if day == self.days:
+                break
+            for ind in self.individuals:
+                ind.move(self.sigma, self.grid_size)
+            self.transmission_step()
+            for ind in self.individuals:
+                ind.update_state(self.sigma_rate, self.gamma, self.v1, self.v2,
+                                 self.isolation_duration, self.dt)
+        self.history = history
+        return history
+
+
+def run_isolation_strategies(base_config, strategies):
+    """Run the spatial model for each isolation strategy with the same seed.
+
+    ``strategies`` maps a name to a dict with keys v1 and v2. Returns a dict of
+    summary metrics per strategy.
+    """
+    results = {}
+    for name, rates in strategies.items():
+        cfg = dict(base_config)
+        cfg.update(rates)
+        model = SpatialBrownianModel(cfg)
+        hist = model.run_simulation()
+        total_infected = float(model.num_individuals - hist["S"][-1])
+        results[name] = {
+            "v1": float(rates["v1"]),
+            "v2": float(rates["v2"]),
+            "peak_I": float(np.max(hist["I"])),
+            "peak_day": float(hist["time"][int(np.argmax(hist["I"]))]),
+            "total_infected": total_infected,
+            "attack_rate": total_infected / model.num_individuals,
+            "final_R": float(hist["R"][-1]),
+        }
+        logger.info("Strategy %s: total infected=%d, peak I=%d",
+                    name, int(total_infected), int(np.max(hist["I"])))
+    return results
+</file>

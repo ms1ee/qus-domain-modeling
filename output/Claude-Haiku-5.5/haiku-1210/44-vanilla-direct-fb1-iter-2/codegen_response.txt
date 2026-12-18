@@ -1,0 +1,1226 @@
+I've written the program as flat modules under `src/`, with `src/main.py` as the entry point. I haven't executed it, so the first run may surface small issues.
+
+Some PRD points needed interpretation:
+
+- **Fare rounding:** distances are rounded up to whole kilometres, then the left-closed tiers are applied. This is the literal reading of "ceiling rounding", so 5.5 km is charged the 6 km fare (4 yuan) and 5.999 km also becomes 4 yuan.
+- **Composite and preference weights:** the composite mode charges about 3333 m per transfer (roughly 5 minutes at 1.5 min/km). A preferred-line setting adds a 500 m penalty to edges on other lines. Both values are configurable on `PathfindingConfig`.
+- **Output file:** `--output_file` is overwritten with the most recent query result each time.
+
+<file path="src/main.py">
+"""Entry point for the Beijing Subway fare calculation CLI.
+
+Run with:  python src/main.py [options]
+"""
+import os
+import sys
+
+# Make sibling modules importable regardless of the current working directory.
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from cli import main  # noqa: E402
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+</file>
+
+<file path="src/data_loader.py">
+"""Loading of the Beijing Subway network dataset (subway_data.json)."""
+import json
+import os
+
+# Absolute path of the dataset, valid no matter which directory the program is started from.
+DATA_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "subway_data.json")
+
+
+def load_subway_data(path=DATA_FILE_PATH):
+    """Load the subway dataset and return its JSON content as a dict.
+
+    Expected layout:
+        {"stations": [{"name": str, "lines": [str]}],
+         "connections": [{"source": str, "dest": str, "distance": int, "line": str}]}
+
+    Raises OSError if the file cannot be read and ValueError if the JSON is invalid
+    or does not describe a JSON object.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"subway data file '{path}' must contain a JSON object")
+    return data
+</file>
+
+<file path="src/models.py">
+"""Core graph data structures: the weighted undirected Edge and the Graph container.
+
+Station numbers are assigned by the caller (see network.SubwayNetwork); Graph only
+manages vertices, edges and the per-station line information keyed by station name.
+"""
+
+
+class Edge:
+    """A weighted, undirected connection between two stations.
+
+    source and dest are station numbers. ``distance`` (meters) is the edge weight,
+    and ``line`` is the subway line operating this segment.
+    """
+
+    __slots__ = ("source", "dest", "distance", "line")
+
+    def __init__(self, source, dest, distance, line):
+        self.source = source
+        self.dest = dest
+        self.distance = distance
+        self.line = line
+
+    @property
+    def weight(self):
+        """Edge weight used by path algorithms (equal to the distance in meters)."""
+        return self.distance
+
+    def other(self, vertex):
+        """Return the endpoint opposite to ``vertex``."""
+        if vertex == self.source:
+            return self.dest
+        if vertex == self.dest:
+            return self.source
+        raise ValueError(f"vertex {vertex!r} is not an endpoint of this edge")
+
+    def __repr__(self):
+        return f"Edge({self.source!r}, {self.dest!r}, {self.distance!r}, {self.line!r})"
+
+
+class Graph:
+    """Weighted undirected graph stored as adjacency lists.
+
+    Attributes:
+        station_lines: dict mapping station name -> list of line names.
+    """
+
+    def __init__(self):
+        self._adjacency = {}      # station number -> list[Edge]
+        self.station_lines = {}   # station name -> list[str]
+
+    # ----- vertices -------------------------------------------------------
+    def add_vertex(self, vertex):
+        """Add a vertex if it does not exist yet."""
+        self._adjacency.setdefault(vertex, [])
+
+    def has_vertex(self, vertex):
+        """Return True if the vertex exists in the graph."""
+        return vertex in self._adjacency
+
+    def vertices(self):
+        """Return a list of all vertices."""
+        return list(self._adjacency.keys())
+
+    def adj(self, vertex):
+        """Return the list of edges incident to ``vertex`` (empty if unknown)."""
+        return self._adjacency.get(vertex, [])
+
+    # ----- edges ----------------------------------------------------------
+    def add_edge(self, edge):
+        """Add an undirected edge; it is registered in both endpoints' adjacency lists."""
+        if edge.source == edge.dest:
+            raise ValueError("self-loops are not supported")
+        self.add_vertex(edge.source)
+        self.add_vertex(edge.dest)
+        self._adjacency[edge.source].append(edge)
+        self._adjacency[edge.dest].append(edge)
+
+    def remove_edge(self, edge):
+        """Remove an edge from both endpoints' adjacency lists."""
+        self._adjacency[edge.source].remove(edge)
+        self._adjacency[edge.dest].remove(edge)
+
+    def edges(self):
+        """Return every edge exactly once."""
+        result = []
+        for vertex, incident in self._adjacency.items():
+            for edge in incident:
+                if edge.source == vertex:
+                    result.append(edge)
+        return result
+
+    def find_edge(self, u, v, line=None):
+        """Return an edge between u and v (optionally on a given line), or None."""
+        for edge in self.adj(u):
+            if edge.other(u) == v and (line is None or edge.line == line):
+                return edge
+        return None
+
+    # ----- station line information ---------------------------------------
+    def set_station_lines(self, station_name, lines):
+        """Set the (de-duplicated, order-preserving) line list of a station."""
+        unique = []
+        for line in lines:
+            if line not in unique:
+                unique.append(line)
+        self.station_lines[station_name] = unique
+
+    def get_station_lines(self, station_name):
+        """Return a copy of the line list of a station (empty if unknown)."""
+        return list(self.station_lines.get(station_name, []))
+
+    # ----- statistics -------------------------------------------------------
+    @property
+    def vertex_count(self):
+        return len(self._adjacency)
+
+    @property
+    def edge_count(self):
+        return len(self.edges())
+</file>
+
+<file path="src/network.py">
+"""Subway network model: builds the Graph from the dataset and manages updates.
+
+The network is the "caller" that assigns station numbers. It also keeps the
+mapping between official station names and numbers, and offers name
+standardization and data update operations.
+"""
+from models import Edge, Graph
+
+
+class SubwayNetwork:
+    """Weighted undirected model of the Beijing Subway network.
+
+    Attributes:
+        graph: models.Graph instance.
+        station_to_number: dict station name -> station number.
+        number_to_station: dict station number -> station name.
+        unlisted_stations: set of names referenced by connections but missing from the station list.
+        build_issues: list of human-readable problems found while loading the data.
+    """
+
+    def __init__(self, data):
+        self.graph = Graph()
+        self.station_to_number = {}
+        self.number_to_station = {}
+        self.unlisted_stations = set()
+        self.build_issues = []
+        self._next_number = 0
+        self._build(data)
+
+    # ------------------------------------------------------------------
+    # Construction
+    # ------------------------------------------------------------------
+    def _build(self, data):
+        for record in data.get("stations", []):
+            if not isinstance(record, dict):
+                self.build_issues.append(f"invalid station record: {record!r}")
+                continue
+            name = self._clean_name(record.get("name"))
+            if name is None:
+                self.build_issues.append(f"station record without a valid name: {record!r}")
+                continue
+            self._ensure_station(name, self._as_line_list(record.get("lines", [])))
+
+        for record in data.get("connections", []):
+            self._load_connection(record)
+
+    def _load_connection(self, record):
+        if not isinstance(record, dict):
+            self.build_issues.append(f"invalid connection record: {record!r}")
+            return
+        src = self._clean_name(record.get("source"))
+        dst = self._clean_name(record.get("dest"))
+        line = self._clean_name(record.get("line"))
+        distance = record.get("distance")
+        if src is None or dst is None or line is None:
+            self.build_issues.append(f"connection with missing source/dest/line: {record!r}")
+            return
+        if (not isinstance(distance, (int, float)) or isinstance(distance, bool)
+                or distance <= 0):
+            self.build_issues.append(
+                f"connection {src} - {dst} on {line} has invalid distance {distance!r}")
+            return
+        if src == dst:
+            self.build_issues.append(f"connection from '{src}' to itself is ignored")
+            return
+        for name in (src, dst):
+            if name not in self.station_to_number:
+                self.unlisted_stations.add(name)
+        u = self._ensure_station(src, [line])
+        v = self._ensure_station(dst, [line])
+        existing = self.graph.find_edge(u, v, line)
+        if existing is not None:
+            if existing.distance != int(round(distance)):
+                self.build_issues.append(
+                    f"conflicting distances for {src} - {dst} on {line}: "
+                    f"{existing.distance} vs {distance}")
+            return
+        self.graph.add_edge(Edge(u, v, int(round(distance)), line))
+
+    def _ensure_station(self, name, lines=()):
+        """Return the number of a station, creating it if necessary, and merge its lines."""
+        number = self.station_to_number.get(name)
+        if number is None:
+            number = self._next_number
+            self._next_number += 1
+            self.station_to_number[name] = number
+            self.number_to_station[number] = name
+            self.graph.add_vertex(number)
+            self.graph.set_station_lines(name, [])
+        self._merge_lines(name, lines)
+        return number
+
+    def _merge_lines(self, name, lines):
+        existing = self.graph.get_station_lines(name)
+        for line in lines:
+            if line not in existing:
+                existing.append(line)
+        self.graph.set_station_lines(name, existing)
+
+    @staticmethod
+    def _clean_name(value):
+        """Normalize whitespace; return None for non-strings or empty strings."""
+        if not isinstance(value, str):
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned or None
+
+    def _as_line_list(self, value):
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        result = []
+        for item in value:
+            cleaned = self._clean_name(item)
+            if cleaned is not None:
+                result.append(cleaned)
+        return result
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+    def has_station(self, name):
+        """Return True if the exact station name exists."""
+        return name in self.station_to_number
+
+    def standardize_name(self, name):
+        """Return the official station name matching ``name``, or None.
+
+        Matching ignores surrounding/extra whitespace and letter case.
+        """
+        cleaned = self._clean_name(name)
+        if cleaned is None:
+            return None
+        if cleaned in self.station_to_number:
+            return cleaned
+        key = cleaned.casefold()
+        matches = [n for n in self.station_to_number if n.casefold() == key]
+        return matches[0] if len(matches) == 1 else None
+
+    def number_of(self, name):
+        """Return the station number for an official station name (KeyError if unknown)."""
+        return self.station_to_number[name]
+
+    def name_of(self, number):
+        """Return the official station name for a station number."""
+        return self.number_to_station[number]
+
+    def lines_of(self, name):
+        """Return the list of lines serving a station."""
+        return self.graph.get_station_lines(name)
+
+    def transfer_stations(self):
+        """Return sorted names of stations served by more than one line."""
+        return sorted(name for name in self.station_to_number if len(self.lines_of(name)) > 1)
+
+    def line_names(self):
+        """Return sorted names of all lines in the network."""
+        names = set()
+        for lines in self.graph.station_lines.values():
+            names.update(lines)
+        for edge in self.graph.edges():
+            names.add(edge.line)
+        return sorted(names)
+
+    def line_matches(self, line):
+        """Return the official line name matching ``line`` (case/space-insensitive), or None."""
+        key = "".join(str(line).split()).casefold()
+        for official in self.line_names():
+            if "".join(official.split()).casefold() == key:
+                return official
+        return None
+
+    def stations_on_line(self, line):
+        """Return sorted names of stations that have at least one segment on ``line``."""
+        numbers = set()
+        for edge in self.graph.edges():
+            if edge.line == line:
+                numbers.add(edge.source)
+                numbers.add(edge.dest)
+        return sorted(self.name_of(n) for n in numbers)
+
+    # ------------------------------------------------------------------
+    # Data updates
+    # ------------------------------------------------------------------
+    def add_station(self, name, lines=()):
+        """Add a new station. Raises ValueError if it already exists."""
+        cleaned = self._clean_name(name)
+        if cleaned is None:
+            raise ValueError("station name must be a non-empty string")
+        if cleaned in self.station_to_number:
+            raise ValueError(f"station '{cleaned}' already exists")
+        return self._ensure_station(cleaned, self._as_line_list(list(lines)))
+
+    def add_line(self, line_name, stations, distances):
+        """Add a new line with its ordered stations and consecutive distances (meters).
+
+        Missing stations are created. Raises ValueError for invalid input or if the
+        line already exists.
+        """
+        line = self._clean_name(line_name)
+        if line is None:
+            raise ValueError("line name must be a non-empty string")
+        if self.line_matches(line) is not None:
+            raise ValueError(f"line '{line}' already exists")
+        names = [self._clean_name(s) for s in stations]
+        if len(names) < 2 or any(n is None for n in names):
+            raise ValueError("a line needs at least two valid station names")
+        if len(set(names)) != len(names):
+            raise ValueError("a line cannot visit the same station twice")
+        if len(distances) != len(names) - 1:
+            raise ValueError("distances must contain one value per consecutive station pair")
+        for d in distances:
+            if isinstance(d, bool) or not isinstance(d, (int, float)) or d <= 0:
+                raise ValueError(f"invalid distance {d!r}")
+        for i, (a, b) in enumerate(zip(names, names[1:])):
+            u = self._ensure_station(a, [line])
+            v = self._ensure_station(b, [line])
+            self.graph.add_edge(Edge(u, v, int(round(distances[i])), line))
+
+    def modify_station_lines(self, name, lines):
+        """Replace the line list of an existing station."""
+        if name not in self.station_to_number:
+            raise KeyError(f"station '{name}' does not exist")
+        cleaned = self._as_line_list(list(lines))
+        self.graph.set_station_lines(name, cleaned)
+
+    def rename_station(self, old_name, new_name):
+        """Rename an existing station (exact name match)."""
+        if old_name not in self.station_to_number:
+            raise KeyError(f"station '{old_name}' does not exist")
+        new_clean = self._clean_name(new_name)
+        if new_clean is None:
+            raise ValueError("new station name must be a non-empty string")
+        if new_clean != old_name and new_clean in self.station_to_number:
+            raise ValueError(f"station '{new_clean}' already exists")
+        number = self.station_to_number.pop(old_name)
+        self.station_to_number[new_clean] = number
+        self.number_to_station[number] = new_clean
+        self.graph.station_lines[new_clean] = self.graph.station_lines.pop(old_name)
+
+    def update_distance(self, a, b, distance, line=None):
+        """Update the distance between two stations (optionally only on one line).
+
+        Returns the number of updated segments. Raises ValueError for invalid
+        distances or if no connection exists.
+        """
+        if isinstance(distance, bool) or not isinstance(distance, (int, float)) or distance <= 0:
+            raise ValueError(f"invalid distance {distance!r}")
+        u = self.number_of(a)
+        v = self.number_of(b)
+        count = 0
+        for edge in list(self.graph.adj(u)):
+            if edge.other(u) == v and (line is None or edge.line == line):
+                edge.distance = int(round(distance))
+                count += 1
+        if count == 0:
+            raise ValueError(f"no connection between '{a}' and '{b}'")
+        return count
+</file>
+
+<file path="src/pathfinding.py">
+"""Path calculation: priority queue, path configuration and Dijkstra-based shortest path.
+
+The search runs over states (station, current line, transfers-used). Changing
+lines at a station is a transfer; this is how multi-line interchange stations are
+handled. Three query modes are supported:
+
+- shortest_distance: minimize total distance (meters)
+- least_transfer:    minimize transfers, then distance
+- comprehensive:     minimize distance + transfer_penalty * transfers
+"""
+import heapq
+import itertools
+
+MODE_SHORTEST_DISTANCE = "shortest_distance"
+MODE_LEAST_TRANSFER = "least_transfer"
+MODE_COMPREHENSIVE = "comprehensive"
+MODES = (MODE_SHORTEST_DISTANCE, MODE_LEAST_TRANSFER, MODE_COMPREHENSIVE)
+
+# Roughly 5 minutes expressed in meters at 1.5 minutes per kilometer.
+DEFAULT_TRANSFER_PENALTY_M = 3333.0
+# Extra cost added for riding a non-preferred line when a line preference is set.
+DEFAULT_NON_PREFERRED_PENALTY_M = 500.0
+
+
+class MinPQ:
+    """Min priority queue implemented on top of a binary heap (heapq).
+
+    Items with equal priority are dequeued in insertion order.
+    """
+
+    def __init__(self):
+        self._heap = []
+        self._counter = itertools.count()
+
+    def insert(self, item, priority):
+        heapq.heappush(self._heap, (priority, next(self._counter), item))
+
+    def del_min(self):
+        if not self._heap:
+            raise IndexError("priority queue is empty")
+        return heapq.heappop(self._heap)[2]
+
+    def min(self):
+        if not self._heap:
+            raise IndexError("priority queue is empty")
+        return self._heap[0][2]
+
+    def is_empty(self):
+        return not self._heap
+
+    def size(self):
+        return len(self._heap)
+
+    def __len__(self):
+        return len(self._heap)
+
+
+class PathfindingConfig:
+    """Configuration of a path query.
+
+    Attributes:
+        mode: one of MODES.
+        max_transfers: maximum allowed transfers, or None for no limit.
+        preferred_lines: list of line names; riding other lines is penalized when set.
+        transfer_penalty: composite-mode cost of one transfer (meters equivalent).
+        non_preferred_penalty: cost added per edge on non-preferred lines.
+    """
+
+    def __init__(self, mode=MODE_SHORTEST_DISTANCE, max_transfers=None, preferred_lines=None,
+                 transfer_penalty=DEFAULT_TRANSFER_PENALTY_M,
+                 non_preferred_penalty=DEFAULT_NON_PREFERRED_PENALTY_M):
+        if mode not in MODES:
+            raise ValueError(f"unsupported mode {mode!r}; choose from {', '.join(MODES)}")
+        if max_transfers is not None:
+            if isinstance(max_transfers, bool) or not isinstance(max_transfers, int) \
+                    or max_transfers < 0:
+                raise ValueError("max_transfers must be a non-negative integer or None")
+        self.mode = mode
+        self.max_transfers = max_transfers
+        self.preferred_lines = list(preferred_lines or [])
+        self.transfer_penalty = float(transfer_penalty)
+        self.non_preferred_penalty = float(non_preferred_penalty)
+
+
+class _Label:
+    """Best known information for a search state."""
+
+    __slots__ = ("cost", "adjusted", "distance", "transfers", "prev_state", "edge")
+
+    def __init__(self, cost, adjusted, distance, transfers, prev_state, edge):
+        self.cost = cost            # comparable tuple used by the priority queue
+        self.adjusted = adjusted    # distance plus line-preference penalties
+        self.distance = distance    # true travel distance (meters)
+        self.transfers = transfers  # transfers used so far
+        self.prev_state = prev_state
+        self.edge = edge            # edge used to reach this state
+
+
+class ShortestPath:
+    """Dijkstra's algorithm with a priority queue (O((V+E) log V) per state space).
+
+    Attributes:
+        dist_to: dict station number -> true distance (meters) of the chosen path.
+    """
+
+    def __init__(self, graph, source, config=None):
+        if not graph.has_vertex(source):
+            raise ValueError(f"unknown source station number: {source!r}")
+        self.graph = graph
+        self.source = source
+        self.config = config if config is not None else PathfindingConfig()
+        self.dist_to = {}
+        self._labels = {}       # state -> _Label
+        self._node_best = {}    # station number -> best settled state
+        self._preferred = {p.casefold() for p in self.config.preferred_lines}
+        self._run()
+
+    # ----- cost model -------------------------------------------------------
+    def _line_penalty(self, line):
+        if not self._preferred or line.casefold() in self._preferred:
+            return 0.0
+        return self.config.non_preferred_penalty
+
+    def _cost(self, adjusted, transfers):
+        mode = self.config.mode
+        if mode == MODE_LEAST_TRANSFER:
+            return (transfers, adjusted)
+        if mode == MODE_COMPREHENSIVE:
+            return (adjusted + self.config.transfer_penalty * transfers, adjusted)
+        return (adjusted, transfers)
+
+    # ----- search -----------------------------------------------------------
+    def _run(self):
+        max_transfers = self.config.max_transfers
+        start = (self.source, None, 0)
+        start_cost = self._cost(0.0, 0)
+        self._labels[start] = _Label(start_cost, 0.0, 0.0, 0, None, None)
+
+        pq = MinPQ()
+        pq.insert(start, start_cost)
+        settled = set()
+
+        while not pq.is_empty():
+            state = pq.del_min()
+            if state in settled:
+                continue
+            settled.add(state)
+            label = self._labels[state]
+            node, line, _ = state
+            if node not in self._node_best:
+                # First settled state of a station is its globally cheapest state.
+                self._node_best[node] = state
+
+            for edge in self.graph.adj(node):
+                transfers = label.transfers
+                if line is not None and edge.line != line:
+                    transfers += 1
+                    if max_transfers is not None and transfers > max_transfers:
+                        continue
+                key_transfers = transfers if max_transfers is not None else 0
+                nxt = edge.other(node)
+                new_state = (nxt, edge.line, key_transfers)
+                if new_state in settled:
+                    continue
+                adjusted = label.adjusted + edge.weight + self._line_penalty(edge.line)
+                cost = self._cost(adjusted, transfers)
+                existing = self._labels.get(new_state)
+                if existing is not None and existing.cost <= cost:
+                    continue
+                self._labels[new_state] = _Label(
+                    cost, adjusted, label.distance + edge.weight, transfers, state, edge)
+                pq.insert(new_state, cost)
+
+        for node, state in self._node_best.items():
+            self.dist_to[node] = self._labels[state].distance
+
+    # ----- queries ----------------------------------------------------------
+    def has_path_to(self, target):
+        """Return True if ``target`` is reachable under the current configuration."""
+        return target in self._node_best
+
+    def distance_to(self, target):
+        """Return the distance (meters) of the path to ``target``."""
+        if target not in self._node_best:
+            raise ValueError(f"no path to station number {target!r}")
+        return self.dist_to[target]
+
+    def path_with_edges(self, target):
+        """Return (station numbers, edges) of the path from source to target.
+
+        Returns ([], []) if the target is unreachable.
+        """
+        if target not in self._node_best:
+            return [], []
+        state = self._node_best[target]
+        nodes = []
+        edges = []
+        while state is not None:
+            label = self._labels[state]
+            nodes.append(state[0])
+            if label.edge is not None:
+                edges.append(label.edge)
+            state = label.prev_state
+        nodes.reverse()
+        edges.reverse()
+        return nodes, edges
+
+    def get_transfer_count(self, target):
+        """Return the number of line transfers on the path to ``target``."""
+        if target not in self._node_best:
+            raise ValueError(f"no path to station number {target!r}")
+        return self._labels[self._node_best[target]].transfers
+</file>
+
+<file path="src/fare_calculator.py">
+"""Fare calculation based on the Beijing Subway fare structure.
+
+Fare tiers (distance in whole kilometers after ceiling rounding; intervals are
+left-closed, so a boundary value is charged at the next higher tier):
+
+    [0, 6)   km -> 3 yuan
+    [6, 12)  km -> 4 yuan
+    [12, 22) km -> 5 yuan
+    [22, 32) km -> 6 yuan
+    >= 32    km -> 7 yuan, plus 1 yuan for every additional 20 km
+                   (32-52: 7, 52-72: 8, ...)
+"""
+import math
+
+# (lower bound in km, fare in yuan) for the basic and progressive tiers.
+FARE_TIERS = (
+    (0, 3),
+    (6, 4),
+    (12, 5),
+    (22, 6),
+)
+EXTENDED_START_KM = 32
+EXTENDED_BASE_FARE = 7
+EXTENDED_STEP_KM = 20
+
+# Estimated time model.
+MINUTES_PER_KM = 1.5
+MINUTES_PER_TRANSFER = 5.0
+
+
+def Sum_money(distance):
+    """Return the fare in yuan (int) for a travel distance given in meters.
+
+    Fractional kilometers are rounded up (ceiling) before tier lookup, so
+    6000 m -> 4 yuan, 12000 m -> 5 yuan, 22000 m -> 6 yuan, 32000 m -> 7 yuan.
+    Raises ValueError for negative or non-numeric distances.
+    """
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)):
+        raise ValueError(f"distance must be a number of meters, got {distance!r}")
+    if distance < 0 or math.isnan(distance) or math.isinf(distance):
+        raise ValueError(f"distance must be a finite non-negative number, got {distance!r}")
+
+    km = math.ceil(distance / 1000)
+
+    if km >= EXTENDED_START_KM:
+        return EXTENDED_BASE_FARE + (km - EXTENDED_START_KM) // EXTENDED_STEP_KM
+
+    fare = None
+    for lower, tier_fare in FARE_TIERS:
+        if km >= lower:
+            fare = tier_fare
+    return int(fare)
+
+
+def calculate_estimated_time(distance, transfer_count):
+    """Return the estimated travel time in minutes.
+
+    distance: meters. Uses about 1.5 minutes per kilometer plus about 5 minutes per transfer.
+    """
+    if isinstance(distance, bool) or not isinstance(distance, (int, float)) or distance < 0:
+        raise ValueError(f"distance must be a non-negative number of meters, got {distance!r}")
+    if transfer_count < 0:
+        raise ValueError("transfer_count must be non-negative")
+    return (distance / 1000.0) * MINUTES_PER_KM + transfer_count * MINUTES_PER_TRANSFER
+</file>
+
+<file path="src/route_service.py">
+"""Query service: input parsing, station verification and route computation."""
+from fare_calculator import Sum_money, calculate_estimated_time
+from pathfinding import PathfindingConfig, ShortestPath
+
+
+class QueryError(Exception):
+    """Raised for any user-facing query problem (input, unknown station, no route, fare error)."""
+
+
+class RouteResult:
+    """The complete result of a route query."""
+
+    def __init__(self, start, end, config, station_names, distance_m, fare,
+                 transfer_count, estimated_time_min, segments, transfers, lines):
+        self.start = start
+        self.end = end
+        self.mode = config.mode
+        self.max_transfers = config.max_transfers
+        self.preferred_lines = list(config.preferred_lines)
+        self.station_names = station_names      # ordered station names, start to end
+        self.distance_m = distance_m            # total distance in meters
+        self.fare = fare                        # yuan (int)
+        self.transfer_count = transfer_count
+        self.estimated_time_min = estimated_time_min
+        self.segments = segments                # list of dict: line, stations, distance_m
+        self.transfers = transfers              # list of dict: station, from_line, to_line
+        self.lines = lines                      # ordered unique list of line names used
+
+
+class RouteService:
+    """Parses "Starting Station; Ending Station" queries and computes routes."""
+
+    SEPARATOR = ";"
+    FORMAT_MESSAGE = "Input format incorrect, please use 'Starting Station; Ending Station' format"
+
+    def __init__(self, network):
+        self.network = network
+
+    def resolve_station(self, name, role="Starting"):
+        """Return the official station name for ``name`` or raise QueryError."""
+        official = self.network.standardize_name(name)
+        if official is None:
+            raise QueryError(
+                f"{role} station '{name}' does not exist, please check the station name")
+        return official
+
+    def parse_query(self, text):
+        """Parse 'Starting Station; Ending Station' and return (start, end) official names."""
+        if not isinstance(text, str) or self.SEPARATOR not in text:
+            raise QueryError(self.FORMAT_MESSAGE)
+        parts = text.split(self.SEPARATOR)
+        if len(parts) != 2:
+            raise QueryError(self.FORMAT_MESSAGE)
+        start_raw, end_raw = parts[0].strip(), parts[1].strip()
+        if not start_raw or not end_raw:
+            raise QueryError(self.FORMAT_MESSAGE)
+        start = self.resolve_station(start_raw, "Starting")
+        end = self.resolve_station(end_raw, "Ending")
+        if start == end:
+            raise QueryError("Starting station cannot be the same as the ending station")
+        return start, end
+
+    def find_route(self, start, end, config=None):
+        """Compute the route between two station names and return a RouteResult."""
+        config = config if config is not None else PathfindingConfig()
+        start = self.resolve_station(start, "Starting")
+        end = self.resolve_station(end, "Ending")
+        if start == end:
+            raise QueryError("Starting station cannot be the same as the ending station")
+
+        src = self.network.number_of(start)
+        dst = self.network.number_of(end)
+        try:
+            searcher = ShortestPath(self.network.graph, src, config)
+        except ValueError as exc:
+            raise QueryError(f"Path calculation failed: {exc}") from exc
+
+        if not searcher.has_path_to(dst):
+            raise QueryError(
+                f"No route found from '{start}' to '{end}' under the current settings "
+                f"(max transfers: {config.max_transfers if config.max_transfers is not None else 'unlimited'})")
+
+        nodes, edges = searcher.path_with_edges(dst)
+        distance = sum(edge.distance for edge in edges)
+        station_names = [self.network.name_of(n) for n in nodes]
+
+        segments = self._build_segments(station_names, edges)
+        transfers = self._build_transfers(segments)
+        transfer_count = len(transfers)
+        lines = []
+        for seg in segments:
+            if seg["line"] not in lines:
+                lines.append(seg["line"])
+
+        try:
+            fare = Sum_money(distance)
+            est_time = calculate_estimated_time(distance, transfer_count)
+        except (ValueError, TypeError) as exc:
+            raise QueryError(f"Fare calculation failed: {exc}") from exc
+
+        return RouteResult(
+            start=start,
+            end=end,
+            config=config,
+            station_names=station_names,
+            distance_m=distance,
+            fare=fare,
+            transfer_count=transfer_count,
+            estimated_time_min=est_time,
+            segments=segments,
+            transfers=transfers,
+            lines=lines,
+        )
+
+    @staticmethod
+    def _build_segments(station_names, edges):
+        """Group consecutive edges on the same line into segments."""
+        segments = []
+        if not edges:
+            return segments
+        seg_start = 0
+        for i in range(1, len(edges) + 1):
+            if i == len(edges) or edges[i].line != edges[seg_start].line:
+                seg_edges = edges[seg_start:i]
+                segments.append({
+                    "line": edges[seg_start].line,
+                    "stations": station_names[seg_start:i + 1],
+                    "distance_m": sum(e.distance for e in seg_edges),
+                })
+                seg_start = i
+        return segments
+
+    @staticmethod
+    def _build_transfers(segments):
+        """Derive transfer stations from the boundaries between line segments."""
+        transfers = []
+        for k in range(1, len(segments)):
+            prev_seg = segments[k - 1]
+            transfers.append({
+                "station": prev_seg["stations"][-1],
+                "from_line": prev_seg["line"],
+                "to_line": segments[k]["line"],
+            })
+        return transfers
+</file>
+
+<file path="src/report.py">
+"""Path visualization and export: console text, JSON and summary generation."""
+import json
+
+
+def format_distance(meters):
+    """Format a distance: meters for short distances, kilometers for long ones.
+
+    Both units are shown, e.g. '850 m (0.85 km)' or '12.35 km (12350 m)'.
+    """
+    if meters < 1000:
+        return f"{meters:.0f} m ({meters / 1000:.2f} km)"
+    return f"{meters / 1000:.2f} km ({meters:.0f} m)"
+
+
+def build_summary(result):
+    """Return the key summary figures of a route result as a dict."""
+    return {
+        "total_distance_m": result.distance_m,
+        "total_distance_km": round(result.distance_m / 1000, 2),
+        "fare_yuan": result.fare,
+        "transfer_count": result.transfer_count,
+        "estimated_time_min": round(result.estimated_time_min, 1),
+    }
+
+
+def _mode_description(result):
+    max_t = "unlimited" if result.max_transfers is None else str(result.max_transfers)
+    pref = ", ".join(result.preferred_lines) if result.preferred_lines else "none"
+    return f"{result.mode} (max transfers: {max_t}; line preference: {pref})"
+
+
+def format_text(result):
+    """Return the console-formatted report for a route result."""
+    summary = build_summary(result)
+    out = []
+    out.append("=" * 60)
+    out.append("Beijing Subway Route")
+    out.append("=" * 60)
+    out.append(f"From: {result.start}")
+    out.append(f"To:   {result.end}")
+    out.append(f"Mode: {_mode_description(result)}")
+    out.append("")
+
+    out.append("Line segments:")
+    for index, seg in enumerate(result.segments, 1):
+        stations = seg["stations"]
+        out.append(
+            f"  {index}. [{seg['line']}] {stations[0]} -> {stations[-1]} "
+            f"({len(stations)} stations, {format_distance(seg['distance_m'])})")
+    out.append("")
+
+    out.append("Transfers:")
+    if result.transfers:
+        for index, t in enumerate(result.transfers, 1):
+            out.append(f"  {index}. At {t['station']}: {t['from_line']} -> {t['to_line']}")
+    else:
+        out.append("  No transfers required")
+    out.append(f"Transfer count: {summary['transfer_count']}")
+    out.append(f"Lines involved: {', '.join(result.lines)}")
+    out.append("")
+
+    out.append(f"Complete station sequence ({len(result.station_names)} stations):")
+    out.append("  " + " -> ".join(result.station_names))
+    out.append("")
+
+    out.append("Summary:")
+    out.append(f"  Total distance: {format_distance(result.distance_m)}")
+    out.append(f"  Estimated time: {summary['estimated_time_min']} min")
+    out.append(f"  Fare: {summary['fare_yuan']} yuan")
+    out.append("=" * 60)
+    return "\n".join(out)
+
+
+def to_json_dict(result):
+    """Return a JSON-serializable dict describing a route result."""
+    summary = build_summary(result)
+    return {
+        "query": {
+            "start": result.start,
+            "end": result.end,
+            "mode": result.mode,
+            "max_transfers": result.max_transfers,
+            "line_preference": result.preferred_lines,
+        },
+        "path": list(result.station_names),
+        "distance_m": result.distance_m,
+        "distance_km": summary["total_distance_km"],
+        "fare": result.fare,
+        "estimated_time_min": summary["estimated_time_min"],
+        "transfer_count": result.transfer_count,
+        "transfers": [dict(t) for t in result.transfers],
+        "lines": list(result.lines),
+        "segments": [
+            {"line": s["line"], "stations": list(s["stations"]), "distance_m": s["distance_m"]}
+            for s in result.segments
+        ],
+    }
+
+
+def format_json(result):
+    """Return the JSON report for a route result as a string."""
+    return json.dumps(to_json_dict(result), ensure_ascii=False, indent=2)
+
+
+def format_result(result, fmt="text"):
+    """Format a route result as 'text' or 'json'."""
+    if fmt == "json":
+        return format_json(result)
+    if fmt == "text":
+        return format_text(result)
+    raise ValueError(f"unsupported output format {fmt!r}")
+</file>
+
+<file path="src/data_check.py">
+"""Data integrity checks for the subway network (triggered by --check_data)."""
+from collections import deque
+
+# Main lines that must be represented in the dataset.
+MAIN_LINES = (
+    "Line 1", "Line 2", "Line 4", "Line 5", "Line 6", "Line 8", "Line 10",
+    "Line 13", "Line 14", "Line 15", "Changping Line", "Yizhuang Line",
+    "Fangshan Line", "Airport Line",
+)
+
+# Plausible range for distances between adjacent stations (meters).
+MIN_REASONABLE_DISTANCE_M = 100
+MAX_REASONABLE_DISTANCE_M = 10000
+
+
+class CheckReport:
+    """Collected results of an integrity check."""
+
+    def __init__(self):
+        self.errors = []
+        self.warnings = []
+        self.info = []
+
+    @property
+    def passed(self):
+        return not self.errors
+
+
+def _normalize(text):
+    return "".join(str(text).split()).casefold()
+
+
+def check_network(network):
+    """Run all integrity checks on a SubwayNetwork and return a CheckReport."""
+    report = CheckReport()
+    graph = network.graph
+    edges = graph.edges()
+
+    # 1. Coverage of main lines.
+    present = {_normalize(line) for line in network.line_names()}
+    for line in MAIN_LINES:
+        if _normalize(line) not in present:
+            report.warnings.append(f"main line '{line}' is not represented in the dataset")
+        else:
+            count = len(network.stations_on_line(
+                network.line_matches(line) or line))
+            report.info.append(f"main line '{line}' covers {count} stations")
+    report.info.append(
+        f"dataset contains {len(network.station_to_number)} stations and {len(edges)} connections")
+
+    # 2. Loading problems (invalid or conflicting records) are errors.
+    for issue in network.build_issues:
+        report.errors.append(f"connection data: {issue}")
+    for name in sorted(network.unlisted_stations):
+        report.warnings.append(
+            f"station '{name}' is referenced by connections but missing from the station list")
+
+    # 3. Connection integrity: bidirectional adjacency and line consistency.
+    for edge in edges:
+        for vertex in (edge.source, edge.dest):
+            if not any(e is edge for e in graph.adj(vertex)):
+                report.errors.append(f"edge {edge!r} is missing from adjacency of {vertex}")
+        for vertex in (edge.source, edge.dest):
+            name = network.name_of(vertex)
+            if edge.line not in graph.get_station_lines(name):
+                report.warnings.append(
+                    f"station '{name}' is not listed on line '{edge.line}' of one of its connections")
+
+    isolated = [network.name_of(v) for v in graph.vertices() if not graph.adj(v)]
+    for name in sorted(isolated):
+        report.warnings.append(f"station '{name}' has no connections")
+
+    # Connectivity: count connected components.
+    seen = set()
+    components = 0
+    for vertex in graph.vertices():
+        if vertex in seen:
+            continue
+        components += 1
+        queue = deque([vertex])
+        seen.add(vertex)
+        while queue:
+            current = queue.popleft()
+            for edge in graph.adj(current):
+                nxt = edge.other(current)
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+    if components > 1:
+        report.warnings.append(f"network is split into {components} disconnected components")
+
+    # 4. Distance accuracy.
+    for edge in edges:
+        if not isinstance(edge.distance, int) or edge.distance <= 0:
+            report.errors.append(f"invalid distance {edge.distance!r} on {edge.line}")
+        elif not (MIN_REASONABLE_DISTANCE_M <= edge.distance <= MAX_REASONABLE_DISTANCE_M):
+            report.warnings.append(
+                f"distance {edge.distance} m between {network.name_of(edge.source)} and "
+                f"{network.name_of(edge.dest)} on {edge.line} is outside the expected range")
+
+    return report
+
+
+def run_data_check(network, output=print):
+    """Run the integrity check, print a summary and return True if no errors were found."""
+    report = check_network(network)
+    output("Data integrity check")
+    output("-" * 60)
+    for message in report.info:
+        output(f"[INFO]    {message}")
+    for message in report.warnings:
+        output(f"[WARNING] {message}")
+    for message in report.errors:
+        output(f"[ERROR]   {message}")
+    output("-" * 60)
+    output(f"Result: {'PASSED' if report.passed else 'FAILED'} "
+           f"({len(report.errors)} errors, {len(report.warnings)} warnings)")
+    return report.passed
+</file>
+
+<file path="src/cli.py">
+"""Command-line interface: argument parsing and the continuous query loop."""
+import argparse
+import sys
+
+from data_check import run_data_check
+from data_loader import load_subway_data
+from network import SubwayNetwork
+from pathfinding import MODES, PathfindingConfig
+from report import format_result
+from route_service import QueryError, RouteService
+
+EXIT_WORDS = ("q", "quit", "exit")
+
+
+def _non_negative_int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"invalid integer: {value!r}")
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return number
+
+
+def build_arg_parser():
+    """Create the argument parser for the CLI."""
+    parser = argparse.ArgumentParser(
+        description="Beijing Subway fare calculation system (interactive CLI).")
+    parser.add_argument("--output_file", default=None,
+                        help="write the most recent query result to this file")
+    parser.add_argument("--format", choices=("text", "json"), default="text",
+                        help="output format (default: text)")
+    parser.add_argument("--mode", choices=MODES, default="shortest_distance",
+                        help="path query mode (default: shortest_distance)")
+    parser.add_argument("--max_transfers", type=_non_negative_int, default=None,
+                        help="maximum number of transfers allowed")
+    parser.add_argument("--line_preference", default=None,
+                        help="preferred line, e.g. 'Line 1'")
+    parser.add_argument("--check_data", action="store_true",
+                        help="run the data integrity check and exit")
+    return parser
+
+
+def _write_output_file(path, content):
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.write("\n")
+
+
+def run_interactive(service, config, fmt, output_file=None,
+                    input_func=input, output_func=print):
+    """Continuously read queries until the user quits or input ends."""
+    output_func("Enter a query as 'Starting Station; Ending Station' "
+                "(type 'quit' to exit).")
+    while True:
+        try:
+            text = input_func("> ")
+        except (EOFError, KeyboardInterrupt):
+            output_func("")
+            break
+        text = text.strip()
+        if text.lower() in EXIT_WORDS:
+            break
+        if not text:
+            continue
+
+        try:
+            start, end = service.parse_query(text)
+            result = service.find_route(start, end, config)
+            content = format_result(result, fmt)
+        except QueryError as exc:
+            output_func(f"Error: {exc}")
+            continue
+        except Exception as exc:  # defensive: never let one query crash the session
+            output_func(f"Error: unexpected failure while processing the query: {exc}")
+            continue
+
+        output_func(content)
+        if output_file:
+            try:
+                _write_output_file(output_file, content)
+                output_func(f"Result written to {output_file}")
+            except OSError as exc:
+                output_func(f"Error: could not write output file: {exc}")
+
+
+def main(argv=None):
+    """CLI entry point. Returns a process exit code."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        network = SubwayNetwork(load_subway_data())
+    except (OSError, ValueError) as exc:
+        print(f"Error: failed to load subway data: {exc}", file=sys.stderr)
+        return 1
+
+    if args.check_data:
+        return 0 if run_data_check(network) else 1
+
+    preferred = []
+    if args.line_preference:
+        official = network.line_matches(args.line_preference)
+        if official is None:
+            print(f"Warning: line '{args.line_preference}' is not a known line; "
+                  f"line preference ignored.")
+        else:
+            preferred = [official]
+
+    try:
+        config = PathfindingConfig(
+            mode=args.mode,
+            max_transfers=args.max_transfers,
+            preferred_lines=preferred,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    service = RouteService(network)
+    run_interactive(service, config, args.format, args.output_file)
+    return 0
+</file>

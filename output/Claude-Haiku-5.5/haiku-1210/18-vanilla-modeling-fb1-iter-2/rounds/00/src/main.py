@@ -1,0 +1,8 @@
+"""Entry point: python main.py [--model ALGORITHM] [--input FILE_PATH]"""
+
+import sys
+
+from cli import main
+
+if __name__ == "__main__":
+    sys.exit(main())

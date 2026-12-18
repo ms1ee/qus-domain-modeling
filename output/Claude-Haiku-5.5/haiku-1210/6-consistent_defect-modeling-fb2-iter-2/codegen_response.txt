@@ -1,0 +1,1639 @@
+The program is split into eight modules under `src/`. The interface functions in `data_processor` and `analysis` match the required signatures and return values. I have not executed the code.
+
+Where the PRD is ambiguous, I made these choices:
+- **Row/column transformations:** row-to-column concatenates each key's values into one cell. Column-to-row produces one comma-joined string per row. The connector is inserted between items after the delimiter.
+- **Fill method strings:** `handle_missing_values_fill` accepts `"mean"`, `"median"`, `"mode"`, or `"custom:<number>"`.
+- **Text/date fields in `get_descriptive_stats`:** these return the categorical keys, since the interface defines only two branches.
+- **`.xls` files:** reading them requires `xlrd`, which is not in the allowed package list, so the program reports a Chinese error asking for `.xlsx`.
+
+<file path="src/field_utils.py">
+"""Field-level type inference and metadata helpers shared by the whole program."""
+from __future__ import annotations
+
+import warnings
+from datetime import date, datetime
+
+import pandas as pd
+
+DATA_NUMERICAL = "numerical"
+DATA_TEXT = "text"
+DATA_DATE = "date"
+
+STAT_NUMERICAL = "numerical"
+STAT_CATEGORICAL = "categorical"
+
+CATEGORICAL_MAX_DISTINCT = 10
+_PANDAS_MAJOR = int(pd.__version__.split(".")[0])
+
+
+def _is_date_object(value) -> bool:
+    return isinstance(value, (datetime, date, pd.Timestamp))
+
+
+def parse_dates(series: pd.Series) -> pd.Series:
+    """Parse a series into datetimes; unparseable values become NaT."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if _PANDAS_MAJOR >= 2:
+            return pd.to_datetime(series, errors="coerce", format="mixed")
+        return pd.to_datetime(series, errors="coerce")
+
+
+def infer_data_type(series: pd.Series) -> str:
+    """Return 'numerical', 'text' or 'date' for a column."""
+    if pd.api.types.is_bool_dtype(series):
+        return DATA_TEXT
+    if pd.api.types.is_numeric_dtype(series):
+        return DATA_NUMERICAL
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return DATA_DATE
+    values = series.dropna()
+    if values.empty:
+        return DATA_TEXT
+    if values.map(_is_date_object).all():
+        return DATA_DATE
+    if pd.to_numeric(values, errors="coerce").notna().all():
+        return DATA_NUMERICAL
+    parsed = parse_dates(values.astype(str))
+    if parsed.notna().mean() >= 0.9:
+        return DATA_DATE
+    return DATA_TEXT
+
+
+def to_numeric_series(series: pd.Series) -> pd.Series:
+    """Convert a series to float; non-convertible values become NaN."""
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        return series.astype(float)
+    return pd.to_numeric(series, errors="coerce").astype(float)
+
+
+def is_categorical_field(series: pd.Series) -> bool:
+    """A field is categorical when it is numerical with at most 10 distinct values."""
+    return (infer_data_type(series) == DATA_NUMERICAL
+            and int(series.dropna().nunique()) <= CATEGORICAL_MAX_DISTINCT)
+
+
+def resolve_stat_kind(series: pd.Series) -> str:
+    """Numerical statistics apply to numerical fields with more than 10 distinct values."""
+    if (infer_data_type(series) == DATA_NUMERICAL
+            and int(series.dropna().nunique()) > CATEGORICAL_MAX_DISTINCT):
+        return STAT_NUMERICAL
+    return STAT_CATEGORICAL
+
+
+def describe_field(name: str, series: pd.Series) -> dict:
+    """Build the metadata dictionary of one field."""
+    data_type = infer_data_type(series)
+    distinct = int(series.dropna().nunique())
+    return {
+        "name": name,
+        "dataType": data_type,
+        "missingRatio": round(float(series.isna().mean()), 4),
+        "distinctValueCount": distinct,
+        "isCategorical": data_type == DATA_NUMERICAL and distinct <= CATEGORICAL_MAX_DISTINCT,
+    }
+</file>
+
+<file path="src/analysis.py">
+"""Statistical analysis: outlier detection, descriptive statistics, distributions and correlation."""
+from __future__ import annotations
+
+import pandas as pd
+
+from field_utils import (DATA_NUMERICAL, infer_data_type, resolve_stat_kind,
+                         to_numeric_series)
+
+IQR_MULTIPLIER = 1.5
+BINNING_METHODS = ("equal_width", "equal_frequency")
+CORRELATION_METHODS = ("pearson", "spearman")
+
+
+def check_column(df, column) -> None:
+    """Validate that df is a DataFrame that contains column."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("数据必须是 DataFrame 类型。")
+    if column not in df.columns:
+        raise ValueError(f"字段 '{column}' 不存在。")
+
+
+def numeric_values(df, column) -> pd.Series:
+    """Return the non-null numeric values of a column."""
+    check_column(df, column)
+    values = to_numeric_series(df[column]).dropna()
+    if values.empty:
+        raise ValueError(f"字段 '{column}' 不包含有效的数值数据。")
+    return values
+
+
+def iqr_bounds(values: pd.Series, multiplier: float = IQR_MULTIPLIER):
+    """Return the (lower, upper) IQR fence of a numeric series."""
+    q1 = float(values.quantile(0.25))
+    q3 = float(values.quantile(0.75))
+    iqr = q3 - q1
+    return q1 - multiplier * iqr, q3 + multiplier * iqr
+
+
+def zscore_bounds(values: pd.Series, threshold: float):
+    """Return the (lower, upper) bounds of mean +/- threshold * std."""
+    mean = float(values.mean())
+    std = float(values.std(ddof=1)) if len(values) > 1 else 0.0
+    return mean - threshold * std, mean + threshold * std
+
+
+def _label(value) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def detect_outliers_iqr(df, column) -> pd.DataFrame:
+    """Return the rows whose value falls outside the IQR fences."""
+    values = numeric_values(df, column)
+    lower, upper = iqr_bounds(values)
+    numeric = to_numeric_series(df[column])
+    mask = ((numeric < lower) | (numeric > upper)).fillna(False).astype(bool)
+    return df.loc[mask].copy()
+
+
+def detect_outliers_zscore(df, column, threshold: float) -> pd.DataFrame:
+    """Return the rows whose absolute z-score exceeds the threshold."""
+    if threshold is None or threshold <= 0:
+        raise ValueError("Z-score 阈值必须大于 0。")
+    values = numeric_values(df, column)
+    mean = float(values.mean())
+    std = float(values.std(ddof=1)) if len(values) > 1 else 0.0
+    numeric = to_numeric_series(df[column])
+    if std > 0:
+        z = (numeric - mean) / std
+    else:
+        z = numeric * 0.0
+    mask = (z.abs() > threshold).fillna(False).astype(bool)
+    return df.loc[mask].copy()
+
+
+def get_descriptive_stats(df, column) -> dict:
+    """Descriptive statistics.
+
+    Numerical fields (more than 10 distinct values) return keys:
+        mean, median, std, range, quartiles {"25%", "75%"}.
+    Other fields return keys:
+        counts, frequencies (proportions), mode, unique_count.
+    """
+    check_column(df, column)
+    series = df[column]
+    if resolve_stat_kind(series) == "numerical":
+        values = numeric_values(df, column)
+        std = float(values.std(ddof=1)) if len(values) > 1 else 0.0
+        return {
+            "mean": float(values.mean()),
+            "median": float(values.median()),
+            "std": std,
+            "range": float(values.max() - values.min()),
+            "quartiles": {
+                "25%": float(values.quantile(0.25)),
+                "75%": float(values.quantile(0.75)),
+            },
+        }
+
+    non_null = series.dropna()
+    if non_null.empty:
+        raise ValueError(f"字段 '{column}' 没有有效数据。")
+    counts = non_null.map(_label).value_counts()
+    total = int(counts.sum())
+    counts_dict = {str(k): int(v) for k, v in counts.items()}
+    frequencies = {k: (v / total if total else 0.0) for k, v in counts_dict.items()}
+    mode = next(iter(counts_dict))
+    return {
+        "counts": counts_dict,
+        "frequencies": frequencies,
+        "mode": mode,
+        "unique_count": len(counts_dict),
+    }
+
+
+def frequency_distribution(df, column, method: str = "equal_width", bin_count: int = 10) -> pd.DataFrame:
+    """Frequency table of a numerical field using equal-width or equal-frequency bins."""
+    if method not in BINNING_METHODS:
+        raise ValueError("分箱方法仅支持 equal_width 或 equal_frequency。")
+    if bin_count < 1:
+        raise ValueError("分箱数必须为正整数。")
+    values = numeric_values(df, column)
+    if float(values.min()) == float(values.max()):
+        raise ValueError("字段取值完全相同，无法进行分箱。")
+    if method == "equal_width":
+        categories = pd.cut(values, bins=bin_count, include_lowest=True)
+    else:
+        categories = pd.qcut(values, q=bin_count, duplicates="drop")
+    counted = categories.value_counts(sort=False)
+    rows = [
+        {"lowerBound": round(float(interval.left), 4),
+         "upperBound": round(float(interval.right), 4),
+         "frequency": int(count)}
+        for interval, count in counted.items()
+    ]
+    return pd.DataFrame(rows, columns=["lowerBound", "upperBound", "frequency"])
+
+
+def correlation_matrix(df, method: str = "pearson", columns=None) -> pd.DataFrame:
+    """Correlation matrix among numerical fields (pearson or spearman)."""
+    if method not in CORRELATION_METHODS:
+        raise ValueError("相关系数方法仅支持 pearson 或 spearman。")
+    if columns is None:
+        columns = [c for c in df.columns if infer_data_type(df[c]) == DATA_NUMERICAL]
+    if len(columns) < 2:
+        raise ValueError("相关分析至少需要两个数值字段。")
+    numeric = pd.DataFrame({str(c): to_numeric_series(df[c]) for c in columns})
+    return numeric.corr(method=method).round(4)
+
+
+def correlation_pairs(matrix: pd.DataFrame) -> list:
+    """Flatten the upper triangle of a correlation matrix into coefficient records."""
+    pairs = []
+    cols = list(matrix.columns)
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            pairs.append({
+                "field1": cols[i],
+                "field2": cols[j],
+                "coefficient": float(matrix.iloc[i, j]),
+            })
+    return pairs
+</file>
+
+<file path="src/data_processor.py">
+"""Data format operations, missing value handling, outlier handling and formatting rules."""
+from __future__ import annotations
+
+import re
+import warnings
+from dataclasses import dataclass
+from typing import Optional
+
+import pandas as pd
+
+from analysis import check_column, iqr_bounds, numeric_values, zscore_bounds
+from field_utils import (DATA_DATE, DATA_NUMERICAL, DATA_TEXT, infer_data_type,
+                         parse_dates, to_numeric_series)
+
+FILL_METHODS = ("mean", "median", "mode")
+DATE_FORMATS = {"date": "%Y-%m-%d", "datetime": "%Y-%m-%dT%H:%M:%S"}
+STRING_MODES = ("upper", "lower", "title", "strip_spaces", "filter_special")
+TEXT_MARKS = {"none": ("", ""), "single": ("'", "'"), "double": ('"', '"')}
+OUTLIER_HANDLING = ("mark", "clip", "median", "remove")
+
+
+@dataclass
+class FormattingRule:
+    """Formatting rules applied during export."""
+    decimalPlaces: Optional[int] = None
+    isPercentage: bool = False
+    isScientificNotation: bool = False
+    dateFormat: Optional[str] = None
+    stringProcessingMode: Optional[str] = None
+
+    def describe(self) -> str:
+        parts = [
+            f"小数位数: {self.decimalPlaces if self.decimalPlaces is not None else '不设置'}",
+            f"百分比: {'是' if self.isPercentage else '否'}",
+            f"科学计数法: {'是' if self.isScientificNotation else '否'}",
+            f"日期格式: {self.dateFormat or '不设置'}",
+            f"字符串处理: {self.stringProcessingMode or '不设置'}",
+        ]
+        return "；".join(parts)
+
+
+def _to_text(value) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+# ---------------------------------------------------------------- transformations
+
+def row_to_column(df, key_column, value_column, delimiter=",", connector="",
+                  prefix="", suffix="") -> pd.DataFrame:
+    """Aggregate value_column per key into one row per key.
+
+    Each value is wrapped as prefix+value+suffix; items are joined by
+    delimiter+connector.
+    """
+    check_column(df, key_column)
+    check_column(df, value_column)
+    if key_column == value_column:
+        raise ValueError("关键字段与值字段不能相同。")
+    rows = []
+    for key, group in df.groupby(key_column, sort=False, dropna=False):
+        items = [prefix + _to_text(v) + suffix for v in group[value_column].dropna()]
+        rows.append({key_column: key, value_column: (delimiter + connector).join(items)})
+    return pd.DataFrame(rows, columns=[key_column, value_column])
+
+
+def column_to_row(df, columns, connector="", prefix="", suffix="",
+                  text_mark="none") -> pd.DataFrame:
+    """Row-by-row mode: each row's selected values become one comma-separated string.
+
+    The delimiter is always a comma. text_mark is one of none/single/double.
+    """
+    if text_mark not in TEXT_MARKS:
+        raise ValueError("文本标记方式仅支持 none、single、double。")
+    for column in columns:
+        check_column(df, column)
+    left, right = TEXT_MARKS[text_mark]
+    lines = []
+    for _, row in df[list(columns)].iterrows():
+        items = [prefix + left + _to_text(v) + right + suffix
+                 for v in row.values if not pd.isna(v)]
+        lines.append((","+connector).join(items))
+    return pd.DataFrame({"result": lines})
+
+
+# ---------------------------------------------------------------- enum mapping
+
+def parse_mapping_text(text: str) -> dict:
+    """Parse 'key=value' pairs separated by commas or semicolons."""
+    if text is None or not text.strip():
+        raise ValueError("映射内容不能为空。")
+    mapping = {}
+    for part in re.split(r"[,，;；]", text):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"映射项格式错误：'{part}'，应为 原值=新值。")
+        key, value = (x.strip() for x in part.split("=", 1))
+        if key == "":
+            raise ValueError(f"映射项的原值不能为空：'{part}'。")
+        if key in mapping:
+            raise ValueError(f"原值重复：'{key}'。")
+        mapping[key] = value
+    if not mapping:
+        raise ValueError("映射内容不能为空。")
+    return mapping
+
+
+def replace_enum_values(df, column, mapping: dict) -> pd.DataFrame:
+    check_column(df, column)
+    result = df.copy()
+
+    def replace(value):
+        if pd.isna(value):
+            return value
+        return mapping.get(_to_text(value), value)
+
+    result[column] = result[column].map(replace)
+    return result
+
+
+# ---------------------------------------------------------------- numeric / date / string formatting
+
+def format_numeric(df, column, decimal_places=2, percentage=False, scientific=False) -> pd.DataFrame:
+    check_column(df, column)
+    if percentage and scientific:
+        raise ValueError("百分比与科学计数法不能同时使用。")
+    if decimal_places is not None and not 0 <= decimal_places <= 10:
+        raise ValueError("小数位数必须在 0 到 10 之间。")
+    result = df.copy()
+    numeric = to_numeric_series(result[column])
+    digits = 2 if decimal_places is None else decimal_places
+    if scientific:
+        result[column] = numeric.map(lambda v: None if pd.isna(v) else f"{v:.{digits}e}")
+    elif percentage:
+        result[column] = numeric.map(lambda v: None if pd.isna(v) else f"{v * 100:.{digits}f}%")
+    elif decimal_places is not None:
+        result[column] = numeric.round(decimal_places)
+    else:
+        result[column] = numeric
+    return result
+
+
+def standardize_dates(df, column, date_format="date") -> pd.DataFrame:
+    """Standardize dates to ISO 8601: 'date' -> YYYY-MM-DD, 'datetime' -> YYYY-MM-DDTHH:MM:SS."""
+    check_column(df, column)
+    if date_format not in DATE_FORMATS:
+        raise ValueError("日期格式仅支持 date（YYYY-MM-DD）或 datetime（YYYY-MM-DDTHH:MM:SS）。")
+    result = df.copy()
+    parsed = parse_dates(result[column])
+    if parsed.isna().all() and result[column].notna().any():
+        raise ValueError(f"字段 '{column}' 中没有可识别的日期值。")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result[column] = parsed.dt.strftime(DATE_FORMATS[date_format])
+    return result
+
+
+def _convert_string(value, mode: str):
+    if pd.isna(value):
+        return value
+    text = str(value)
+    if mode == "upper":
+        return text.upper()
+    if mode == "lower":
+        return text.lower()
+    if mode == "title":
+        return text.title()
+    if mode == "strip_spaces":
+        return re.sub(r"\s+", "", text)
+    if mode == "filter_special":
+        return re.sub(r"[^0-9A-Za-z\u4e00-\u9fa5\s]", "", text)
+    raise ValueError("不支持的字符串处理模式。")
+
+
+def process_strings(df, column, mode: str) -> pd.DataFrame:
+    check_column(df, column)
+    if mode not in STRING_MODES:
+        raise ValueError("字符串处理模式无效。")
+    result = df.copy()
+    result[column] = result[column].map(lambda v: _convert_string(v, mode))
+    return result
+
+
+# ---------------------------------------------------------------- missing values
+
+def handle_missing_values_fill(df, column, method) -> pd.DataFrame:
+    """Fill missing values of a numerical field.
+
+    method: 'mean', 'median', 'mode', or 'custom:<number>'.
+    """
+    check_column(df, column)
+    if infer_data_type(df[column]) != DATA_NUMERICAL:
+        raise ValueError(f"字段 '{column}' 不是数值字段，无法进行缺失值填充。")
+    method_text = str(method).strip()
+    lowered = method_text.lower()
+    numeric = to_numeric_series(df[column])
+    if lowered == "mean":
+        fill = numeric.mean()
+    elif lowered == "median":
+        fill = numeric.median()
+    elif lowered == "mode":
+        modes = numeric.mode()
+        if modes.empty:
+            raise ValueError("该字段没有可用的众数。")
+        fill = modes.iloc[0]
+    elif lowered.startswith("custom:"):
+        raw = method_text[len("custom:"):].strip()
+        try:
+            fill = float(raw)
+        except ValueError as exc:
+            raise ValueError(f"自定义填充值必须为数值：'{raw}'。") from exc
+    else:
+        raise ValueError("填充方法仅支持 mean、median、mode 或 custom:<数值>。")
+    if pd.isna(fill):
+        raise ValueError("无法计算填充值（字段全部缺失）。")
+    result = df.copy()
+    result[column] = numeric.fillna(float(fill))
+    return result
+
+
+def missing_record_statistics(df) -> dict:
+    """Missing statistics by record dimension only."""
+    total = len(df)
+    incomplete = int(df.isna().any(axis=1).sum())
+    return {
+        "total_records": total,
+        "records_with_missing": incomplete,
+        "complete_records": total - incomplete,
+        "missing_record_ratio": round(incomplete / total, 4) if total else 0.0,
+    }
+
+
+def delete_missing_rows(df, columns=None) -> pd.DataFrame:
+    if columns:
+        for column in columns:
+            check_column(df, column)
+        return df.dropna(subset=list(columns)).copy()
+    return df.dropna().copy()
+
+
+# ---------------------------------------------------------------- outliers
+
+def handle_outliers(df, column, method="iqr", handling="mark", zscore_threshold=3.0) -> pd.DataFrame:
+    """Detect outliers with IQR or z-score and mark / clip / replace / remove them."""
+    check_column(df, column)
+    if handling not in OUTLIER_HANDLING:
+        raise ValueError("异常值处理方式仅支持 mark、clip、median、remove。")
+    values = numeric_values(df, column)
+    if method == "iqr":
+        lower, upper = iqr_bounds(values)
+    elif method == "zscore":
+        if zscore_threshold is None or zscore_threshold <= 0:
+            raise ValueError("Z-score 阈值必须大于 0。")
+        lower, upper = zscore_bounds(values, zscore_threshold)
+    else:
+        raise ValueError("异常检测方法仅支持 iqr 或 zscore。")
+    numeric = to_numeric_series(df[column])
+    mask = ((numeric < lower) | (numeric > upper)).fillna(False).astype(bool)
+    result = df.copy()
+    if handling == "mark":
+        result[f"{column}_is_outlier"] = mask
+    elif handling == "clip":
+        result[column] = numeric.clip(lower=lower, upper=upper)
+    elif handling == "median":
+        result[column] = numeric.mask(mask, float(values.median()))
+    else:
+        result = result.loc[~mask].copy()
+    return result
+
+
+def zscore_normalize(df, column, threshold=None) -> pd.DataFrame:
+    """Add a z-score normalized column; optionally flag |z| > threshold."""
+    check_column(df, column)
+    values = numeric_values(df, column)
+    mean = float(values.mean())
+    std = float(values.std(ddof=1)) if len(values) > 1 else 0.0
+    numeric = to_numeric_series(df[column])
+    result = df.copy()
+    if std > 0:
+        z = (numeric - mean) / std
+    else:
+        z = numeric * 0.0
+    result[f"{column}_zscore"] = z
+    if threshold is not None:
+        if threshold <= 0:
+            raise ValueError("Z-score 阈值必须大于 0。")
+        result[f"{column}_zscore_outlier"] = (z.abs() > threshold).fillna(False).astype(bool)
+    return result
+
+
+# ---------------------------------------------------------------- formatting rules
+
+def apply_formatting_rules(df, rule: FormattingRule) -> pd.DataFrame:
+    """Apply a FormattingRule to every field whose type it applies to."""
+    result = df.copy()
+    for column in list(result.columns):
+        dtype = infer_data_type(result[column])
+        if dtype == DATA_NUMERICAL and (rule.isPercentage or rule.isScientificNotation
+                                        or rule.decimalPlaces is not None):
+            result = format_numeric(
+                result, column,
+                decimal_places=rule.decimalPlaces,
+                percentage=rule.isPercentage and not rule.isScientificNotation,
+                scientific=rule.isScientificNotation,
+            )
+        elif dtype == DATA_DATE and rule.dateFormat:
+            result = standardize_dates(result, column, rule.dateFormat)
+        elif dtype == DATA_TEXT and rule.stringProcessingMode:
+            result = process_strings(result, column, rule.stringProcessingMode)
+    return result
+</file>
+
+<file path="src/data_io.py">
+"""Excel import, worksheet discovery, metadata parsing and data preview."""
+from __future__ import annotations
+
+import importlib.util
+import os
+from dataclasses import dataclass
+from datetime import datetime
+
+import pandas as pd
+
+from field_utils import describe_field
+
+SUPPORTED_EXTENSIONS = (".xlsx", ".xls")
+
+
+class DataImportError(Exception):
+    """Raised when a data file cannot be imported; the message is shown to the user."""
+
+
+@dataclass
+class DataFile:
+    filePath: str
+    fileName: str
+    fileFormat: str
+    importTime: datetime
+
+
+@dataclass
+class Worksheet:
+    name: str
+    rowCount: int
+    columnCount: int
+
+
+def open_data_file(path: str) -> DataFile:
+    """Validate an Excel file path and return a DataFile description."""
+    cleaned = path.strip().strip('"').strip("'")
+    full_path = os.path.abspath(os.path.expanduser(cleaned))
+    if not os.path.isfile(full_path):
+        raise DataImportError(f"文件不存在：{full_path}")
+    ext = os.path.splitext(full_path)[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise DataImportError("仅支持 .xlsx 或 .xls 格式的文件。")
+    if ext == ".xls" and importlib.util.find_spec("xlrd") is None:
+        raise DataImportError("读取 .xls 文件需要 xlrd 库，当前环境仅提供 pandas、numpy、openpyxl，"
+                              "请将文件另存为 .xlsx 后再导入。")
+    return DataFile(full_path, os.path.basename(full_path), ext[1:], datetime.now())
+
+
+def list_worksheets(data_file: DataFile) -> list:
+    """Return the names of all worksheets in the workbook."""
+    try:
+        with pd.ExcelFile(data_file.filePath) as workbook:
+            names = list(workbook.sheet_names)
+    except Exception as exc:
+        raise DataImportError(f"无法解析工作簿：{exc}") from exc
+    if not names:
+        raise DataImportError("工作簿中没有任何工作表。")
+    return names
+
+
+def import_worksheets(data_file: DataFile, sheet_names: list) -> dict:
+    """Read the selected worksheets; returns {sheet name: DataFrame}."""
+    try:
+        frames = pd.read_excel(data_file.filePath, sheet_name=list(sheet_names))
+    except Exception as exc:
+        raise DataImportError(f"读取工作表失败：{exc}") from exc
+    return {name: frames[name] for name in sheet_names}
+
+
+def build_worksheet(name: str, df: pd.DataFrame) -> Worksheet:
+    return Worksheet(name=name, rowCount=int(len(df)), columnCount=int(df.shape[1]))
+
+
+def get_metadata(df: pd.DataFrame) -> list:
+    """Metadata of every field: name, data type, missing ratio, distinct count, categorical flag."""
+    return [describe_field(str(column), df[column]) for column in df.columns]
+
+
+def preview(df: pd.DataFrame, rows: int = 10) -> pd.DataFrame:
+    if rows <= 0:
+        raise ValueError("预览行数必须为正整数。")
+    return df.head(rows)
+</file>
+
+<file path="src/exporter.py">
+"""Split datasets by field values and export them to Excel or CSV files."""
+from __future__ import annotations
+
+import codecs
+import os
+import re
+
+import pandas as pd
+
+INVALID_NAME_PATTERN = re.compile(r"[\[\]:*?/\\\x00-\x1f]")
+MAX_SHEET_NAME_LENGTH = 31
+
+
+def validate_encoding(encoding: str) -> str:
+    try:
+        codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ValueError(f"不支持的编码：{encoding}") from exc
+    return encoding
+
+
+def validate_delimiter(delimiter: str) -> str:
+    if delimiter is None or len(delimiter) != 1:
+        raise ValueError("分隔符必须为单个字符。")
+    return delimiter
+
+
+def _key_text(value) -> str:
+    if pd.isna(value):
+        return "空值"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def split_by_field(df: pd.DataFrame, column: str) -> dict:
+    """Split a dataset by the values of one field: {value text: DataFrame}."""
+    if column not in df.columns:
+        raise ValueError(f"字段 '{column}' 不存在。")
+    keys = df[column].map(_key_text)
+    return {str(key): group.copy() for key, group in df.groupby(keys, sort=False)}
+
+
+def sanitize_name(text, max_length: int = MAX_SHEET_NAME_LENGTH) -> str:
+    """Make a legal Excel worksheet / file name from arbitrary text."""
+    cleaned = INVALID_NAME_PATTERN.sub("_", str(text)).strip().strip("'")
+    if not cleaned:
+        cleaned = "未命名"
+    return cleaned[:max_length]
+
+
+def make_unique_names(keys, max_length: int = MAX_SHEET_NAME_LENGTH) -> dict:
+    """Map each key to a unique, legal name (case-insensitive uniqueness)."""
+    used = set()
+    mapping = {}
+    for key in keys:
+        base = sanitize_name(key, max_length)
+        name = base
+        counter = 2
+        while name.lower() in used:
+            suffix = f"_{counter}"
+            name = base[:max_length - len(suffix)] + suffix
+            counter += 1
+        used.add(name.lower())
+        mapping[key] = name
+    return mapping
+
+
+def export_split_excel(splits: dict, output_dir: str, formatter=None) -> list:
+    """Write each split to its own .xlsx file; the sheet name equals the legal field value."""
+    os.makedirs(output_dir, exist_ok=True)
+    names = make_unique_names(list(splits.keys()))
+    paths = []
+    for key, frame in splits.items():
+        name = names[key]
+        data = formatter(frame) if formatter else frame
+        path = os.path.join(output_dir, f"{name}.xlsx")
+        with pd.ExcelWriter(path, engine="openpyxl") as writer:
+            data.to_excel(writer, sheet_name=name, index=False)
+        paths.append(path)
+    return paths
+
+
+def export_excel_file(df: pd.DataFrame, path: str, sheet_name: str = "Sheet1", formatter=None) -> str:
+    data = formatter(df) if formatter else df
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        data.to_excel(writer, sheet_name=sanitize_name(sheet_name), index=False)
+    return path
+
+
+def export_csv(df: pd.DataFrame, path: str, delimiter: str = ",",
+               encoding: str = "utf-8-sig", formatter=None) -> str:
+    validate_delimiter(delimiter)
+    validate_encoding(encoding)
+    data = formatter(df) if formatter else df
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    data.to_csv(path, sep=delimiter, index=False, encoding=encoding)
+    return path
+
+
+def export_split_csv(splits: dict, output_dir: str, delimiter: str = ",",
+                     encoding: str = "utf-8-sig", formatter=None) -> list:
+    validate_delimiter(delimiter)
+    validate_encoding(encoding)
+    os.makedirs(output_dir, exist_ok=True)
+    names = make_unique_names(list(splits.keys()))
+    paths = []
+    for key, frame in splits.items():
+        data = formatter(frame) if formatter else frame
+        path = os.path.join(output_dir, f"{names[key]}.csv")
+        data.to_csv(path, sep=delimiter, index=False, encoding=encoding)
+        paths.append(path)
+    return paths
+</file>
+
+<file path="src/history.py">
+"""Operation history: in-memory records with JSON save / load and text export."""
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+
+MAX_RESULT_LENGTH = 20000
+DEFAULT_MAX_RECORDS = 50
+
+
+@dataclass
+class UserSession:
+    sessionId: str
+    startTime: datetime
+
+
+@dataclass
+class HistoryRecord:
+    operationType: str
+    timestamp: datetime
+    resultData: str
+    isSaved: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "operationType": self.operationType,
+            "timestamp": self.timestamp.isoformat(timespec="seconds"),
+            "resultData": self.resultData,
+            "isSaved": self.isSaved,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "HistoryRecord":
+        return cls(
+            operationType=str(data.get("operationType", "未知操作")),
+            timestamp=datetime.fromisoformat(data.get("timestamp", datetime.now().isoformat())),
+            resultData=str(data.get("resultData", "")),
+            isSaved=True,
+        )
+
+
+class OperationHistory:
+    """Keeps at most max_records records; oldest unsaved records are removed first."""
+
+    def __init__(self, max_records: int = DEFAULT_MAX_RECORDS, session: UserSession = None):
+        if max_records < 1:
+            raise ValueError("历史记录上限必须为正整数。")
+        self.maxRecords = max_records
+        self.session = session or UserSession(uuid.uuid4().hex[:8], datetime.now())
+        self._records: list = []
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def records(self) -> list:
+        return list(self._records)
+
+    def add(self, operation_type: str, result_text: str, is_saved: bool = False) -> HistoryRecord:
+        text = result_text
+        if len(text) > MAX_RESULT_LENGTH:
+            text = text[:MAX_RESULT_LENGTH] + "\n...(结果已截断)"
+        record = HistoryRecord(operation_type, datetime.now(), text, is_saved)
+        self._records.append(record)
+        self._trim()
+        return record
+
+    def _trim(self) -> None:
+        while len(self._records) > self.maxRecords:
+            for index, record in enumerate(self._records):
+                if not record.isSaved:
+                    del self._records[index]
+                    break
+            else:
+                del self._records[0]
+
+    def get(self, index: int) -> HistoryRecord:
+        """Get a record by 1-based index."""
+        if not 1 <= index <= len(self._records):
+            raise ValueError(f"记录编号必须在 1 到 {len(self._records)} 之间。")
+        return self._records[index - 1]
+
+    def show(self, limit: int = None) -> str:
+        if not self._records:
+            return "暂无历史记录。"
+        lines = [f"会话编号：{self.session.sessionId}（开始于 {self.session.startTime:%Y-%m-%d %H:%M:%S}）"]
+        records = self._records if limit is None else self._records[-limit:]
+        offset = len(self._records) - len(records)
+        for number, record in enumerate(records, start=offset + 1):
+            flag = "已保存" if record.isSaved else "未保存"
+            first_line = record.resultData.splitlines()[0] if record.resultData else ""
+            lines.append(f"[{number}] {record.timestamp:%Y-%m-%d %H:%M:%S} {record.operationType} ({flag})")
+            lines.append(f"     {first_line[:100]}")
+        return "\n".join(lines)
+
+    def mark_saved(self, index: int) -> None:
+        self.get(index).isSaved = True
+
+    def save_to_file(self, path: str) -> int:
+        """Save all history records to a JSON file; returns the number of saved records."""
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        payload = {
+            "sessionId": self.session.sessionId,
+            "records": [record.to_dict() for record in self._records],
+        }
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        for record in self._records:
+            record.isSaved = True
+        return len(self._records)
+
+    def load_from_file(self, path: str) -> int:
+        """Load records from a JSON file and append them to the history."""
+        if not os.path.isfile(path):
+            raise ValueError(f"历史文件不存在：{path}")
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            items = payload["records"]
+            loaded = [HistoryRecord.from_dict(item) for item in items]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"历史文件格式错误：{exc}") from exc
+        self._records.extend(loaded)
+        self._trim()
+        return len(loaded)
+
+    def export_record_text(self, index: int, path: str) -> str:
+        record = self.get(index)
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8-sig") as handle:
+            handle.write(record.resultData)
+        return path
+</file>
+
+<file path="src/cli.py">
+"""Interactive command-line interface (Chinese prompts)."""
+from __future__ import annotations
+
+import math
+import os
+import re
+
+import pandas as pd
+
+import analysis
+import data_io
+import data_processor as dp
+import exporter
+from data_io import DataImportError
+from field_utils import DATA_NUMERICAL, infer_data_type
+from history import OperationHistory
+
+MAIN_MENU_ITEMS = ["数据导入", "数据格式操作", "数据内容清洗", "统计分析", "数据拆分与导出", "历史记录"]
+TYPE_LABELS = {"numerical": "数值", "text": "文本", "date": "日期"}
+HANDLING_OPTIONS = {"1": "仅标记异常值", "2": "截断为边界值", "3": "替换为中位数", "4": "删除异常记录"}
+HANDLING_MAP = {"1": "mark", "2": "clip", "3": "median", "4": "remove"}
+DELIMITERS = {"1": (",", "逗号 ,"), "2": (";", "分号 ;"), "3": ("\t", "制表符"),
+              "4": ("|", "竖线 |"), "5": (" ", "空格")}
+
+
+class SwitchRequest(Exception):
+    """Raised when the user types g<number> to jump directly to another function."""
+
+    def __init__(self, target: int):
+        super().__init__(target)
+        self.target = target
+
+
+class AppState:
+    def __init__(self):
+        self.data_file = None
+        self.sheets: dict = {}
+        self.current_sheet = None
+        self.formatting_rule = dp.FormattingRule()
+        self.history = OperationHistory()
+
+    @property
+    def df(self):
+        if self.current_sheet is None:
+            return None
+        return self.sheets.get(self.current_sheet)
+
+    def set_current_data(self, df: pd.DataFrame) -> None:
+        self.sheets[self.current_sheet] = df
+
+
+# ------------------------------------------------------------------ input helpers
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        raise SystemExit("\n检测到输入结束，程序已退出。")
+
+
+def ask_nonempty(prompt: str) -> str:
+    while True:
+        raw = ask(prompt)
+        if raw:
+            return raw
+        print("输入错误：输入不能为空，请重新输入。")
+
+
+def ask_int(prompt: str, min_value=None, max_value=None, default=None) -> int:
+    while True:
+        raw = ask(prompt)
+        if raw == "" and default is not None:
+            return default
+        if not re.fullmatch(r"[+-]?\d+", raw):
+            print("输入错误：请输入整数。")
+            continue
+        value = int(raw)
+        if min_value is not None and value < min_value:
+            print(f"输入错误：数值不能小于 {min_value}。")
+            continue
+        if max_value is not None and value > max_value:
+            print(f"输入错误：数值不能大于 {max_value}。")
+            continue
+        return value
+
+
+def ask_float(prompt: str, min_value=None, exclusive_min: bool = False, default=None) -> float:
+    while True:
+        raw = ask(prompt)
+        if raw == "" and default is not None:
+            return default
+        try:
+            value = float(raw)
+        except ValueError:
+            print("输入错误：请输入数字。")
+            continue
+        if not math.isfinite(value):
+            print("输入错误：数值必须为有限数字。")
+            continue
+        if min_value is not None:
+            if exclusive_min and value <= min_value:
+                print(f"输入错误：数值必须大于 {min_value}。")
+                continue
+            if not exclusive_min and value < min_value:
+                print(f"输入错误：数值不能小于 {min_value}。")
+                continue
+        return value
+
+
+def ask_yes_no(prompt: str, default: bool = False) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    while True:
+        raw = ask(f"{prompt} {suffix}: ").lower()
+        if raw == "":
+            return default
+        if raw in ("y", "yes", "是"):
+            return True
+        if raw in ("n", "no", "否"):
+            return False
+        print("输入错误：请输入 y 或 n。")
+
+
+def ask_option(prompt: str, options: dict) -> str:
+    for key, label in options.items():
+        print(f"  {key}. {label}")
+    while True:
+        raw = ask(prompt)
+        if raw in options:
+            return raw
+        print("输入错误：请输入列表中的编号。")
+
+
+def choose(title: str, items: list, back_label: str = "返回") -> int:
+    """Show a numbered menu. Returns 0 for back/exit, or the selected 1-based index."""
+    print(f"\n========== {title} ==========")
+    for index, label in enumerate(items, start=1):
+        print(f"  {index}. {label}")
+    print(f"  0. {back_label}")
+    print("  提示：输入 g+编号（如 g2）可直接切换到其他主功能。")
+    while True:
+        raw = ask("请输入功能编号：")
+        switch = re.fullmatch(r"[gG]([1-6])", raw)
+        if switch:
+            raise SwitchRequest(int(switch.group(1)))
+        if re.fullmatch(r"\d+", raw) and int(raw) <= len(items):
+            return int(raw)
+        print("输入错误：请输入菜单中列出的编号。")
+
+
+# ------------------------------------------------------------------ column helpers
+
+def _candidates(df, numeric_only: bool) -> list:
+    return [c for c in df.columns
+            if not numeric_only or infer_data_type(df[c]) == DATA_NUMERICAL]
+
+
+def _resolve(token: str, candidates: list):
+    if token.isdigit():
+        index = int(token)
+        if 1 <= index <= len(candidates):
+            return candidates[index - 1]
+        return None
+    for column in candidates:
+        if str(column) == token:
+            return column
+    return None
+
+
+def _print_columns(df, candidates: list) -> None:
+    print("可选字段：")
+    for index, column in enumerate(candidates, start=1):
+        label = TYPE_LABELS[infer_data_type(df[column])]
+        print(f"  {index}. {column}  [{label}]")
+
+
+def ask_column(df, prompt: str, numeric_only: bool = False):
+    candidates = _candidates(df, numeric_only)
+    if not candidates:
+        print("提示：当前数据中没有符合条件的字段。")
+        return None
+    _print_columns(df, candidates)
+    while True:
+        column = _resolve(ask(prompt), candidates)
+        if column is not None:
+            return column
+        print("输入错误：请输入字段编号或字段名。")
+
+
+def ask_columns(df, prompt: str) -> list:
+    candidates = _candidates(df, False)
+    _print_columns(df, candidates)
+    while True:
+        tokens = [t.strip() for t in re.split(r"[,，]", ask(prompt)) if t.strip()]
+        resolved = [_resolve(t, candidates) for t in tokens]
+        if tokens and all(r is not None for r in resolved):
+            return resolved
+        print("输入错误：请输入有效的字段编号或名称，多个字段用逗号分隔。")
+
+
+def choose_delimiter() -> str:
+    key = ask_option("请选择分隔符：", {k: v[1] for k, v in DELIMITERS.items()})
+    return DELIMITERS[key][0]
+
+
+def ensure_data(state: AppState) -> bool:
+    if state.df is None:
+        print("提示：请先在【数据导入】中导入数据。")
+        return False
+    return True
+
+
+def finish_operation(state: AppState, operation_name: str, result: pd.DataFrame) -> None:
+    print(f"\n【{operation_name}】结果（前 10 行，共 {len(result)} 行）：")
+    print(result.head(10).to_string(index=False))
+    state.history.add(operation_name, result.to_csv(index=False))
+    if ask_yes_no("是否将该结果替换为当前工作表数据？", default=False):
+        state.set_current_data(result)
+        print("已更新当前工作表数据。")
+    else:
+        print("未修改当前工作表数据。")
+
+
+def run_submenu(state: AppState, title: str, entries: list) -> None:
+    """entries: list of (label, handler, needs_data)."""
+    labels = [entry[0] for entry in entries]
+    while True:
+        choice = choose(title, labels)
+        if choice == 0:
+            return
+        _, handler, needs_data = entries[choice - 1]
+        if needs_data and not ensure_data(state):
+            continue
+        try:
+            handler(state)
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            print(f"操作失败：{exc}")
+
+
+# ------------------------------------------------------------------ 1. data import
+
+def import_file(state: AppState) -> None:
+    path = ask_nonempty("请输入 Excel 文件路径（.xlsx/.xls）：")
+    try:
+        data_file = data_io.open_data_file(path)
+        names = data_io.list_worksheets(data_file)
+    except DataImportError as exc:
+        print(f"导入失败：{exc}")
+        return
+    print(f"共发现 {len(names)} 个工作表：")
+    for index, name in enumerate(names, start=1):
+        print(f"  {index}. {name}")
+    mode = ask_option("请选择导入方式：", {"1": "导入单个工作表", "2": "批量导入全部工作表"})
+    if mode == "1":
+        index = ask_int("请输入工作表编号：", 1, len(names))
+        selected = [names[index - 1]]
+    else:
+        selected = names
+    try:
+        sheets = data_io.import_worksheets(data_file, selected)
+    except DataImportError as exc:
+        print(f"导入失败：{exc}")
+        return
+    state.data_file = data_file
+    state.sheets = sheets
+    state.current_sheet = selected[0]
+    print(f"导入成功：{data_file.fileName}，已导入 {len(sheets)} 个工作表。")
+    for name, frame in sheets.items():
+        info = data_io.build_worksheet(name, frame)
+        print(f"  - {info.name}: {info.rowCount} 行 × {info.columnCount} 列")
+    print(f"当前工作表：{state.current_sheet}")
+
+
+def switch_sheet(state: AppState) -> None:
+    names = list(state.sheets.keys())
+    if len(names) == 1:
+        print("当前仅导入了一个工作表。")
+        return
+    for index, name in enumerate(names, start=1):
+        print(f"  {index}. {name}")
+    index = ask_int("请输入要切换的工作表编号：", 1, len(names))
+    state.current_sheet = names[index - 1]
+    print(f"当前工作表已切换为：{state.current_sheet}")
+
+
+def show_metadata(state: AppState) -> None:
+    df = state.df
+    print(f"工作表：{state.current_sheet}，{len(df)} 行 × {df.shape[1]} 列")
+    rows = []
+    for item in data_io.get_metadata(df):
+        rows.append({
+            "字段名": item["name"],
+            "数据类型": TYPE_LABELS[item["dataType"]],
+            "缺失比例": f"{item['missingRatio'] * 100:.2f}%",
+            "唯一值数": item["distinctValueCount"],
+            "是否分类字段": "是" if item["isCategorical"] else "否",
+        })
+    print(pd.DataFrame(rows).to_string(index=False))
+
+
+def show_preview(state: AppState) -> None:
+    rows = ask_int("请输入预览行数（默认 10）：", 1, None, default=10)
+    print(data_io.preview(state.df, rows).to_string(index=False))
+
+
+def menu_import(state: AppState) -> None:
+    run_submenu(state, "数据导入", [
+        ("导入 Excel 文件（支持批量导入工作表）", import_file, False),
+        ("切换当前工作表", switch_sheet, True),
+        ("查看字段元数据", show_metadata, True),
+        ("数据预览", show_preview, True),
+    ])
+
+
+# ------------------------------------------------------------------ 2. format operations
+
+def op_row_to_column(state: AppState) -> None:
+    df = state.df
+    key = ask_column(df, "请选择聚合关键字段编号或名称：")
+    if key is None:
+        return
+    value = ask_column(df, "请选择值字段编号或名称：")
+    if value is None:
+        return
+    delimiter = choose_delimiter()
+    connector = ask("请输入中间连接符（可留空）：")
+    prefix = ask("请输入前缀文本（可留空）：")
+    suffix = ask("请输入后缀文本（可留空）：")
+    result = dp.row_to_column(df, key, value, delimiter, connector, prefix, suffix)
+    finish_operation(state, "行转列", result)
+
+
+def op_column_to_row(state: AppState) -> None:
+    columns = ask_columns(state.df, "请选择要转换的字段（多个字段用逗号分隔）：")
+    connector = ask("请输入中间连接符（可留空）：")
+    prefix = ask("请输入前缀文本（可留空）：")
+    suffix = ask("请输入后缀文本（可留空）：")
+    mark_key = ask_option("请选择文本标记方式（逗号固定为分隔符）：",
+                          {"1": "不标记", "2": "单引号 '", "3": "双引号 \""})
+    mark = {"1": "none", "2": "single", "3": "double"}[mark_key]
+    result = dp.column_to_row(state.df, columns, connector, prefix, suffix, mark)
+    finish_operation(state, "列转行", result)
+
+
+def op_replace_enum(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择需要替换枚举值的字段：")
+    if column is None:
+        return
+    values = df[column].dropna().map(lambda v: str(v)).unique()[:20]
+    print("当前取值（最多显示 20 个）：" + "、".join(values))
+    while True:
+        try:
+            mapping = dp.parse_mapping_text(ask("请输入映射（格式 原值=新值，多个用逗号分隔）：") )
+            break
+        except ValueError as exc:
+            print(f"输入错误：{exc}")
+    result = dp.replace_enum_values(df, column, mapping)
+    finish_operation(state, "枚举值替换", result)
+
+
+def op_format_numeric(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择数值字段：", numeric_only=True)
+    if column is None:
+        return
+    decimals = ask_int("请输入小数位数（0-10，默认 2）：", 0, 10, default=2)
+    mode = ask_option("请选择格式化方式：", {"1": "普通小数", "2": "百分比", "3": "科学计数法"})
+    result = dp.format_numeric(df, column, decimals,
+                               percentage=(mode == "2"), scientific=(mode == "3"))
+    finish_operation(state, "数值格式化", result)
+
+
+def op_standardize_dates(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择日期字段：")
+    if column is None:
+        return
+    mode = ask_option("请选择 ISO 8601 输出格式：",
+                      {"1": "日期 YYYY-MM-DD", "2": "日期时间 YYYY-MM-DDTHH:MM:SS"})
+    fmt = "date" if mode == "1" else "datetime"
+    result = dp.standardize_dates(df, column, fmt)
+    finish_operation(state, "日期标准化", result)
+
+
+def op_string_process(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择文本字段：")
+    if column is None:
+        return
+    mode_key = ask_option("请选择字符串处理方式：", {
+        "1": "转大写", "2": "转小写", "3": "首字母大写",
+        "4": "去除所有空格", "5": "过滤特殊字符（保留字母、数字、中文、空白）"})
+    mode = dp.STRING_MODES[int(mode_key) - 1]
+    result = dp.process_strings(df, column, mode)
+    finish_operation(state, "字符串处理", result)
+
+
+def op_set_formatting_rule(state: AppState) -> None:
+    print("当前格式化规则：" + state.formatting_rule.describe())
+    rule = dp.FormattingRule()
+    if ask_yes_no("是否设置小数位数？", default=False):
+        rule.decimalPlaces = ask_int("请输入小数位数（0-10）：", 0, 10)
+    mode = ask_option("数值显示方式：", {"1": "不设置", "2": "百分比", "3": "科学计数法"})
+    rule.isPercentage = mode == "2"
+    rule.isScientificNotation = mode == "3"
+    if rule.isPercentage and rule.decimalPlaces is None:
+        rule.decimalPlaces = 2
+    if ask_yes_no("是否设置日期标准化（ISO 8601）？", default=False):
+        rule.dateFormat = "date" if ask_option("日期格式：", {"1": "YYYY-MM-DD", "2": "YYYY-MM-DDTHH:MM:SS"}) == "1" else "datetime"
+    if ask_yes_no("是否设置字符串处理？", default=False):
+        key = ask_option("字符串处理方式：", {"1": "转大写", "2": "转小写", "3": "首字母大写",
+                                             "4": "去除所有空格", "5": "过滤特殊字符"})
+        rule.stringProcessingMode = dp.STRING_MODES[int(key) - 1]
+    state.formatting_rule = rule
+    print("格式化规则已更新：" + rule.describe())
+
+
+def menu_format(state: AppState) -> None:
+    run_submenu(state, "数据格式操作", [
+        ("行转列（按关键字段聚合）", op_row_to_column, True),
+        ("列转行（行模式，逗号分隔）", op_column_to_row, True),
+        ("枚举值替换", op_replace_enum, True),
+        ("数值格式化（小数位/百分比/科学计数法）", op_format_numeric, True),
+        ("日期标准化（ISO 8601）", op_standardize_dates, True),
+        ("字符串处理", op_string_process, True),
+        ("设置导出格式化规则", op_set_formatting_rule, False),
+    ])
+
+
+# ------------------------------------------------------------------ 3. cleaning
+
+HANDLING_FULL = {"1": "仅标记异常值", "2": "截断为边界值", "3": "替换为中位数", "4": "删除异常记录"}
+
+
+def op_missing_stats(state: AppState) -> None:
+    stats = dp.missing_record_statistics(state.df)
+    print(f"总记录数：{stats['total_records']}")
+    print(f"含缺失值的记录数：{stats['records_with_missing']}")
+    print(f"完整记录数：{stats['complete_records']}")
+    print(f"含缺失值记录比例：{stats['missing_record_ratio'] * 100:.2f}%")
+    state.history.add("缺失值统计", "\n".join(f"{k}: {v}" for k, v in stats.items()))
+
+
+def op_delete_missing(state: AppState) -> None:
+    df = state.df
+    if ask_yes_no("是否仅针对指定字段判断缺失？（否则针对全部字段）", default=False):
+        columns = ask_columns(df, "请选择字段（多个字段用逗号分隔）：")
+    else:
+        columns = None
+    result = dp.delete_missing_rows(df, columns)
+    print(f"删除前 {len(df)} 条记录，删除后 {len(result)} 条记录。")
+    finish_operation(state, "删除缺失值记录", result)
+
+
+def op_fill_missing(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择需要填充的数值字段：", numeric_only=True)
+    if column is None:
+        return
+    key = ask_option("请选择填充方式：", {"1": "均值", "2": "中位数", "3": "众数", "4": "自定义数值"})
+    if key == "4":
+        value = ask_float("请输入自定义填充值：")
+        method = f"custom:{value}"
+    else:
+        method = {"1": "mean", "2": "median", "3": "mode"}[key]
+    result = dp.handle_missing_values_fill(df, column, method)
+    finish_operation(state, "缺失值填充", result)
+
+
+def op_iqr_outliers(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择数值字段：", numeric_only=True)
+    if column is None:
+        return
+    outliers = analysis.detect_outliers_iqr(df, column)
+    print(f"IQR 方法共检测到 {len(outliers)} 条异常记录（总计 {len(df)} 条）。")
+    if len(outliers):
+        print(outliers.head(20).to_string(index=False))
+    key = ask_option("请选择异常值处理方式：", HANDLING_FULL)
+    result = dp.handle_outliers(df, column, "iqr", HANDLING_MAP[key])
+    finish_operation(state, "IQR异常值处理", result)
+
+
+def op_zscore(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择数值字段：", numeric_only=True)
+    if column is None:
+        return
+    threshold = ask_float("请输入 Z-score 阈值（默认 3）：", min_value=0.0,
+                          exclusive_min=True, default=3.0)
+    result = dp.zscore_normalize(df, column, threshold)
+    flag_count = int(result[f"{column}_zscore_outlier"].sum())
+    print(f"Z-score 标准化完成，新增列：{column}_zscore；|z| > {threshold} 的异常记录 {flag_count} 条。")
+    if ask_yes_no("是否对 Z-score 异常值进行处理？", default=False):
+        key = ask_option("请选择异常值处理方式：", HANDLING_FULL)
+        result = dp.handle_outliers(result, column, "zscore", HANDLING_MAP[key], threshold)
+    finish_operation(state, "Z-score标准化与异常处理", result)
+
+
+def menu_cleaning(state: AppState) -> None:
+    run_submenu(state, "数据内容清洗", [
+        ("缺失值统计（按记录维度）", op_missing_stats, True),
+        ("删除缺失值记录", op_delete_missing, True),
+        ("缺失值填充（仅数值字段）", op_fill_missing, True),
+        ("IQR 异常值检测与处理", op_iqr_outliers, True),
+        ("Z-score 标准化与异常值处理", op_zscore, True),
+    ])
+
+
+# ------------------------------------------------------------------ 4. statistics
+
+def op_descriptive(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择字段：")
+    if column is None:
+        return
+    stats = analysis.get_descriptive_stats(df, column)
+    if "mean" in stats:
+        rows = [
+            ("均值", stats["mean"]), ("中位数", stats["median"]),
+            ("标准差", stats["std"]), ("极差", stats["range"]),
+            ("第一四分位数(25%)", stats["quartiles"]["25%"]),
+            ("第三四分位数(75%)", stats["quartiles"]["75%"]),
+        ]
+        table = pd.DataFrame(rows, columns=["统计量", "数值"])
+        table["数值"] = table["数值"].round(4)
+        print(table.to_string(index=False))
+        text = table.to_string(index=False)
+    else:
+        table = pd.DataFrame({
+            "取值": list(stats["counts"].keys()),
+            "频数": list(stats["counts"].values()),
+            "频率": [f"{stats['frequencies'][k] * 100:.2f}%" for k in stats["counts"]],
+        })
+        print(table.head(50).to_string(index=False))
+        print(f"众数：{stats['mode']}；唯一值数量：{stats['unique_count']}")
+        text = table.to_string(index=False) + f"\n众数：{stats['mode']}；唯一值数量：{stats['unique_count']}"
+    state.history.add(f"描述性统计-{column}", text)
+
+
+def op_distribution(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择数值字段：", numeric_only=True)
+    if column is None:
+        return
+    key = ask_option("请选择分箱方法：", {"1": "等宽分箱", "2": "等频分箱"})
+    method = "equal_width" if key == "1" else "equal_frequency"
+    bins = ask_int("请输入分箱数（2-50，默认 10）：", 2, 50, default=10)
+    table = analysis.frequency_distribution(df, column, method, bins)
+    print(table.to_string(index=False))
+    state.history.add(f"频数分布-{column}", table.to_string(index=False))
+
+
+def op_correlation(state: AppState) -> None:
+    df = state.df
+    key = ask_option("请选择相关系数方法：", {"1": "Pearson", "2": "Spearman"})
+    method = "pearson" if key == "1" else "spearman"
+    matrix = analysis.correlation_matrix(df, method)
+    print(matrix.to_string())
+    pairs = pd.DataFrame(analysis.correlation_pairs(matrix))
+    if len(pairs):
+        print("\n字段两两相关系数：")
+        print(pairs.to_string(index=False))
+    state.history.add(f"相关系数({method})", matrix.to_string())
+
+
+def menu_stats(state: AppState) -> None:
+    run_submenu(state, "统计分析", [
+        ("描述性统计", op_descriptive, True),
+        ("数值字段频数分布", op_distribution, True),
+        ("字段相关系数", op_correlation, True),
+    ])
+
+
+# ------------------------------------------------------------------ 5. split & export
+
+def _formatter_for(state: AppState):
+    if ask_yes_no("导出时是否应用已配置的格式化规则？", default=False):
+        return lambda frame: dp.apply_formatting_rules(frame, state.formatting_rule)
+    return None
+
+
+def op_split_excel(state: AppState) -> None:
+    df = state.df
+    column = ask_column(df, "请选择用于拆分的分类字段：")
+    if column is None:
+        return
+    count = df[column].nunique(dropna=False)
+    if count > 100 and not ask_yes_no(f"该字段有 {count} 个取值，将生成大量文件，是否继续？"):
+        return
+    output_dir = ask("请输入输出目录（默认 output）：") or "output"
+    formatter = _formatter_for(state)
+    splits = exporter.split_by_field(df, column)
+    paths = exporter.export_split_excel(splits, output_dir, formatter)
+    print(f"已生成 {len(paths)} 个 Excel 文件：")
+    for path in paths:
+        print(f"  {os.path.abspath(path)}")
+    state.history.add("按字段拆分导出Excel", f"字段：{column}\n文件数：{len(paths)}\n" + "\n".join(paths))
+
+
+def op_export_csv(state: AppState) -> None:
+    df = state.df
+    mode = ask_option("请选择导出方式：", {"1": "导出当前工作表为单个 CSV", "2": "按字段拆分后批量导出 CSV"})
+    delimiter = choose_delimiter()
+    while True:
+        encoding = ask("请输入文件编码（默认 utf-8-sig）：") or "utf-8-sig"
+        try:
+            exporter.validate_encoding(encoding)
+            break
+        except ValueError as exc:
+            print(f"输入错误：{exc}")
+    formatter = _formatter_for(state)
+    if mode == "1":
+        path = ask("请输入输出文件路径（默认 export.csv）：") or "export.csv"
+        written = exporter.export_csv(df, path, delimiter, encoding, formatter)
+        print(f"已导出：{os.path.abspath(written)}")
+        state.history.add("导出CSV", f"文件：{written}")
+    else:
+        column = ask_column(df, "请选择用于拆分的字段：")
+        if column is None:
+            return
+        output_dir = ask("请输入输出目录（默认 output）：") or "output"
+        splits = exporter.split_by_field(df, column)
+        paths = exporter.export_split_csv(splits, output_dir, delimiter, encoding, formatter)
+        print(f"已批量导出 {len(paths)} 个 CSV 文件。")
+        state.history.add("批量导出CSV", "\n".join(paths))
+
+
+def menu_export(state: AppState) -> None:
+    run_submenu(state, "数据拆分与导出", [
+        ("按分类字段拆分并导出为 Excel 文件", op_split_excel, True),
+        ("导出为 CSV 文件（可拆分批量导出）", op_export_csv, True),
+    ])
+
+
+# ------------------------------------------------------------------ 6. history
+
+def op_show_history(state: AppState) -> None:
+    print(state.history.show())
+
+
+def op_save_history(state: AppState) -> None:
+    path = ask("请输入保存路径（默认 history.json）：") or "history.json"
+    count = state.history.save_to_file(path)
+    print(f"已保存 {count} 条历史记录到：{os.path.abspath(path)}")
+
+
+def op_load_history(state: AppState) -> None:
+    path = ask_nonempty("请输入历史记录文件路径：")
+    count = state.history.load_from_file(path)
+    print(f"已加载 {count} 条历史记录。")
+
+
+def op_save_record_text(state: AppState) -> None:
+    if len(state.history) == 0:
+        print("暂无历史记录。")
+        return
+    index = ask_int("请输入要保存的记录编号：", 1, len(state.history))
+    path = ask("请输入保存路径（默认 record.txt）：") or "record.txt"
+    written = state.history.export_record_text(index, path)
+    print(f"已保存到：{os.path.abspath(written)}")
+
+
+def menu_history(state: AppState) -> None:
+    run_submenu(state, "历史记录", [
+        ("查看历史记录", op_show_history, False),
+        ("保存历史记录到 JSON 文件", op_save_history, False),
+        ("加载历史记录文件", op_load_history, False),
+        ("将指定记录保存为文本文件", op_save_record_text, False),
+    ])
+
+
+# ------------------------------------------------------------------ main loop
+
+HANDLERS = {1: menu_import, 2: menu_format, 3: menu_cleaning,
+            4: menu_stats, 5: menu_export, 6: menu_history}
+
+
+def run_main_loop(state: AppState) -> None:
+    pending = None
+    while True:
+        try:
+            if pending is None:
+                choice = choose("主菜单", MAIN_MENU_ITEMS, back_label="退出程序")
+            else:
+                choice, pending = pending, None
+            if choice == 0:
+                print("感谢使用，再见！")
+                return
+            HANDLERS[choice](state)
+        except SwitchRequest as request:
+            pending = request.target
+
+
+def main() -> None:
+    print("欢迎使用命令行数据预处理与分析工具")
+    state = AppState()
+    run_main_loop(state)
+
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="src/main.py">
+"""Program entry point: python src/main.py"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    main()
+</file>

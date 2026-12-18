@@ -1,0 +1,132 @@
+"""Lottery execution using weighted random sampling (A-Res algorithm)."""
+
+import math
+import random
+import threading
+from datetime import datetime
+
+
+class LotteryEngine:
+    """Runs the multi-prize draw without user input."""
+
+    ALGORITHM_NAME = "A-Res"
+    WAIT_NOTICE_SECONDS = 3.0
+    VALID_WEIGHT_RULES = ("equal", "score", "tenure")
+
+    def __init__(self, seed=None):
+        self._rng = random.Random(seed)
+        self.draw_time = None
+
+    def execute_lottery(self, employees, prizes) -> dict:
+        """
+        Execute the draw in prize order.
+
+        employees: list of dicts with keys name, employee_id, score, tenure.
+        prizes: list of dicts with keys name, quantity, weight_rule, allow_duplicate.
+        Returns an ordered dict mapping prize name to the list of winning employee dicts.
+        """
+        self._validate_inputs(employees, prizes)
+        self.draw_time = datetime.now()
+
+        total = len(prizes)
+        excluded_ids = set()
+        results = {}
+
+        for index, prize in enumerate(prizes, start=1):
+            name = prize["name"]
+            print(f"Drawing {name} ({index}/{total})...")
+
+            candidates = [e for e in employees if e["employee_id"] not in excluded_ids]
+            winners = self._draw_prize(candidates, prize)
+
+            if winners is None:
+                print(
+                    f"Not enough candidates for '{name}' "
+                    f"(requested {prize['quantity']}). The draw for this prize is terminated."
+                )
+                results[name] = []
+                continue
+
+            results[name] = winners
+            if not prize["allow_duplicate"]:
+                excluded_ids.update(w["employee_id"] for w in winners)
+
+        return results
+
+    def compute_weights(self, candidates, weight_rule: str) -> list:
+        """
+        Individual weight = individual metric value / total metric value.
+        'equal' gives every candidate the same weight.
+        Falls back to uniform weights if the total metric value is zero.
+        """
+        n = len(candidates)
+        if n == 0:
+            return []
+        if weight_rule == "equal":
+            return [1.0 / n] * n
+
+        metric = "score" if weight_rule == "score" else "tenure"
+        values = [max(0.0, float(c[metric])) for c in candidates]
+        total = sum(values)
+        if total <= 0:
+            print(f"Note: total {metric} is zero; falling back to uniform weighting.")
+            return [1.0 / n] * n
+        return [v / total for v in values]
+
+    def _draw_prize(self, candidates, prize):
+        """Return the selected winners, or None if there are not enough eligible candidates."""
+        weights = self.compute_weights(candidates, prize["weight_rule"])
+        eligible = [(c, w) for c, w in zip(candidates, weights) if w > 0]
+        quantity = prize["quantity"]
+        if len(eligible) < quantity:
+            return None
+
+        timer = threading.Timer(self.WAIT_NOTICE_SECONDS, self._print_wait_notice)
+        timer.daemon = True
+        timer.start()
+        try:
+            return self._a_res_sample(eligible, quantity)
+        finally:
+            timer.cancel()
+
+    def _a_res_sample(self, eligible, k: int) -> list:
+        """
+        A-Res weighted sampling without replacement.
+        Each item gets key = u^(1/w) with u ~ U(0,1]; the k items with the largest keys are selected.
+        Computed in log space as log(u)/w, which is order-equivalent and avoids underflow.
+        """
+        keyed = []
+        for candidate, weight in eligible:
+            u = 1.0 - self._rng.random()  # in (0, 1]
+            key = math.log(u) / weight
+            keyed.append((key, candidate))
+        keyed.sort(key=lambda item: item[0], reverse=True)
+        return [candidate for _, candidate in keyed[:k]]
+
+    @staticmethod
+    def _print_wait_notice() -> None:
+        print("Drawing, please wait...")
+
+    def _validate_inputs(self, employees, prizes) -> None:
+        if not employees:
+            raise ValueError("No employees available for the draw.")
+        required = ("name", "employee_id", "score", "tenure")
+        for emp in employees:
+            if any(key not in emp for key in required):
+                raise ValueError("Employee record is missing required keys.")
+        if not prizes:
+            raise ValueError("At least one prize is required.")
+
+        names = set()
+        for prize in prizes:
+            name = prize.get("name")
+            if not name or name in names:
+                raise ValueError(f"Invalid or duplicate prize name: {name!r}")
+            names.add(name)
+            quantity = prize.get("quantity")
+            if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+                raise ValueError(f"Prize '{name}' must have a positive integer quantity.")
+            if prize.get("weight_rule") not in self.VALID_WEIGHT_RULES:
+                raise ValueError(f"Prize '{name}' has an invalid weight rule.")
+            if not isinstance(prize.get("allow_duplicate"), bool):
+                raise ValueError(f"Prize '{name}' must specify allow_duplicate as a boolean.")

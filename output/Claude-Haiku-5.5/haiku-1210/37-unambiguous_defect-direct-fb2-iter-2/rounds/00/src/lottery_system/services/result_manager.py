@@ -1,0 +1,89 @@
+"""Winner recording, ordering and CSV export."""
+
+import csv
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime
+
+from lottery_system.models import Prize, User
+
+_LEVEL_WORDS: list[tuple[str, int]] = [
+    ("first", 1),
+    ("second", 2),
+    ("third", 3),
+    ("fourth", 4),
+    ("fifth", 5),
+    ("sixth", 6),
+    ("seventh", 7),
+    ("eighth", 8),
+    ("ninth", 9),
+    ("tenth", 10),
+]
+
+
+@dataclass(frozen=True)
+class Winner:
+    """A winning record."""
+
+    user: User
+    prize_name: str
+
+
+def prize_level(name: str) -> float:
+    """Return numeric prize level (1 = highest). Unknown levels sort last."""
+    lowered = name.casefold()
+    for word, level in _LEVEL_WORDS:
+        if re.search(r"\b" + word + r"\b", lowered):
+            return level
+    return float("inf")
+
+
+def sort_prizes_by_level(prizes: list[Prize]) -> list[Prize]:
+    """Sort prizes from high level to low; ties keep configured order."""
+    indexed = list(enumerate(prizes))
+    indexed.sort(key=lambda item: (prize_level(item[1].name), item[0]))
+    return [prize for _, prize in indexed]
+
+
+class ResultManager:
+    """Stores winners in winning order and produces summaries/exports."""
+
+    def __init__(self) -> None:
+        self._winners: list[Winner] = []
+
+    def add_winner(self, user: User, prize: Prize) -> None:
+        self._winners.append(Winner(user=user, prize_name=prize.name))
+
+    def get_all_winners(self) -> list[Winner]:
+        return list(self._winners)
+
+    def get_winners_by_prize(self, prizes: list[Prize]) -> dict[str, list[Winner]]:
+        """Group winners by prize name, ordered by prize level (high to low).
+
+        Within each prize, winners keep their winning time order.
+        """
+        result: dict[str, list[Winner]] = {}
+        for prize in sort_prizes_by_level(prizes):
+            if prize.name in result:
+                continue
+            result[prize.name] = [w for w in self._winners if w.prize_name == prize.name]
+        return result
+
+    def export_to_csv(self, prizes: list[Prize]) -> tuple[bool, str]:
+        """Export the winner list as CSV text into a .txt file in the current directory."""
+        filename = f"awards_result_{datetime.now():%Y%m%d}.txt"
+        path = os.path.join(os.getcwd(), filename)
+        try:
+            grouped = self.get_winners_by_prize(prizes)
+            with open(path, "w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["Prize", "Order", "Name", "Department"])
+                for prize_name, winners in grouped.items():
+                    for order, winner in enumerate(winners, start=1):
+                        writer.writerow(
+                            [prize_name, order, winner.user.name, winner.user.department]
+                        )
+        except OSError as exc:
+            return False, f"Export failed: {exc}"
+        return True, f"Winner list successfully exported to {path}"

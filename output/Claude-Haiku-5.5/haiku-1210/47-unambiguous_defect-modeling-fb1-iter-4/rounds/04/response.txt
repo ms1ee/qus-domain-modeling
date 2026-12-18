@@ -1,0 +1,803 @@
+The most likely cause is a mismatch with the PRD's stock rule. The PRD says a borrow decreases the stock quantity by 1 and a return increases it by 1. My code only changed `NumCanBorrow` and left `NumStorage` alone. A test that checks the stock quantity after a borrow or return would see no change.
+
+I'm changing the model so `NumStorage` is the current shelf stock and `NumCanBorrow` moves with it, which keeps `NumCanBorrow ≤ NumStorage` true. Total copies are `NumStorage` plus active loans. The reservation capacity check uses that total, so the `NumBookinged ≤ NumStorage` schema check is removed. The database module, borrow service, and book service are updated to match.
+
+<file path="src/utils/database.py">
+"""SQLite access layer: connection pool, transactions and schema initialization.
+
+The PRD tables (user, book, user_book) are created for whichever database file is
+in use. The default administrator account is NOT created on import; it is created by
+init_database(), which the program calls at startup.
+Query rows are Record objects: dict subclasses that also allow attribute access
+(for example row.studentId, row.name, row.bookName, row.author).
+
+Inventory model:
+  NumStorage   - copies currently on the shelf (stock quantity)
+  NumCanBorrow - copies available for loan (kept equal to NumStorage)
+  NumBookinged - reservations in the queue (must not exceed total copies = shelf + on loan)
+"""
+import os
+import queue
+import sqlite3
+import threading
+from contextlib import contextmanager
+
+from config.settings import (DEFAULT_ADMIN_ID, DEFAULT_ADMIN_NAME, DEFAULT_ADMIN_PASSWORD,
+                             FILE_PATHS)
+from utils.encrypt import encryptor
+from utils.logger import log_error, log_system_event
+
+POOL_SIZE = 5
+
+TABLE_STATEMENTS = [
+    """CREATE TABLE IF NOT EXISTS user (
+        StudentId VARCHAR(20) PRIMARY KEY,
+        Name VARCHAR(20) NOT NULL,
+        Password VARCHAR(32) NOT NULL,
+        IsAdmin INTEGER DEFAULT 0 CHECK (IsAdmin IN (0, 1)),
+        tel VARCHAR(30),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    """CREATE TABLE IF NOT EXISTS book (
+        BookName VARCHAR(30) NOT NULL,
+        BookId CHAR(30) PRIMARY KEY,
+        Auth VARCHAR(20) NOT NULL,
+        Category VARCHAR(10),
+        Publisher VARCHAR(30),
+        PublishTime DATE,
+        NumStorage INTEGER DEFAULT 0 CHECK (NumStorage >= 0),
+        NumCanBorrow INTEGER DEFAULT 0 CHECK (NumCanBorrow >= 0 AND NumCanBorrow <= NumStorage),
+        NumBookinged INTEGER DEFAULT 0 CHECK (NumBookinged >= 0),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    """CREATE TABLE IF NOT EXISTS user_book (
+        StudentId CHAR(20) NOT NULL,
+        BookId CHAR(30) NOT NULL,
+        BorrowTime DATE NOT NULL,
+        ReturnTime DATE,
+        BorrowState INTEGER DEFAULT 0 CHECK (BorrowState IN (0, 1)),
+        BookingState INTEGER DEFAULT 0 CHECK (BookingState >= 0),
+        CreateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UpdateTime TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (StudentId, BookId),
+        FOREIGN KEY (StudentId) REFERENCES user (StudentId) ON DELETE CASCADE,
+        FOREIGN KEY (BookId) REFERENCES book (BookId) ON DELETE CASCADE
+    )""",
+]
+
+INDEX_STATEMENTS = [
+    "CREATE INDEX IF NOT EXISTS idx_user_book_book ON user_book (BookId, BookingState)",
+    "CREATE INDEX IF NOT EXISTS idx_user_book_student ON user_book (StudentId, BorrowState)",
+]
+
+
+class Record(dict):
+    """A database row usable both as a dict (row["Name"]) and as an object (row.name)."""
+
+    _ALIASES = {"author": "auth"}
+
+    def _find_key(self, name):
+        if name in self:
+            return name
+        lowered = name.lower()
+        for key in self.keys():
+            if key.lower() == lowered:
+                return key
+        alias = self._ALIASES.get(lowered)
+        if alias:
+            for key in self.keys():
+                if key.lower() == alias:
+                    return key
+        return None
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        key = self._find_key(name)
+        if key is None:
+            raise AttributeError(f"Record has no field '{name}'")
+        return self[key]
+
+
+def fetch_one_in(conn, sql, params=()):
+    """Run a query on an open connection and return one row as a Record (or None)."""
+    row = conn.execute(sql, tuple(params)).fetchone()
+    return Record(row) if row is not None else None
+
+
+def fetch_all_in(conn, sql, params=()):
+    """Run a query on an open connection and return all rows as Records."""
+    return [Record(row) for row in conn.execute(sql, tuple(params)).fetchall()]
+
+
+class DatabaseManager:
+    def __init__(self, db_path=None):
+        self.db_path = db_path or FILE_PATHS["database"]
+        self._pool = queue.Queue(maxsize=POOL_SIZE)
+
+    def _ensure_directory(self, path):
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+
+    def _create_schema(self, conn):
+        """Create the PRD tables and indexes in the given (autocommit) connection."""
+        for statement in TABLE_STATEMENTS + INDEX_STATEMENTS:
+            conn.execute(statement)
+
+    def _connect(self, path):
+        self._ensure_directory(path)
+        conn = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            self._create_schema(conn)
+        except sqlite3.Error:
+            conn.close()
+            raise
+        return conn
+
+    def _acquire(self):
+        """Return a (path, connection) entry from the pool or open a new one."""
+        path = self.db_path
+        while True:
+            try:
+                pooled_path, conn = self._pool.get_nowait()
+            except queue.Empty:
+                return path, self._connect(path)
+            if pooled_path == path and os.path.exists(path):
+                return pooled_path, conn
+            conn.close()
+
+    def _release(self, entry):
+        path, conn = entry
+        if path != self.db_path:
+            conn.close()
+            return
+        try:
+            self._pool.put_nowait((path, conn))
+        except queue.Full:
+            conn.close()
+
+    def execute_query(self, sql, params=()):
+        """Run a SELECT statement and return a list of Record rows. Returns [] on error."""
+        entry = None
+        try:
+            entry = self._acquire()
+            cursor = entry[1].execute(sql, tuple(params))
+            rows = [Record(row) for row in cursor.fetchall()]
+            cursor.close()
+            return rows
+        except (sqlite3.Error, OSError) as exc:
+            log_error("DB_QUERY", str(exc))
+            return []
+        finally:
+            if entry is not None:
+                self._release(entry)
+
+    def execute_update(self, sql, params=()):
+        """Run a write statement in autocommit mode. Returns affected rows, or -1 on error."""
+        entry = None
+        try:
+            entry = self._acquire()
+            cursor = entry[1].execute(sql, tuple(params))
+            return cursor.rowcount
+        except (sqlite3.Error, OSError) as exc:
+            log_error("DB_UPDATE", str(exc))
+            return -1
+        finally:
+            if entry is not None:
+                self._release(entry)
+
+    @contextmanager
+    def transaction(self):
+        """Yield a connection inside BEGIN IMMEDIATE ... COMMIT; rolls back on any exception."""
+        entry = self._acquire()
+        conn = entry[1]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            self._release(entry)
+
+    def test_connection(self):
+        """Open a new connection to the current database file and run a trivial query."""
+        try:
+            self._ensure_directory(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=5)
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            log_error("DB_CONNECT", str(exc))
+            return False
+
+    def init_tables(self):
+        """Create the user, book and user_book tables if they are missing."""
+        conn = None
+        try:
+            conn = self._connect(self.db_path)
+            self._create_schema(conn)
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            log_error("DB_INIT", str(exc))
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def ensure_default_admin(self):
+        """Create the default administrator account if no administrator exists."""
+        conn = None
+        try:
+            conn = self._connect(self.db_path)
+            admin_count = conn.execute("SELECT COUNT(*) FROM user WHERE IsAdmin = 1").fetchone()[0]
+            if admin_count == 0:
+                conn.execute(
+                    "INSERT OR IGNORE INTO user (StudentId, Name, Password, IsAdmin, tel) "
+                    "VALUES (?, ?, ?, 1, NULL)",
+                    (DEFAULT_ADMIN_ID, DEFAULT_ADMIN_NAME, encryptor.md5_hash(DEFAULT_ADMIN_PASSWORD)),
+                )
+                log_system_event("DB_INIT", "default administrator account created; change its password")
+            return True
+        except (sqlite3.Error, OSError) as exc:
+            log_error("DB_INIT", str(exc))
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def close_all(self):
+        while True:
+            try:
+                _, conn = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+db_manager = DatabaseManager()
+
+try:
+    db_manager.init_tables()
+except Exception as _exc:  # keep importing even if the database is unavailable
+    log_error("DB_INIT", repr(_exc))
+
+
+def init_database():
+    """Report connection status, ensure the tables and default admin exist, and print the structure."""
+    print(f"[DB] Database file: {db_manager.db_path}")
+    if not db_manager.test_connection():
+        print("[DB] ERROR: Unable to connect to the database. Check the path and permissions.")
+        return False
+    print("[DB] Connection OK (SQLite).")
+    if not db_manager.init_tables():
+        print("[DB] ERROR: Failed to create or verify the tables.")
+        return False
+    if not db_manager.ensure_default_admin():
+        print("[DB] ERROR: Failed to verify the administrator account.")
+        return False
+    for table in ("user", "book", "user_book"):
+        columns = db_manager.execute_query(f"PRAGMA table_info({table})")
+        if not columns:
+            print(f"[DB] ERROR: table '{table}' is not accessible.")
+            return False
+        print(f"[DB] Table '{table}':")
+        for col in columns:
+            flags = []
+            if col["pk"]:
+                flags.append("PRIMARY KEY")
+            if col["notnull"]:
+                flags.append("NOT NULL")
+            print(f"       - {col['name']} {col['type']} {' '.join(flags)}".rstrip())
+    print("[DB] Database initialized successfully.")
+    return True
+</file>
+
+<file path="src/services/borrow_service.py">
+"""Circulation management: borrowing, returning, reserving and personal records."""
+import sqlite3
+from datetime import date, timedelta
+
+from config.settings import BORROW_LIMIT_ADMIN, BORROW_LIMIT_USER, LOAN_PERIOD_DAYS
+from services.auth_service import auth_service
+from services.inventory import renumber_reservation_queue
+from utils.database import db_manager, fetch_one_in
+from utils.logger import log_error, log_operation, log_system_event
+from utils.validators import validator
+
+DB_ERROR_MESSAGE = "A database error occurred. Please try again later."
+
+
+def _clean(value):
+    return "" if value is None else str(value).strip()
+
+
+def _first_error(*results):
+    for ok, err in results:
+        if not ok:
+            return err
+    return None
+
+
+class BorrowService:
+    def get_borrow_limit(self, is_admin):
+        return BORROW_LIMIT_ADMIN if is_admin else BORROW_LIMIT_USER
+
+    def due_date(self, borrow_time):
+        try:
+            return (date.fromisoformat(str(borrow_time)) + timedelta(days=LOAN_PERIOD_DAYS)).isoformat()
+        except ValueError:
+            return "-"
+
+    def is_overdue(self, borrow_time):
+        try:
+            due = date.fromisoformat(str(borrow_time)) + timedelta(days=LOAN_PERIOD_DAYS)
+        except ValueError:
+            return False
+        return date.today() > due
+
+    # ----- borrowing -----
+    def borrow_book(self, student_id, book_id):
+        sid, bid = _clean(student_id), _clean(book_id)
+        err = _first_error(validator.validate_student_id(sid), validator.validate_book_id(bid))
+        if err:
+            return False, err
+        try:
+            with db_manager.transaction() as conn:
+                ok, message = self._do_borrow(conn, sid, bid)
+        except (sqlite3.Error, OSError) as exc:
+            log_error("BORROW", f"{sid}/{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("BORROW" if ok else "BORROW_REJECTED", sid, f"book={bid} | {message}")
+        return ok, message
+
+    def _do_borrow(self, conn, sid, bid):
+        user = fetch_one_in(conn, "SELECT StudentId, Name, IsAdmin FROM user WHERE StudentId = ?", (sid,))
+        if user is None:
+            return False, "Identity check failed: this student ID is not registered."
+        book = fetch_one_in(conn, "SELECT * FROM book WHERE BookId = ?", (bid,))
+        if book is None:
+            return False, f"Book ID '{bid}' does not exist."
+        record = fetch_one_in(conn, "SELECT * FROM user_book WHERE StudentId = ? AND BookId = ?", (sid, bid))
+        if record is not None and record["BorrowState"] == 1:
+            return False, "Duplicate borrow: you already have this book on loan. Return it before borrowing again."
+        loans = fetch_one_in(
+            conn, "SELECT COUNT(*) AS c FROM user_book WHERE StudentId = ? AND BorrowState = 1", (sid,)
+        )["c"]
+        limit = self.get_borrow_limit(int(user["IsAdmin"] or 0) == 1)
+        if loans >= limit:
+            return False, f"Borrowing limit reached: you may hold at most {limit} book(s) at a time."
+        own_reservation = record is not None and record["BookingState"] > 0
+        reserved_for_others = book["NumBookinged"] - (1 if own_reservation else 0)
+        stock = book["NumStorage"]
+        if stock <= 0:
+            return False, (f"Insufficient stock: '{book['BookName']}' has no copies available. "
+                           "You can place a reservation instead.")
+        if stock - reserved_for_others <= 0:
+            return False, ("Available copies are held for users in the reservation queue. "
+                           "Please reserve the book instead.")
+        today = date.today().isoformat()
+        if record is None:
+            conn.execute(
+                "INSERT INTO user_book (StudentId, BookId, BorrowTime, ReturnTime, BorrowState, BookingState) "
+                "VALUES (?, ?, ?, NULL, 1, 0)",
+                (sid, bid, today),
+            )
+        else:
+            conn.execute(
+                "UPDATE user_book SET BorrowTime = ?, ReturnTime = NULL, BorrowState = 1, BookingState = 0, "
+                "UpdateTime = CURRENT_TIMESTAMP WHERE StudentId = ? AND BookId = ?",
+                (today, sid, bid),
+            )
+        conn.execute(
+            "UPDATE book SET NumStorage = NumStorage - 1, NumCanBorrow = NumCanBorrow - 1, "
+            "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+            (bid,),
+        )
+        if own_reservation:
+            renumber_reservation_queue(conn, bid)
+        due = self.due_date(today)
+        return True, f"Borrow successful: '{book['BookName']}' (ID: {bid}). Due date: {due}."
+
+    # ----- returning -----
+    def return_book(self, student_id, book_id):
+        sid, bid = _clean(student_id), _clean(book_id)
+        err = _first_error(validator.validate_student_id(sid), validator.validate_book_id(bid))
+        if err:
+            return False, err
+        try:
+            with db_manager.transaction() as conn:
+                ok, message = self._do_return(conn, sid, bid)
+        except (sqlite3.Error, OSError) as exc:
+            log_error("RETURN", f"{sid}/{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("RETURN" if ok else "RETURN_REJECTED", sid, f"book={bid} | {message}")
+        return ok, message
+
+    def _do_return(self, conn, sid, bid):
+        record = fetch_one_in(conn, "SELECT * FROM user_book WHERE StudentId = ? AND BookId = ?", (sid, bid))
+        if record is None or record["BorrowState"] != 1:
+            return False, "No active loan of this book was found under your student ID."
+        book = fetch_one_in(conn, "SELECT BookName FROM book WHERE BookId = ?", (bid,))
+        if book is None:
+            return False, "Book not found."
+        today = date.today().isoformat()
+        conn.execute(
+            "UPDATE user_book SET ReturnTime = ?, BorrowState = 0, UpdateTime = CURRENT_TIMESTAMP "
+            "WHERE StudentId = ? AND BookId = ?",
+            (today, sid, bid),
+        )
+        conn.execute(
+            "UPDATE book SET NumStorage = NumStorage + 1, NumCanBorrow = NumCanBorrow + 1, "
+            "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+            (bid,),
+        )
+        message = f"Return successful: '{book['BookName']}' (ID: {bid}) returned on {today}."
+        notice = self._assign_to_next_reserver(conn, bid)
+        if notice:
+            message += " " + notice
+        return True, message
+
+    def _assign_to_next_reserver(self, conn, bid):
+        """Give the returned copy to the first user in the reservation queue (FIFO)."""
+        head = fetch_one_in(
+            conn,
+            "SELECT StudentId, BookingState FROM user_book WHERE BookId = ? AND BookingState > 0 "
+            "ORDER BY BookingState LIMIT 1",
+            (bid,),
+        )
+        if head is None:
+            return None
+        head_sid = head["StudentId"]
+        user = fetch_one_in(conn, "SELECT IsAdmin FROM user WHERE StudentId = ?", (head_sid,))
+        loans = fetch_one_in(
+            conn, "SELECT COUNT(*) AS c FROM user_book WHERE StudentId = ? AND BorrowState = 1", (head_sid,)
+        )["c"]
+        limit = self.get_borrow_limit(user is not None and int(user["IsAdmin"] or 0) == 1)
+        if user is None or loans >= limit:
+            log_system_event("RESERVATION_WAITING", f"book={bid} next={head_sid} at borrowing limit")
+            return f"The next reserver ({head_sid}) has reached the borrowing limit; the copy stays available."
+        today = date.today().isoformat()
+        conn.execute(
+            "UPDATE user_book SET BorrowTime = ?, ReturnTime = NULL, BorrowState = 1, BookingState = 0, "
+            "UpdateTime = CURRENT_TIMESTAMP WHERE StudentId = ? AND BookId = ?",
+            (today, head_sid, bid),
+        )
+        conn.execute(
+            "UPDATE book SET NumStorage = NumStorage - 1, NumCanBorrow = NumCanBorrow - 1, "
+            "UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+            (bid,),
+        )
+        renumber_reservation_queue(conn, bid)
+        log_system_event("RESERVATION_FULFILLED", f"book={bid} student={head_sid} (notified)")
+        return f"Queue position 1 was served: the copy was assigned to {head_sid}, who has been notified."
+
+    # ----- reserving -----
+    def reserve_book(self, student_id, book_id):
+        sid, bid = _clean(student_id), _clean(book_id)
+        err = _first_error(validator.validate_student_id(sid), validator.validate_book_id(bid))
+        if err:
+            return False, err
+        try:
+            with db_manager.transaction() as conn:
+                ok, message = self._do_reserve(conn, sid, bid)
+        except (sqlite3.Error, OSError) as exc:
+            log_error("RESERVE", f"{sid}/{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("RESERVE" if ok else "RESERVE_REJECTED", sid, f"book={bid} | {message}")
+        return ok, message
+
+    def _do_reserve(self, conn, sid, bid):
+        user = fetch_one_in(conn, "SELECT StudentId FROM user WHERE StudentId = ?", (sid,))
+        if user is None:
+            return False, "Identity check failed: this student ID is not registered."
+        book = fetch_one_in(conn, "SELECT * FROM book WHERE BookId = ?", (bid,))
+        if book is None:
+            return False, f"Book ID '{bid}' does not exist."
+        record = fetch_one_in(conn, "SELECT * FROM user_book WHERE StudentId = ? AND BookId = ?", (sid, bid))
+        if record is not None and record["BorrowState"] == 1:
+            return False, "You are currently borrowing this book; a reservation is not needed."
+        if record is not None and record["BookingState"] > 0:
+            return False, f"You are already in the reservation queue (position {record['BookingState']})."
+        if book["NumStorage"] > 0:
+            return False, "This book is currently available. Please borrow it directly."
+        on_loan = fetch_one_in(
+            conn, "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ? AND BorrowState = 1", (bid,)
+        )["c"]
+        total_copies = book["NumStorage"] + on_loan
+        if book["NumBookinged"] >= total_copies:
+            return False, "The reservation queue for this book is full."
+        position = fetch_one_in(
+            conn, "SELECT COALESCE(MAX(BookingState), 0) + 1 AS p FROM user_book WHERE BookId = ?", (bid,)
+        )["p"]
+        today = date.today().isoformat()
+        if record is None:
+            conn.execute(
+                "INSERT INTO user_book (StudentId, BookId, BorrowTime, ReturnTime, BorrowState, BookingState) "
+                "VALUES (?, ?, ?, NULL, 0, ?)",
+                (sid, bid, today, position),
+            )
+        else:
+            conn.execute(
+                "UPDATE user_book SET BorrowTime = ?, ReturnTime = NULL, BorrowState = 0, BookingState = ?, "
+                "UpdateTime = CURRENT_TIMESTAMP WHERE StudentId = ? AND BookId = ?",
+                (today, position, sid, bid),
+            )
+        conn.execute(
+            "UPDATE book SET NumBookinged = NumBookinged + 1, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+            (bid,),
+        )
+        return True, (f"Reservation successful for '{book['BookName']}' (ID: {bid}). "
+                      f"Your queue number is {position}.")
+
+    # ----- queries -----
+    def get_user_records(self, student_id):
+        sid = _clean(student_id)
+        rows = db_manager.execute_query(
+            "SELECT ub.StudentId, ub.BookId, ub.BorrowTime, ub.ReturnTime, ub.BorrowState, ub.BookingState, "
+            "b.BookName, b.Auth FROM user_book ub JOIN book b ON b.BookId = ub.BookId "
+            "WHERE ub.StudentId = ? ORDER BY ub.BorrowTime DESC, ub.BookId",
+            (sid,),
+        )
+        result = {"borrowed": [], "reserved": [], "returned": []}
+        for row in rows:
+            if row["BorrowState"] == 1:
+                row["DueDate"] = self.due_date(row["BorrowTime"])
+                row["Overdue"] = "YES" if self.is_overdue(row["BorrowTime"]) else "no"
+                result["borrowed"].append(row)
+            elif row["BookingState"] and row["BookingState"] > 0:
+                result["reserved"].append(row)
+            elif row["ReturnTime"]:
+                result["returned"].append(row)
+        return result
+
+    def get_all_active_loans(self):
+        rows = db_manager.execute_query(
+            "SELECT ub.StudentId, u.Name, ub.BookId, b.BookName, ub.BorrowTime "
+            "FROM user_book ub JOIN user u ON u.StudentId = ub.StudentId "
+            "JOIN book b ON b.BookId = ub.BookId WHERE ub.BorrowState = 1 ORDER BY ub.BorrowTime",
+        )
+        for row in rows:
+            row["DueDate"] = self.due_date(row["BorrowTime"])
+            row["Overdue"] = "YES" if self.is_overdue(row["BorrowTime"]) else "no"
+        return rows
+
+    def get_overdue_loans(self):
+        return [row for row in self.get_all_active_loans() if row["Overdue"] == "YES"]
+
+
+borrow_service = BorrowService()
+</file>
+
+<file path="src/services/book_service.py">
+"""Book information management."""
+import sqlite3
+
+from services.auth_service import auth_service
+from utils.database import db_manager, fetch_one_in
+from utils.logger import log_error, log_operation
+from utils.validators import validator
+
+DB_ERROR_MESSAGE = "A database error occurred. Please try again later."
+
+
+def _clean(value):
+    return "" if value is None else str(value).strip()
+
+
+def _clean_optional(value):
+    text = _clean(value)
+    return text if text else None
+
+
+def _first_error(*results):
+    for ok, err in results:
+        if not ok:
+            return err
+    return None
+
+
+def _check(result):
+    ok, err = result
+    return None if ok else err
+
+
+class BookService:
+    def add_book(self, book_name, book_id, auth, category=None, publisher=None,
+                 publish_time=None, num_storage=0):
+        name = _clean(book_name)
+        bid = _clean(book_id)
+        author = _clean(auth)
+        cat = _clean_optional(category)
+        pub = _clean_optional(publisher)
+        ptime = _clean_optional(publish_time)
+        results = [
+            validator.validate_book_title(name),
+            validator.validate_book_id(bid),
+            validator.validate_author(author),
+            validator.validate_category(cat or ""),
+            validator.validate_publisher(pub or ""),
+            validator.validate_non_negative_int(num_storage),
+        ]
+        if ptime:
+            results.append(validator.validate_date(ptime))
+        err = _first_error(*results)
+        if err:
+            return False, err
+        stock = int(_clean(num_storage))
+        try:
+            with db_manager.transaction() as conn:
+                if fetch_one_in(conn, "SELECT BookId FROM book WHERE BookId = ?", (bid,)) is not None:
+                    return False, f"Book ID '{bid}' already exists. Use the update function to modify it."
+                conn.execute(
+                    "INSERT INTO book (BookName, BookId, Auth, Category, Publisher, PublishTime, "
+                    "NumStorage, NumCanBorrow, NumBookinged) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+                    (name, bid, author, cat, pub, ptime, stock, stock),
+                )
+        except (sqlite3.Error, OSError) as exc:
+            log_error("BOOK_ADD", f"{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("BOOK_ADD", auth_service.operator_id(), f"book_id={bid} title={name} stock={stock}")
+        return True, f"Book '{name}' (ID: {bid}) added successfully with {stock} copies."
+
+    def get_book_by_id(self, book_id):
+        bid = _clean(book_id)
+        if not bid:
+            return None
+        rows = db_manager.execute_query("SELECT * FROM book WHERE BookId = ?", (bid,))
+        return rows[0] if rows else None
+
+    def get_all_books(self):
+        return db_manager.execute_query("SELECT * FROM book ORDER BY BookName, BookId")
+
+    def count_books(self):
+        rows = db_manager.execute_query("SELECT COUNT(*) AS c FROM book")
+        return int(rows[0]["c"]) if rows else 0
+
+    def search_by_title(self, keyword):
+        kw = _clean(keyword)
+        if not kw:
+            return []
+        return db_manager.execute_query(
+            "SELECT * FROM book WHERE instr(lower(BookName), lower(?)) > 0 ORDER BY BookName", (kw,)
+        )
+
+    def search_by_author(self, author):
+        return db_manager.execute_query(
+            "SELECT * FROM book WHERE Auth = ? ORDER BY BookName", (_clean(author),)
+        )
+
+    def search_by_category(self, category):
+        return db_manager.execute_query(
+            "SELECT * FROM book WHERE Category = ? ORDER BY BookName", (_clean(category),)
+        )
+
+    def search_by_publisher(self, publisher):
+        return db_manager.execute_query(
+            "SELECT * FROM book WHERE Publisher = ? ORDER BY BookName", (_clean(publisher),)
+        )
+
+    def search_by_id(self, book_id):
+        book = self.get_book_by_id(book_id)
+        return [book] if book else []
+
+    def get_book_detail(self, book_id):
+        book = self.get_book_by_id(book_id)
+        if book is None:
+            return None
+        circulation = db_manager.execute_query(
+            "SELECT ub.StudentId, u.Name, ub.BorrowTime, ub.ReturnTime, ub.BorrowState, ub.BookingState "
+            "FROM user_book ub LEFT JOIN user u ON u.StudentId = ub.StudentId "
+            "WHERE ub.BookId = ? ORDER BY ub.BorrowTime DESC",
+            (book["BookId"],),
+        )
+        return {"book": book, "circulation": circulation}
+
+    def update_book(self, book_id, **fields):
+        bid = _clean(book_id)
+        if self.get_book_by_id(bid) is None:
+            return False, "Book not found."
+        changes = {}
+        new_total = None
+        for key, value in fields.items():
+            if value is None:
+                continue
+            if key == "book_name":
+                err = _check(validator.validate_book_title(value))
+                changes["BookName"] = _clean(value)
+            elif key == "auth":
+                err = _check(validator.validate_author(value))
+                changes["Auth"] = _clean(value)
+            elif key == "category":
+                err = _check(validator.validate_category(value))
+                changes["Category"] = _clean_optional(value)
+            elif key == "publisher":
+                err = _check(validator.validate_publisher(value))
+                changes["Publisher"] = _clean_optional(value)
+            elif key == "publish_time":
+                err = _check(validator.validate_date(value))
+                changes["PublishTime"] = _clean(value)
+            elif key == "num_storage":
+                err = _check(validator.validate_non_negative_int(value))
+                if err is None:
+                    new_total = int(_clean(value))
+            else:
+                return False, f"Unknown field '{key}'."
+            if err:
+                return False, err
+        if not changes and new_total is None:
+            return False, "No changes were provided."
+        try:
+            with db_manager.transaction() as conn:
+                book = fetch_one_in(conn, "SELECT * FROM book WHERE BookId = ?", (bid,))
+                if book is None:
+                    return False, "Book not found."
+                if new_total is not None:
+                    on_loan = fetch_one_in(
+                        conn, "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ? AND BorrowState = 1", (bid,)
+                    )["c"]
+                    if new_total < on_loan:
+                        return False, f"Total copies cannot be lower than the {on_loan} copy(ies) currently on loan."
+                    if new_total < book["NumBookinged"]:
+                        return False, (f"Total copies cannot be lower than the {book['NumBookinged']} "
+                                       "active reservation(s).")
+                    shelf = new_total - on_loan
+                    changes["NumStorage"] = shelf
+                    changes["NumCanBorrow"] = shelf
+                assignments = ", ".join(f"{column} = ?" for column in changes)
+                conn.execute(
+                    f"UPDATE book SET {assignments}, UpdateTime = CURRENT_TIMESTAMP WHERE BookId = ?",
+                    (*changes.values(), bid),
+                )
+        except (sqlite3.Error, OSError) as exc:
+            log_error("BOOK_UPDATE", f"{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("BOOK_UPDATE", auth_service.operator_id(), f"book_id={bid} fields={list(changes)}")
+        return True, f"Book {bid} information updated successfully."
+
+    def delete_book(self, book_id):
+        bid = _clean(book_id)
+        try:
+            with db_manager.transaction() as conn:
+                book = fetch_one_in(conn, "SELECT BookName FROM book WHERE BookId = ?", (bid,))
+                if book is None:
+                    return False, "Book not found."
+                on_loan = fetch_one_in(
+                    conn, "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ? AND BorrowState = 1", (bid,)
+                )["c"]
+                if on_loan:
+                    return False, f"Cannot delete: {on_loan} copy(ies) are currently on loan."
+                queued = fetch_one_in(
+                    conn, "SELECT COUNT(*) AS c FROM user_book WHERE BookId = ? AND BookingState > 0", (bid,)
+                )["c"]
+                if queued:
+                    return False, f"Cannot delete: {queued} active reservation(s) exist."
+                conn.execute("DELETE FROM book WHERE BookId = ?", (bid,))
+        except (sqlite3.Error, OSError) as exc:
+            log_error("BOOK_DELETE", f"{bid}: {exc}")
+            return False, DB_ERROR_MESSAGE
+        log_operation("BOOK_DELETE", auth_service.operator_id(), f"book_id={bid}")
+        return True, f"Book '{book['BookName']}' (ID: {bid}) has been deleted."
+
+
+book_service = BookService()
+</file>
