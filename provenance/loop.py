@@ -35,10 +35,10 @@ COVERAGE_TIMEOUT = 180  # seconds for the coverage re-run of one round
 
 ## Name of this level 3 definition, recorded with every run. "kgonly": level 2 + KG evidence only
 ## (an ablation; the team's LM Studio runner has a richer level 3, kg_policy=pg-3665973-code-repair-v5).
-KG_POLICY = "kgonly-v1"
+KG_POLICY = "kgonly-v1.1"  # v1.1: timed-out items are included (v1 left them out; kg-1216 used v1)
 
 ## every non-passing item, as in the level 2 list of failed items
-NOT_PASS = ("fail", "error", "skip")
+NOT_PASS = ("fail", "error", "skip", "timeout")
 
 PARAMS = dict(DEFAULTS, reach="coverage", granularity="function")
 
