@@ -29,17 +29,34 @@ class Item:
         return f"{self.section}-b{self.idx}"
 
 
+def split_sentences(text):
+    """Sentences of a prose paragraph. A period inside a quoted message ("Permission denied.") or before a
+    lower-case word does not end a sentence; this matches the sentence index of the defect logs (task 43)."""
+    out, start = [], 0
+    for m in re.finditer(r'(?<=[.!?])["\'`)]?\s+', text):
+        nxt = text[m.end():m.end() + 1]
+        if text[:m.end()].count('"') % 2 == 0 and not nxt.islower():
+            out.append(text[start:m.end()].strip())
+            start = m.end()
+    if text[start:].strip():
+        out.append(text[start:].strip())
+    return out
+
+
 def parse_items(path):
     """Chapter-2 bullets with their own terms and context terms.
 
     Context = the section heading and the parent bullets (by indentation). A
     sub-bullet such as "Basic Tier: 0-5 kilometers" names its subject only in
     its parent ("fare calculation ... fare tiers"), so the context carries it.
+    When chapter 2 has no bullets (prose paragraphs, e.g. task 43), its
+    sentences are the items instead, as in the defect logs of such PRDs.
     """
     items, section, in_ch2, n = [], None, False, 0
     heading_terms, stack = [], []          # stack of (indent, terms)
+    prose = []                             # (section, heading terms, paragraph) for the fallback
     for line in open(path, encoding="utf-8"):
-        line = line.rstrip("\n")
+        line = line.rstrip("\n").rstrip("\r")
         m = _HEAD.match(line)
         if m:
             num = m.group(2)
@@ -63,6 +80,13 @@ def parse_items(path):
                 ctx.extend(t)
             items.append(Item(n, section, text, own, ctx))
             stack.append((indent, own))
+        elif line.strip():
+            prose.append((section, list(heading_terms), line.strip()))
+    if not items:
+        for sec, ctx, para in prose:
+            for text in split_sentences(para):
+                n += 1
+                items.append(Item(n, sec, text, terms(text), list(ctx)))
     return items
 
 
