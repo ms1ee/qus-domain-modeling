@@ -175,7 +175,10 @@ def index_tests(test_dir):
     for f in sorted(os.listdir(test_dir)):
         if not (f.startswith("test_") and f.endswith(".py")):
             continue
-        tree = ast.parse(open(os.path.join(test_dir, f), encoding="utf-8").read())
+        try:
+            tree = ast.parse(open(os.path.join(test_dir, f), encoding="utf-8").read())
+        except SyntaxError:  # e.g. a helper script in the tests folder that pytest never collects
+            continue
         alias = {}
         for n in ast.walk(tree):
             if isinstance(n, ast.ImportFrom):
