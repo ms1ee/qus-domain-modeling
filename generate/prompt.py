@@ -96,3 +96,10 @@ Use the PRD section number. One question per round is answered, together with th
 Otherwise, decide on the most likely cause and fix the program in this response.
 Output only the files you change, each with its complete content, in the same <file path="src/..."> format. Files you do not output are kept as they are.
 """
+
+## Oracle location (--oracle-loc, with feedback 2). DRAFT wording (oracle-loc-draft-v1), not yet agreed.
+## Names, for each failed item that a defect edit targets, where in the PRD the defect is, without the intended
+## requirement. A modified requirement is quoted as it stands in the PRD; a deleted one gives only its section.
+ORACLE_LOC_HEADER = "The product owner marked the PRD requirements that may be defective for these failed items (location only, the intended requirement is not given):"
+ORACLE_LOC_ITEM = '- %s: §%s "%s"'
+ORACLE_LOC_SECTION = "- %s: somewhere in §%s"

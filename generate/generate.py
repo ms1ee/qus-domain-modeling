@@ -12,6 +12,8 @@ import evaluate
 load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 CLARIFY_EDITS = []  # defect log edits for the simulated product owner (--clarify)
+ORACLE_EDITS = []   # defect log edits for the location oracle (--oracle-loc)
+ORACLE_RULE_LOC = "oracle-loc-draft-v1"
 FILE_BLOCK = re.compile(r'<file path="([^"]+)">\n?(.*?)</file>', re.DOTALL)
 FENCE = re.compile(r"^```[\w-]*\n(.*?)\n?```\s*$", re.DOTALL)
 
@@ -72,6 +74,24 @@ def write_src(src, files, rejected, cleanup, task, log_dir):
     print("  [*] Wrote %d file(s) under src/%s%s"
           % (len(files), ", rejected %s" % rejected if rejected else "",
              ", tag cleanup in %d file(s)" % len(cleanup) if cleanup else ""))
+
+
+def oracle_loc_text(score):
+    """Location oracle: for failed items targeted by a defect edit, where the defect is (not what was intended)."""
+    lines = []
+    for mid, item in score["items"].items():
+        if item["status"] == "pass":
+            continue
+        for e in ORACLE_EDITS:
+            if mid not in e.get("target_metrics", []):
+                continue
+            if e["modified"]:
+                text = " ".join(e["modified"].split()).lstrip("-*").strip()
+                lines.append(ORACLE_LOC_ITEM % (item["title"], e["section"], text))
+            else:
+                lines.append(ORACLE_LOC_SECTION % (item["title"], e["section"]))
+    lines = list(dict.fromkeys(lines))
+    return (ORACLE_LOC_HEADER + "\n" + "\n".join(lines)) if lines else None
 
 
 def feedback_text(score, level, kg_block=None):
@@ -136,6 +156,11 @@ def generate_with_feedback(llm, meta, codegen_prompt, run_dir, max_repairs, usag
             if not kg_meta.get("ok"):
                 print("  [Warning] KG evidence failed: %s" % kg_meta.get("error"))
         fb_text = feedback_text(score, meta["feedback"], kg_block)
+        if meta.get("oracle_loc"):
+            block = oracle_loc_text(score)
+            u["oracle_loc"] = {"rule": ORACLE_RULE_LOC, "lines": 0 if block is None else block.count("\n")}
+            if block:
+                fb_text += "\n\n" + block
         if meta.get("clarify"):
             if answers:
                 fb_text += "\n\n" + answers
@@ -203,6 +228,8 @@ def log_gen_info(outdir, args):
             f.write("KG policy: %s\n" % KG_POLICY)
             f.write("KG params: %s, render: linked %d, code %d, consts %d, conflicts %s\n"
                     % (json.dumps(PARAMS, sort_keys=True), MAX_LINKED, MAX_CODE, MAX_CONSTS, SHOW_CONFLICTS))
+        if args.oracle_loc:
+            f.write("Oracle location: %s\n" % ORACLE_RULE_LOC)
         if args.clarify:
             from clarify import ORACLE_RULE, MAX_QUESTIONS, MIN_SHARED, MIN_SHARED_NOSEC
             f.write("Clarify: %s, max questions %d, min shared %d/%d\n"
@@ -223,6 +250,8 @@ def main():
                         help="test feedback: 0 none, 1 passed count, 2 + failed item titles, "
                              "3 = 2 + KG evidence (provenance/loop.py)")
     parser.add_argument("--max-repairs", type=int, default=5, help="repair rounds (feedback 1, 2, 3)")
+    parser.add_argument("--oracle-loc", action="store_true",
+                        help="feedback 2 + location of the defect edits targeting each failed item (defect log)")
     parser.add_argument("--clarify", action="store_true",
                         help="repair turns may ask the product owner (generate/clarify.py); feedback 2 or 3")
     args = parser.parse_args()
@@ -242,13 +271,19 @@ def main():
     if args.clarify and args.feedback not in (2, 3):
         print("--clarify needs --feedback 2 or 3")
         exit(1)
-    global CLARIFY_EDITS
+    if args.oracle_loc and (args.feedback != 2 or args.clarify):
+        print("--oracle-loc needs --feedback 2 and no --clarify")
+        exit(1)
+    global CLARIFY_EDITS, ORACLE_EDITS
+    if args.oracle_loc:
+        from clarify import load_edits
+        ORACLE_EDITS = load_edits(BENCHMARK_DIR, args.task, args.prd)  # kept out of meta and result.json
     if args.clarify:
         from clarify import load_edits
         # the simulated product owner only; kept out of meta so it never reaches result.json or prompts
         CLARIFY_EDITS = load_edits(BENCHMARK_DIR, args.task, args.prd)
     pipeline = "modeling" if args.modeling else "direct"
-    fb = "-fb%d%s" % (args.feedback, "c" if args.clarify else "") if args.feedback else ""
+    fb = "-fb%d%s" % (args.feedback, "c" if args.clarify else ("o" if args.oracle_loc else "")) if args.feedback else ""
     for i in range(args.iters):
         run_dir = os.path.join(outdir, "%s-%s-%s%s-iter-%d" % (args.task, args.prd, pipeline, fb, i))
         if os.path.isfile(os.path.join(run_dir, "usage.json")):
@@ -260,7 +295,7 @@ def main():
             shutil.rmtree(run_dir)
         print("[*] Generating %s" % run_dir)
         meta = {"task": args.task, "prd": args.prd, "pipeline": pipeline,
-                "feedback": args.feedback, "iter": i, "clarify": args.clarify}
+                "feedback": args.feedback, "iter": i, "clarify": args.clarify, "oracle_loc": args.oracle_loc}
         run_once(llm, meta, prd, args.modeling, run_dir, args.max_repairs)
 
     print("All generations done!")
