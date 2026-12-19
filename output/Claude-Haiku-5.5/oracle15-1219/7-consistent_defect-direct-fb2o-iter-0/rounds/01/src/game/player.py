@@ -1,0 +1,46 @@
+"""Player profiles and profile management."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+
+
+class Player:
+    def __init__(self, player_id, name):
+        self.player_id = player_id
+        self.name = name
+
+    def __repr__(self):
+        return f"Player(player_id={self.player_id!r}, name={self.name!r})"
+
+
+class PlayerManager:
+    """Manages player profiles. Creating a new player ID is always allowed
+    (no limit on the number of profiles); only empty or duplicate names are rejected."""
+
+    def __init__(self, db_manager):
+        self.db = db_manager
+
+    def create_player(self, name):
+        """Create a profile. Returns None for empty or duplicate names."""
+        name = (name or "").strip()
+        if not name:
+            return None
+        try:
+            player_id = self.db.insert_player(name, int(time.time()))
+        except sqlite3.IntegrityError:
+            return None
+        return Player(player_id, name)
+
+    def delete_player(self, player_id):
+        return self.db.delete_player(player_id)
+
+    def get_player(self, player_id):
+        row = self.db.get_player(player_id)
+        if row is None:
+            return None
+        return Player(row["player_id"], row["name"])
+
+    def list_players(self):
+        return [Player(row["player_id"], row["name"]) for row in self.db.get_players()]

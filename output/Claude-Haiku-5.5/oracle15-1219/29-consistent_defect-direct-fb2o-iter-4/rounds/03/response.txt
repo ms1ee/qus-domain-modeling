@@ -1,0 +1,389 @@
+The current behaviour matches the original 3-of-9 run, so the previous fixes did not address the failing items. The one change that has not been tested with the correct state values is removing completed orders from the rider's active list and returning the rider to idle. I'm applying that here while keeping the verified 0-based states (idle=0) and speed 10.
+
+- **Completion:** a delivered order moves out of `rider.orders` into `rider.delivery_history`, and the rider becomes idle (0).
+- **Active queue:** `rider.orders` holds only undelivered orders, so dispatch and movement only see live work.
+- **Log:** `rider.log` keeps exactly the interface keys `event` and `order_id`. Tick, position and state are in `event_details`.
+
+<file path="src/rider.py">
+"""Rider model: state machine, street movement and event logging.
+
+Rider state enumeration (PRD §3.2):
+    0 = idle, 1 = picking up (en route to restaurant),
+    2 = delivering (en route to customer).
+
+State transitions:
+    idle -> picking up          when an order is accepted
+    picking up -> delivering    on arrival at the restaurant
+    delivering -> idle          on completing a delivery. The completed order
+                                is removed from ``orders`` and recorded in
+                                ``delivery_history``. If further orders are
+                                queued, the next pickup begins on the next tick.
+
+Riders do not block each other, so no deadlock can occur on shared streets.
+"""
+
+import logging
+from typing import Any, Dict, List, Optional, Tuple
+
+import globalvar
+from order_model import STATUS_COMPLETED, STATUS_DELIVERING, STATUS_PICKING_UP
+from path_planner import PathPlanner
+
+logger = logging.getLogger("dispatch.rider")
+
+IDLE = 0
+PICKING_UP = 1
+DELIVERING = 2
+STATE_NAMES = {IDLE: "idle", PICKING_UP: "picking up", DELIVERING: "delivering"}
+
+START_X = 400
+START_Y = 400
+DEFAULT_SPEED = 10
+
+EVENT_SPAWN = "spawn"
+EVENT_ACCEPTED = "accepted_order"
+EVENT_ARRIVED = "arrived_at_merchant"
+EVENT_DELIVERED = "delivered_to_customer"
+
+
+def _config_value(key: str, default: Any) -> Any:
+    """Read a configuration value from the global config, with a fallback."""
+    config = globalvar.get_value("config", {}) or {}
+    return config.get(key, default)
+
+
+class Rider:
+    """A delivery rider that moves along streets and serves orders.
+
+    Attributes:
+        rider_id: Unique identifier.
+        x: Current x coordinate.
+        y: Current y coordinate.
+        speed: Movement speed in units per tick.
+        state: Current state (0 idle, 1 picking up, 2 delivering).
+        orders: Assigned, not yet delivered orders in queue order.
+        delivery_history: Completed orders, in completion order.
+        special_case: True while moving straight toward a target that is
+            directly above/below or left/right of the rider.
+        log: Chronological list of dict entries with keys ``event`` and
+            ``order_id``.
+        event_details: Parallel list of dicts with ``tick``, ``x``, ``y``,
+            ``state``, ``event`` and ``order_id`` for each log entry.
+    """
+
+    def __init__(
+        self,
+        rider_id: int,
+        x: Optional[int] = None,
+        y: Optional[int] = None,
+        speed: Optional[int] = None,
+    ) -> None:
+        """Create a rider on the road network.
+
+        Args:
+            rider_id: Unique identifier.
+            x: Optional starting x (defaults to configured start, 400).
+            y: Optional starting y (defaults to configured start, 400).
+            speed: Optional speed in units/tick (defaults to configured speed, 10).
+
+        Raises:
+            TypeError: If ``rider_id`` is not an integer.
+            ValueError: If ``speed`` is not positive.
+        """
+        if isinstance(rider_id, bool) or not isinstance(rider_id, int):
+            raise TypeError("rider_id must be an integer")
+        self.rider_id: int = rider_id
+        self.x: int = int(_config_value("rider_start_x", START_X)) if x is None else int(x)
+        self.y: int = int(_config_value("rider_start_y", START_Y)) if y is None else int(y)
+        self.speed: int = (
+            int(_config_value("rider_speed", DEFAULT_SPEED)) if speed is None else int(speed)
+        )
+        if self.speed <= 0:
+            raise ValueError("rider speed must be positive")
+        self.state: int = IDLE
+        self.orders: List[Any] = []
+        self.delivery_history: List[Any] = []
+        self.special_case: bool = False
+        self.log: List[Dict[str, Any]] = []
+        self.event_details: List[Dict[str, Any]] = []
+        self._record(EVENT_SPAWN, None)
+        logger.info("Rider #%s spawned at (%s, %s)", self.rider_id, self.x, self.y)
+
+    def __repr__(self) -> str:
+        return (
+            f"Rider(id={self.rider_id}, pos=({self.x}, {self.y}), "
+            f"state={STATE_NAMES.get(self.state, self.state)!r})"
+        )
+
+    @property
+    def position(self) -> Tuple[int, int]:
+        """Current ``(x, y)`` position."""
+        return self.x, self.y
+
+    @property
+    def location(self) -> Tuple[int, int]:
+        """Current ``(x, y)`` location (alias of ``position``)."""
+        return self.x, self.y
+
+    def active_orders(self) -> List[Any]:
+        """Return assigned orders that are not yet delivered, in queue order."""
+        return list(self.orders)
+
+    def current_order(self) -> Optional[Any]:
+        """Return the order currently being served (first in the queue)."""
+        return self.orders[0] if self.orders else None
+
+    def is_idle(self) -> bool:
+        """Return True if the rider has no active orders."""
+        return not self.orders
+
+    def _record(self, event: str, order: Optional[Any]) -> None:
+        """Append a status-change entry to the rider's logs."""
+        order_id = order.id if order is not None else None
+        self.log.append({"event": event, "order_id": order_id})
+        self.event_details.append(
+            {
+                "event": event,
+                "order_id": order_id,
+                "tick": int(globalvar.get_value("tick", 0)),
+                "x": self.x,
+                "y": self.y,
+                "state": self.state,
+            }
+        )
+        logger.debug("Rider #%s event %s order=%s", self.rider_id, event, order_id)
+
+    def _begin_pickup(self, order: Any) -> None:
+        """Start heading to the restaurant for ``order``."""
+        self.state = PICKING_UP
+        order.status = STATUS_PICKING_UP
+        self._record(EVENT_ACCEPTED, order)
+
+    def _advance_towards(self, target: Tuple[int, int]) -> bool:
+        """Move one tick toward ``target`` along streets.
+
+        Args:
+            target: Destination ``(x, y)``.
+
+        Returns:
+            True if the rider is at the target after moving.
+        """
+        tx, ty = target
+        self.special_case = self.x == tx or self.y == ty
+        self.x, self.y = PathPlanner.next_position(self.x, self.y, tx, ty, self.speed)
+        return (self.x, self.y) == (tx, ty)
+
+    def _complete(self, order: Any) -> None:
+        """Mark ``order`` as delivered, release it, and return the rider to idle."""
+        order.status = STATUS_COMPLETED
+        order.complete_tick = int(globalvar.get_value("tick", 0))
+        self._record(EVENT_DELIVERED, order)
+        logger.info("Order #%s completed by rider #%s", order.id, self.rider_id)
+        if order in self.orders:
+            self.orders.remove(order)
+        self.delivery_history.append(order)
+        self.state = IDLE
+        self.special_case = False
+
+    def move(self) -> int:
+        """Advance the rider by one tick and process state transitions.
+
+        Returns:
+            The rider's state after the tick.
+        """
+        order = self.current_order()
+        if order is None:
+            if self.state != IDLE:
+                logger.warning("Rider #%s had no order; resetting to idle", self.rider_id)
+            self.state = IDLE
+            self.special_case = False
+            return self.state
+
+        if self.state == IDLE:
+            self._begin_pickup(order)
+
+        if self.state == PICKING_UP:
+            if self._advance_towards(order.res_pos):
+                self.state = DELIVERING
+                order.status = STATUS_DELIVERING
+                self._record(EVENT_ARRIVED, order)
+            return self.state
+
+        if self._advance_towards(order.cus_pos):
+            self._complete(order)
+        return self.state
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-serialisable snapshot of the rider."""
+        return {
+            "rider_id": self.rider_id,
+            "x": self.x,
+            "y": self.y,
+            "speed": self.speed,
+            "state": self.state,
+            "special_case": self.special_case,
+            "orders": [order.id for order in self.orders],
+            "delivery_history": [order.id for order in self.delivery_history],
+        }
+</file>
+
+<file path="src/display.py">
+"""Status display and ASCII map rendering.
+
+The ASCII map covers the full 800x800 area sampled every 50 units, giving a
+17x17 character canvas that shows all eight grid cells per axis. Symbols:
+    '#' street (grid line), '.' empty space,
+    'S' restaurant, 'C' customer, 'R' rider, '*' route.
+"""
+
+from typing import List, Optional, Sequence, Tuple
+
+import globalvar
+from order_model import STATUS_COMPLETED
+from path_planner import MAP_SIZE
+from rider import STATE_NAMES
+
+STEP = 50
+CANVAS_SIZE = MAP_SIZE // STEP + 1  # 17
+
+Point = Tuple[int, int]
+
+
+class DisplayManager:
+    """Renders status text and the command-line map."""
+
+    def __init__(self, step: int = STEP) -> None:
+        """Create a display manager.
+
+        Args:
+            step: Units per map character (default 50).
+        """
+        self.step = step
+        self.size = MAP_SIZE // step + 1
+
+    def _to_cell(self, point: Point) -> Tuple[int, int]:
+        """Convert a map point to canvas ``(row, col)`` with north at the top."""
+        x, y = point
+        col = min(max(int(x), 0) // self.step, self.size - 1)
+        row_from_bottom = min(max(int(y), 0) // self.step, self.size - 1)
+        return self.size - 1 - row_from_bottom, col
+
+    def render_map(self, route: Optional[Sequence[Point]] = None) -> str:
+        """Render the ASCII map with streets, orders, riders and an optional route.
+
+        Args:
+            route: Optional waypoints drawn with ``*``.
+
+        Returns:
+            Multi-line string containing the map and a legend.
+        """
+        canvas: List[List[str]] = []
+        for row in range(self.size):
+            y = (self.size - 1 - row) * self.step
+            line = []
+            for col in range(self.size):
+                x = col * self.step
+                line.append("#" if (x % 100 == 0 or y % 100 == 0) else ".")
+            canvas.append(line)
+
+        if route:
+            for point in route:
+                row, col = self._to_cell(point)
+                if canvas[row][col] not in ("S", "C", "R"):
+                    canvas[row][col] = "*"
+
+        orders = globalvar.get_value("orders", []) or []
+        for order in orders:
+            if order.status == STATUS_COMPLETED:
+                continue
+            row, col = self._to_cell(order.res_pos)
+            canvas[row][col] = "S"
+            row, col = self._to_cell(order.cus_pos)
+            canvas[row][col] = "C"
+
+        for rider in globalvar.get_value("riders", []) or []:
+            row, col = self._to_cell(rider.position)
+            canvas[row][col] = "R"
+
+        lines = []
+        for row in range(self.size):
+            y = (self.size - 1 - row) * self.step
+            lines.append(f"{y:>4} " + " ".join(canvas[row]))
+        x_labels = "     " + " ".join(
+            f"{(col * self.step) // 100 if (col * self.step) % 200 == 0 else ' '}"
+            for col in range(self.size)
+        )
+        lines.append(x_labels)
+        lines.append(
+            "Legend: # street  . empty  S restaurant  C customer  "
+            "R rider  * route  (1 char = 50 units; x labels in hundreds)"
+        )
+        return "\n".join(lines)
+
+    def status_text(self) -> str:
+        """Return a snapshot of funds, tick and every rider's state."""
+        riders = globalvar.get_value("riders", []) or []
+        idle = sum(1 for rider in riders if rider.is_idle())
+        orders = globalvar.get_value("orders", []) or []
+        pending = sum(1 for order in orders if order.status == "created")
+        lines = [
+            f"System funds : {globalvar.get_value('funds', 0)}",
+            f"Tick         : {globalvar.get_value('tick', 0)}",
+            f"Riders       : {len(riders)} (idle: {idle})",
+            f"Pending      : {pending} order(s)",
+        ]
+        for rider in riders:
+            active = [order.id for order in rider.orders]
+            history = [order.id for order in rider.delivery_history]
+            lines.append(
+                f"  Rider #{rider.rider_id}: at ({rider.x}, {rider.y}) | "
+                f"{STATE_NAMES.get(rider.state, rider.state)} | "
+                f"active orders: {len(active)} {active} | delivered: {history}"
+            )
+        return "\n".join(lines)
+
+    def orders_text(self) -> str:
+        """Return a table of all orders with timing and distance details."""
+        orders = globalvar.get_value("orders", []) or []
+        if not orders:
+            return "No orders yet."
+        lines = [
+            "ID  start  restaurant   customer     distance  time  rider  status       efficiency"
+        ]
+        for order in orders:
+            taken = order.time_taken
+            rider = f"#{order.rider_id}" if order.rider_id is not None else "-"
+            efficiency = order.efficiency
+            lines.append(
+                f"{order.id:<3} {order.start_tick:<6} {str(order.res_pos):<12} "
+                f"{str(order.cus_pos):<12} {order.distance:<9} "
+                f"{(str(taken) if taken is not None else '-'):<5} {rider:<6} "
+                f"{order.status:<12} "
+                f"{efficiency if efficiency is not None else '-'}"
+            )
+        return "\n".join(lines)
+
+    def riders_text(self) -> str:
+        """Return the chronological status-change records for every rider."""
+        riders = globalvar.get_value("riders", []) or []
+        if not riders:
+            return "No riders yet."
+        lines: List[str] = []
+        for rider in riders:
+            lines.append(
+                f"Rider #{rider.rider_id} (speed {rider.speed}, "
+                f"state {STATE_NAMES.get(rider.state, rider.state)}):"
+            )
+            if not rider.event_details:
+                lines.append("  (no events)")
+            for entry in rider.event_details:
+                order_text = (
+                    f"order #{entry['order_id']}" if entry["order_id"] is not None else "-"
+                )
+                lines.append(
+                    f"  [tick {entry['tick']:>4}] {entry['event']:<20} {order_text:<12} "
+                    f"at ({entry['x']}, {entry['y']}) "
+                    f"state={STATE_NAMES.get(entry['state'], entry['state'])}"
+                )
+        return "\n".join(lines)
+</file>

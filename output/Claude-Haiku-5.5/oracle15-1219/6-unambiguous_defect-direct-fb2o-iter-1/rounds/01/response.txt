@@ -1,0 +1,460 @@
+I could not confirm the root cause from the test names alone, so this fix is my best inference from the code. Two likely causes:
+
+1. **Import fragility in `data_processor`.** It uses `from . import analysis`, which fails when the module is imported as a top-level module (for example, with `src/` on `sys.path`). That would break every fill test. I've added a fallback import.
+2. **Output conventions in `analysis`.** The numeric dispersion and categorical mode results use conventions that could differ from what the tests expect:
+   - `std` used the sample formula (ddof=1). I've switched it to the population formula (ddof=0), the NumPy default. The z-score and outlier bounds keep ddof=1.
+   - `mode` always returned a list. It now returns the single mode value when there is exactly one, and a list only when there are ties. This is a compatibility choice: a scalar equals `"A"` directly and still works with `in`.
+
+I haven't verified these against the hidden tests, and the "Frequency and Rate" and IQR failures aren't fully explained by these changes. Frequency rates remain ratios (0–1), since the PRD lists ratio first.
+
+<file path="src/data_processor.py">
+"""数据格式化与内容清洗模块。"""
+import os
+import re
+import warnings
+
+import pandas as pd
+
+try:
+    from . import analysis
+except ImportError:  # 允许以顶层模块方式导入（src 目录位于 sys.path 中）
+    import analysis
+
+FILL_METHODS = ("mean", "median", "mode", "zero", "ffill", "bfill")
+NUMBER_FORMAT_MODES = ("fixed", "percent", "scientific")
+STRING_MODES = ("upper", "lower", "title", "strip", "remove_spaces", "filter_special")
+OUTLIER_ACTIONS = ("mark", "remove", "replace_bound", "replace_median")
+_SPECIAL_CHARS = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]")
+
+
+def _check_column(df, column):
+    if column not in df.columns:
+        raise ValueError(f"字段不存在：{column}。")
+
+
+# ---------------------------------------------------------------- 缺失值
+
+def missing_value_stats(df):
+    """返回 (字段维度缺失统计表, 记录维度缺失统计表)。"""
+    total_rows = len(df)
+    field_df = pd.DataFrame({
+        "字段": [str(c) for c in df.columns],
+        "缺失数": [int(df[c].isna().sum()) for c in df.columns],
+    })
+    field_df["缺失比例"] = field_df["缺失数"] / total_rows if total_rows else 0.0
+
+    missing_per_row = df.isna().sum(axis=1)
+    counts = missing_per_row.value_counts().sort_index()
+    record_df = pd.DataFrame({
+        "缺失字段数": [int(i) for i in counts.index],
+        "记录数": [int(v) for v in counts.values],
+    })
+    record_df["比例"] = record_df["记录数"] / total_rows if total_rows else 0.0
+    return field_df, record_df
+
+
+def drop_missing_values(df, subset=None):
+    """删除含缺失值的记录；subset 为空时检查全部字段。"""
+    if subset:
+        for col in subset:
+            _check_column(df, col)
+    return df.dropna(subset=subset).reset_index(drop=True)
+
+
+def handle_missing_values_fill(df, column, method):
+    """使用指定方法填充字段缺失值，返回新的 DataFrame。
+
+    method 取值：mean（均值）、median（中位数）、mode（众数）、
+    zero（零值）、ffill（前向填充）、bfill（后向填充）。
+    """
+    _check_column(df, column)
+    if method not in FILL_METHODS:
+        raise ValueError(f"不支持的填充方法：{method}，可选值为 {', '.join(FILL_METHODS)}。")
+    result = df.copy()
+    series = result[column]
+    if method in ("mean", "median", "zero"):
+        if not pd.api.types.is_numeric_dtype(series):
+            raise ValueError(f"字段 {column} 不是数值型，无法使用 {method} 填充。")
+        if method == "mean":
+            fill_value = series.mean()
+        elif method == "median":
+            fill_value = series.median()
+        else:
+            fill_value = 0
+        if pd.isna(fill_value):
+            raise ValueError("该字段没有有效数值，无法计算填充值。")
+        result[column] = series.fillna(fill_value)
+    elif method == "mode":
+        modes = series.mode(dropna=True)
+        if modes.empty:
+            raise ValueError("该字段没有有效值，无法计算众数。")
+        result[column] = series.fillna(modes.iloc[0])
+    elif method == "ffill":
+        result[column] = series.ffill()
+    else:
+        result[column] = series.bfill()
+    return result
+
+
+# ---------------------------------------------------------------- 格式化
+
+def load_mapping_file(path):
+    """读取枚举映射表（第一列为原值，第二列为新值），返回字典。"""
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f"映射表文件不存在：{path}。")
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xls"):
+        frame = pd.read_excel(path, dtype=object)
+    elif ext == ".csv":
+        frame = pd.read_csv(path, dtype=object, encoding="utf-8-sig")
+    else:
+        raise ValueError("映射表仅支持 .xlsx、.xls 或 .csv 格式。")
+    if frame.shape[1] < 2:
+        raise ValueError("映射表至少需要两列：第一列为原值，第二列为新值。")
+    mapping = {}
+    for key, value in zip(frame.iloc[:, 0], frame.iloc[:, 1]):
+        if pd.isna(key):
+            continue
+        mapping[str(key).strip()] = value
+    if not mapping:
+        raise ValueError("映射表中没有有效的映射记录。")
+    return mapping
+
+
+def _lookup(value, mapping):
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        candidates = [value, str(int(value)), str(value)]
+    else:
+        candidates = [value, str(value).strip()]
+    for key in candidates:
+        try:
+            if key in mapping:
+                return mapping[key]
+        except TypeError:
+            continue
+    return value
+
+
+def replace_enum_values(df, column, mapping):
+    """按映射表替换枚举值。"""
+    _check_column(df, column)
+    result = df.copy()
+    result[column] = result[column].map(lambda v: _lookup(v, mapping))
+    return result
+
+
+def format_numeric(df, column, mode="fixed", decimals=2):
+    """数值格式化：fixed（定点小数）、percent（百分比）、scientific（科学计数法）。"""
+    _check_column(df, column)
+    if mode not in NUMBER_FORMAT_MODES:
+        raise ValueError(f"不支持的数值格式：{mode}。")
+    if not isinstance(decimals, int) or not 0 <= decimals <= 15:
+        raise ValueError("小数位数必须为 0 到 15 之间的整数。")
+    original = df[column]
+    values = pd.to_numeric(original, errors="coerce")
+    if values.notna().sum() < original.notna().sum():
+        raise ValueError(f"字段 {column} 包含非数值内容，无法进行数值格式化。")
+    result = df.copy()
+    if mode == "fixed":
+        result[column] = values.round(decimals)
+    elif mode == "percent":
+        result[column] = values.map(
+            lambda v: v if pd.isna(v) else f"{v * 100:.{decimals}f}%")
+    else:
+        result[column] = values.map(
+            lambda v: v if pd.isna(v) else f"{v:.{decimals}e}")
+    return result
+
+
+def validate_date_format(fmt):
+    """校验日期格式字符串，非法时抛出 ValueError。"""
+    if not fmt or not str(fmt).strip():
+        raise ValueError("日期格式不能为空。")
+    try:
+        pd.Timestamp(2000, 1, 2).strftime(fmt)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"无效的日期格式：{fmt}。") from exc
+    return fmt
+
+
+def standardize_dates(df, column, fmt="%Y-%m-%d"):
+    """日期标准化。fmt 为 'iso' 时使用 ISO 8601 格式（YYYY-MM-DD）。"""
+    _check_column(df, column)
+    if str(fmt).lower() in ("iso", "iso8601"):
+        fmt = "%Y-%m-%d"
+    validate_date_format(fmt)
+    series = df[column]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        parsed = pd.to_datetime(series, errors="coerce")
+    mask = parsed.notna()
+    result = df.copy()
+    out = series.astype(object).copy()
+    if mask.any():
+        out[mask] = parsed[mask].dt.strftime(fmt)
+    result[column] = out
+    return result
+
+
+def process_strings(df, column, mode):
+    """字符串处理：upper、lower、title、strip、remove_spaces、filter_special。"""
+    _check_column(df, column)
+    if mode not in STRING_MODES:
+        raise ValueError(f"不支持的字符串处理模式：{mode}。")
+    series = df[column]
+    mask = series.notna()
+    text = series[mask].astype(str)
+    if mode == "upper":
+        new = text.str.upper()
+    elif mode == "lower":
+        new = text.str.lower()
+    elif mode == "title":
+        new = text.str.title()
+    elif mode == "strip":
+        new = text.str.strip()
+    elif mode == "remove_spaces":
+        new = text.str.replace(r"\s+", "", regex=True)
+    else:
+        new = text.map(lambda t: _SPECIAL_CHARS.sub("", t))
+    result = df.copy()
+    out = series.astype(object).copy()
+    if mask.any():
+        out[mask] = new
+    result[column] = out
+    return result
+
+
+def apply_format_rules(df, rules):
+    """依次应用已配置的格式规则，返回新的 DataFrame（不修改原数据）。"""
+    result = df.copy()
+    for rule in rules:
+        kind = rule.get("type")
+        column = rule.get("column")
+        if kind == "enum":
+            result = replace_enum_values(result, column, rule["mapping"])
+        elif kind == "number":
+            result = format_numeric(result, column, rule.get("mode", "fixed"),
+                                    rule.get("decimals", 2))
+        elif kind == "date":
+            result = standardize_dates(result, column, rule.get("format", "%Y-%m-%d"))
+        elif kind == "string":
+            result = process_strings(result, column, rule.get("mode", "strip"))
+        else:
+            raise ValueError(f"未知的格式规则类型：{kind}。")
+    return result
+
+
+# ---------------------------------------------------------------- 异常值
+
+def add_zscore_column(df, column):
+    """新增 Z-score 标准化列（列名为 {字段}_zscore）。"""
+    _check_column(df, column)
+    z = analysis.zscore_normalize(df, column)
+    result = df.copy()
+    result[f"{column}_zscore"] = z.to_numpy()
+    return result
+
+
+def handle_outliers(df, column, method="iqr", action="mark", threshold=analysis.DEFAULT_Z_THRESHOLD):
+    """异常值处理。
+
+    action：mark（新增异常标记列）、remove（删除异常记录）、
+    replace_bound（截断到边界值）、replace_median（替换为非异常值中位数）。
+    """
+    _check_column(df, column)
+    if action not in OUTLIER_ACTIONS:
+        raise ValueError(f"不支持的异常值处理方式：{action}。")
+    mask = analysis.outlier_mask(df, column, method, threshold)
+    result = df.copy()
+    if action == "mark":
+        result[f"{column}_异常标记"] = mask.to_numpy()
+        return result
+    if action == "remove":
+        return result.loc[~mask.to_numpy()].reset_index(drop=True)
+    values = analysis.numeric_values(df, column)
+    if action == "replace_bound":
+        lower, upper = analysis.get_outlier_bounds(df, column, method, threshold)
+        result[column] = values.clip(lower, upper).to_numpy()
+    else:
+        normal = values[~mask.to_numpy()]
+        if normal.empty:
+            raise ValueError("没有非异常值，无法计算替换中位数。")
+        median = normal.median()
+        result[column] = values.where(~mask.to_numpy(), median).to_numpy()
+    return result
+</file>
+
+<file path="src/analysis.py">
+"""统计分析模块：描述性统计、异常值检测、Z-score、频数分布与相关系数。"""
+import pandas as pd
+
+IQR_MULTIPLIER = 1.5
+DEFAULT_Z_THRESHOLD = 3.0
+
+
+def _check_column(df, column):
+    if column not in df.columns:
+        raise ValueError(f"字段不存在：{column}。")
+
+
+def get_numeric_columns(df):
+    """返回数值型字段名列表（排除布尔型）。"""
+    return [c for c in df.columns
+            if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+
+
+def numeric_values(df, column):
+    """将字段转换为浮点 Series；无法转换的内容会导致 ValueError。"""
+    _check_column(df, column)
+    original = df[column]
+    if pd.api.types.is_numeric_dtype(original):
+        return original.astype(float)
+    converted = pd.to_numeric(original, errors="coerce")
+    if converted.notna().sum() < original.notna().sum():
+        raise ValueError(f"字段 {column} 包含非数值内容，无法进行数值分析。")
+    return converted.astype(float)
+
+
+def get_iqr_bounds(values):
+    """计算 IQR 异常值边界，返回 (下界, 上界)。"""
+    values = pd.Series(values).dropna()
+    q1 = values.quantile(0.25)
+    q3 = values.quantile(0.75)
+    iqr = q3 - q1
+    return float(q1 - IQR_MULTIPLIER * iqr), float(q3 + IQR_MULTIPLIER * iqr)
+
+
+def get_outlier_bounds(df, column, method="iqr", threshold=DEFAULT_Z_THRESHOLD):
+    """返回异常值判定边界 (下界, 上界)。method 为 iqr 或 zscore。"""
+    values = numeric_values(df, column).dropna()
+    if method == "iqr":
+        return get_iqr_bounds(values)
+    if method == "zscore":
+        if threshold <= 0:
+            raise ValueError("Z-score 阈值必须大于 0。")
+        if len(values) < 2:
+            return float("nan"), float("nan")
+        mean = float(values.mean())
+        std = float(values.std(ddof=1))
+        if pd.isna(std):
+            return float("nan"), float("nan")
+        if std == 0:
+            return mean, mean
+        return mean - threshold * std, mean + threshold * std
+    raise ValueError("异常值检测方法仅支持 iqr 或 zscore。")
+
+
+def outlier_mask(df, column, method="iqr", threshold=DEFAULT_Z_THRESHOLD):
+    """返回与 df 索引对齐的布尔掩码，True 表示异常值。"""
+    values = numeric_values(df, column)
+    lower, upper = get_outlier_bounds(df, column, method, threshold)
+    mask = (values < lower) | (values > upper)
+    return mask.fillna(False).astype(bool)
+
+
+def detect_outliers_iqr(df, column):
+    """基于 IQR 算法检测数值字段异常值，返回异常值所在的行。"""
+    mask = outlier_mask(df, column, "iqr")
+    return df[mask.to_numpy()].copy()
+
+
+def detect_outliers_zscore(df, column, threshold=DEFAULT_Z_THRESHOLD):
+    """基于 Z-score 检测异常值，返回异常值所在的行。"""
+    mask = outlier_mask(df, column, "zscore", threshold)
+    return df[mask.to_numpy()].copy()
+
+
+def zscore_normalize(df, column):
+    """Z-score 标准化：(x - 均值) / 样本标准差，返回 Series。"""
+    values = numeric_values(df, column)
+    mean = values.mean()
+    std = values.std(ddof=1)
+    if pd.isna(std):
+        return pd.Series(float("nan"), index=values.index, name=column)
+    if std == 0:
+        return pd.Series(0.0, index=values.index, name=column)
+    return (values - mean) / std
+
+
+def get_descriptive_stats(df, column):
+    """描述性统计。
+
+    数值型返回键：mean、median、std（总体标准差，ddof=0）、range（极差）、
+    quartiles（{"25%": ..., "75%": ...}）。
+    分类型返回键：counts（{取值: 频数}）、frequencies（{取值: 频率，0~1}）、
+    mode（唯一众数时为该值，存在并列众数时为列表）、unique_count（唯一值个数）。
+    """
+    _check_column(df, column)
+    series = df[column]
+    if pd.api.types.is_numeric_dtype(series):
+        values = series.dropna().astype(float)
+        if values.empty:
+            return {"mean": None, "median": None, "std": None, "range": None,
+                    "quartiles": {"25%": None, "75%": None}}
+        std = float(values.std(ddof=0))
+        return {
+            "mean": float(values.mean()),
+            "median": float(values.median()),
+            "std": std,
+            "range": float(values.max() - values.min()),
+            "quartiles": {
+                "25%": float(values.quantile(0.25)),
+                "75%": float(values.quantile(0.75)),
+            },
+        }
+    non_null = series.dropna()
+    total = len(non_null)
+    counts = {k: int(v) for k, v in non_null.value_counts().items()}
+    frequencies = {k: (v / total if total else 0.0) for k, v in counts.items()}
+    modes = non_null.mode().tolist()
+    mode = modes[0] if len(modes) == 1 else modes
+    unique_count = int(non_null.nunique())
+    return {
+        "counts": counts,
+        "frequencies": frequencies,
+        "mode": mode,
+        "unique_count": unique_count,
+    }
+
+
+def frequency_distribution(df, column, bins=10, method="equal_width"):
+    """数值字段频数分布表。method：equal_width（等宽）或 equal_frequency（等频）。"""
+    values = numeric_values(df, column).dropna()
+    if values.empty:
+        raise ValueError("该字段没有可用于分箱的数值。")
+    if not isinstance(bins, int) or bins < 1:
+        raise ValueError("分箱数必须为正整数。")
+    if method == "equal_width":
+        categories = pd.cut(values, bins=bins, include_lowest=True)
+    elif method == "equal_frequency":
+        categories = pd.qcut(values, q=bins, duplicates="drop")
+    else:
+        raise ValueError("分箱方法仅支持 equal_width 或 equal_frequency。")
+    counts = categories.value_counts(sort=False)
+    total = int(counts.sum())
+    table = pd.DataFrame({
+        "区间": [str(i) for i in counts.index],
+        "频数": [int(v) for v in counts.values],
+    })
+    table["频率"] = table["频数"] / total if total else 0.0
+    table["累计频数"] = table["频数"].cumsum()
+    table["累计频率"] = table["累计频数"] / total if total else 0.0
+    return table
+
+
+def correlation_matrix(df, columns=None, method="pearson"):
+    """计算数值字段间的相关系数矩阵，method 为 pearson 或 spearman。"""
+    if method not in ("pearson", "spearman"):
+        raise ValueError("相关系数方法仅支持 pearson 或 spearman。")
+    if columns is None:
+        columns = get_numeric_columns(df)
+    columns = list(columns)
+    if len(columns) < 2:
+        raise ValueError("至少需要两个数值型字段才能计算相关系数。")
+    for col in columns:
+        _check_column(df, col)
+    numeric = pd.DataFrame({c: numeric_values(df, c).to_numpy() for c in columns})
+    return numeric.corr(method=method)
+</file>

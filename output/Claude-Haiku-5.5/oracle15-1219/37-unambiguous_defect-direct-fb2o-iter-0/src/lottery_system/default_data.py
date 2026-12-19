@@ -1,0 +1,61 @@
+"""Built-in default team building list and preset prizes."""
+
+DEFAULT_USERS: list[tuple[str, str]] = [
+    ("Chen Qixian", "Technology Department"),
+    ("Jin Duo", "Cheng Ru Group"),
+    ("Ma Jiaqi", "Product Department"),
+    ("Li Bin", "Operations Department"),
+    ("Zhang Wei", "Technology Department"),
+    ("Liu Yang", "Technology Department"),
+    ("Wang Fang", "Technology Department"),
+    ("Zhao Lei", "Technology Department"),
+    ("Sun Hao", "Product Department"),
+    ("Zhou Ning", "Product Department"),
+    ("Wu Tao", "Product Department"),
+    ("Xu Min", "Product Department"),
+    ("Hu Jun", "Cheng Ru Group"),
+    ("Guo Jing", "Cheng Ru Group"),
+    ("He Yan", "Cheng Ru Group"),
+    ("Gao Lin", "Cheng Ru Group"),
+    ("Lin Xia", "Cheng Ru Group"),
+    ("Luo Qiang", "Operations Department"),
+    ("Song Mei", "Operations Department"),
+    ("Tang Bo", "Operations Department"),
+    ("Han Ping", "Marketing Department"),
+    ("Feng Yu", "Marketing Department"),
+    ("Deng Hui", "Marketing Department"),
+    ("Cao Rui", "Marketing Department"),
+    ("Peng Li", "HR Department"),
+    ("Yuan Ke", "HR Department"),
+    ("Xiao Jun", "HR Department"),
+    ("Su Qian", "Finance Department"),
+    ("Lu Ming", "Finance Department"),
+    ("Ding Xin", "Finance Department"),
+]
+
+DEFAULT_PRIZES: list[dict] = [
+    {
+        "name": "Third Prize - Movie Tickets",
+        "quantity": 8,
+        "avoid_groups": [],
+        "associated_drawer": "Chen Qixian",
+    },
+    {
+        "name": "Second Prize - Shopping Cards",
+        "quantity": 5,
+        "avoid_groups": [],
+        "associated_drawer": "Jin Duo",
+    },
+    {
+        "name": "Technology Department Exclusive Coupon",
+        "quantity": 3,
+        "avoid_groups": ["Product Department"],
+        "associated_drawer": "Li Bin",
+    },
+    {
+        "name": "First Prize - 1 Day Annual Leave",
+        "quantity": 2,
+        "avoid_groups": [],
+        "associated_drawer": "Ma Jiaqi",
+    },
+]

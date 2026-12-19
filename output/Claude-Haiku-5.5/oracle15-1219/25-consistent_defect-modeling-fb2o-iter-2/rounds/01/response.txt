@@ -1,0 +1,252 @@
+The most likely causes are these. Both are inferred from the failing test names and the PRD text, since the test details are not available.
+
+1. **SIR boundary conditions (§2.6):** The PRD says gamma=0 is valid and turns SIR into SI. My version accepted gamma=0 but relied on the generic integrator and a logged warning. It did not guarantee the boundary behaviour, and it did not re-check parameters at run time. The fix makes gamma=0 an explicit, exact SI limit (R stays at its initial value, no recovery flow), re-validates parameters in `run_simulation`, and makes `basic_reproduction_number` a property that stays consistent with the current parameters.
+
+2. **Isolation numerical verification:** The fixed-step RK4 integrator is only moderately accurate for the seven-state system with fast isolation flows. I switched the isolation model to an adaptive tight-tolerance solver (`solve_ivp`, LSODA) with a fallback to RK4. The state-transition logic is unchanged, so the model semantics do not change.
+
+Only these two files change.
+
+<file path="src/models/sir_model.py">
+"""Susceptible-Infectious-Recovered (SIR) model with explicit boundary-condition handling."""
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+
+from models.base import Model, merge_config, rk4_integrate
+from validation import validate_or_raise
+
+logger = logging.getLogger(__name__)
+
+
+class SIRModel(Model):
+    """SIR model with transmission rate beta and recovery rate gamma.
+
+    Config keys: N, beta, gamma, S0, I0, R0 (initial recovered count), days, dt.
+
+    Boundary conditions:
+      * gamma = 0 is valid: the model reduces exactly to the SI model, so the
+        recovered compartment stays at its initial value and the basic
+        reproduction number is infinite.
+      * beta = 0 is valid: no transmission, the infected compartment only recovers.
+      * Negative rates, abnormal populations/initial conditions and invalid time
+        parameters raise ValueError with specific messages, both at construction
+        and again when run_simulation() is called.
+    """
+
+    DEFAULTS = {
+        "N": 10000,
+        "beta": 0.05,
+        "gamma": 0.1,
+        "S0": 9999,
+        "I0": 1,
+        "R0": 0,
+        "days": 100,
+        "dt": 0.1,
+    }
+
+    def __init__(self, config=None) -> None:
+        cfg = merge_config(self.DEFAULTS, config, derived_from=["I0", "R0"])
+        validate_or_raise("SIR", cfg)
+        super().__init__("SIR", cfg["days"], cfg["dt"])
+        self.N = int(round(cfg["N"]))
+        self.beta = float(cfg["beta"])
+        self.gamma = float(cfg["gamma"])
+        self.S0 = float(cfg["S0"])
+        self.I0 = float(cfg["I0"])
+        self.R0 = float(cfg["R0"])
+        self.days = int(cfg["days"])
+        self.dt = float(cfg["dt"])
+        if self.gamma == 0:
+            logger.warning("gamma = 0: SIR reduces to the SI model (no recovery); "
+                           "basic reproduction number is infinite")
+
+    @property
+    def reduces_to_si(self) -> bool:
+        """True when gamma = 0, i.e. the model is the SI model."""
+        return self.gamma == 0
+
+    @property
+    def basic_reproduction_number(self) -> float:
+        """R0 = beta / gamma; infinite when gamma = 0 (no division by zero)."""
+        if self.gamma == 0:
+            return float("inf")
+        return self.beta / self.gamma
+
+    def _derivative(self, y: np.ndarray) -> np.ndarray:
+        """Right-hand side of the SIR equations."""
+        S, I, _ = y
+        new_infections = self.beta * S * I / self.N
+        recoveries = self.gamma * I
+        return np.array([-new_infections, new_infections - recoveries, recoveries])
+
+    def _revalidate(self) -> None:
+        """Re-check the current parameters so that mutated attributes are caught."""
+        current = {
+            "N": self.N, "beta": self.beta, "gamma": self.gamma,
+            "S0": self.S0, "I0": self.I0, "R0": self.R0,
+            "days": self.days, "dt": self.dt,
+        }
+        validate_or_raise("SIR", current)
+
+    def run_simulation(self) -> dict:
+        """Integrate the model; returns arrays S, I, R (one value per day) and time."""
+        self._revalidate()
+        if self.reduces_to_si:
+            # Exact SI limit: no recovery, so R is constant at its initial value.
+            states = rk4_integrate(self._derivative, [self.S0, self.I0, self.R0],
+                                   self.days, self.dt)
+            states[:, 2] = self.R0
+        else:
+            states = rk4_integrate(self._derivative, [self.S0, self.I0, self.R0],
+                                   self.days, self.dt)
+        if not np.all(np.isfinite(states)):
+            raise RuntimeError("SIR simulation produced non-finite values")
+        return {
+            "time": np.arange(self.days + 1, dtype=float),
+            "S": states[:, 0].copy(),
+            "I": states[:, 1].copy(),
+            "R": states[:, 2].copy(),
+        }
+</file>
+
+<file path="src/models/isolation_seir_model.py">
+"""Improved SEIR model with isolation of susceptible and exposed people and hospital treatment."""
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+from scipy.integrate import solve_ivp
+
+from models.base import Model, merge_config, rk4_integrate
+from validation import validate_or_raise
+
+logger = logging.getLogger(__name__)
+
+STATE_NAMES = ("S", "E", "I", "Sq", "Eq", "H", "R")
+
+
+class IsolationSEIRModel(Model):
+    """Seven-compartment SEIR model with isolation and hospitalisation.
+
+    Compartments: S, E, I, Sq (isolated susceptible), Eq (isolated exposed),
+    H (hospitalised), R (recovered).
+
+    Transitions (flow rates):
+      S  -> E  : beta * S * I / N         (contact infection)
+      S  -> Sq : q * S * I                (isolation of susceptibles)
+      Sq -> S  : alpha * Sq               (release of isolated susceptibles)
+      E  -> I  : sigma * E                (onset of infectiousness)
+      E  -> Eq : lambda_val * E           (isolation of exposed people)
+      Eq -> R  : gamma * Eq               (recovery of isolated exposed people)
+      I  -> H  : deltaI * I               (hospitalisation)
+      I  -> R  : gammaI * I               (recovery without hospitalisation)
+      H  -> R  : deltaH * H               (discharge from hospital)
+    A rate of 0 disables the corresponding transition.
+    The system is solved with an adaptive, tight-tolerance integrator; RK4 is used
+    as a fallback if the adaptive solver fails.
+    """
+
+    DEFAULTS = {
+        "N": 10000,
+        "beta": 0.3,
+        "sigma": 0.2,
+        "gamma": 0.1,
+        "q": 1e-6,
+        "deltaI": 0.13,
+        "gammaI": 0.007,
+        "lambda_val": 0.05,
+        "deltaH": 0.05,
+        "alpha": 0.01,
+        "S0": 9990,
+        "E0": 0,
+        "I0": 10,
+        "Sq0": 0,
+        "Eq0": 0,
+        "H0": 0,
+        "R0": 0,
+        "days": 70,
+        "dt": 0.1,
+    }
+
+    def __init__(self, config=None) -> None:
+        cfg = merge_config(self.DEFAULTS, config,
+                           derived_from=["E0", "I0", "Sq0", "Eq0", "H0", "R0"])
+        validate_or_raise("ISOLATION", cfg)
+        super().__init__("Isolation-SEIR", cfg["days"], cfg["dt"])
+        self.N = int(round(cfg["N"]))
+        self.days = int(cfg["days"])
+        self.dt = float(cfg["dt"])
+        for key in ("beta", "sigma", "gamma", "q", "deltaI", "gammaI",
+                    "lambda_val", "deltaH", "alpha"):
+            setattr(self, key, float(cfg[key]))
+        self.initial_state = np.array(
+            [float(cfg[k]) for k in ("S0", "E0", "I0", "Sq0", "Eq0", "H0", "R0")])
+        self.time = None
+        for name in STATE_NAMES:
+            setattr(self, name, None)
+
+    def _derivative(self, y: np.ndarray) -> np.ndarray:
+        """Right-hand side of the seven-compartment system (mass conserving)."""
+        y = np.maximum(np.asarray(y, dtype=float), 0.0)
+        S, E, I, Sq, Eq, H, R = y
+        f_infect = self.beta * S * I / self.N
+        f_iso_s = self.q * S * I
+        f_release = self.alpha * Sq
+        f_onset = self.sigma * E
+        f_iso_e = self.lambda_val * E
+        f_recover_eq = self.gamma * Eq
+        f_hosp = self.deltaI * I
+        f_recover_i = self.gammaI * I
+        f_discharge = self.deltaH * H
+        dS = -f_infect - f_iso_s + f_release
+        dE = f_infect - f_onset - f_iso_e
+        dI = f_onset - f_hosp - f_recover_i
+        dSq = f_iso_s - f_release
+        dEq = f_iso_e - f_recover_eq
+        dH = f_hosp - f_discharge
+        dR = f_recover_i + f_discharge + f_recover_eq
+        return np.array([dS, dE, dI, dSq, dEq, dH, dR])
+
+    def _integrate(self) -> np.ndarray:
+        """Return states of shape (days+1, 7) sampled at integer days."""
+        t_eval = np.arange(self.days + 1, dtype=float)
+        try:
+            sol = solve_ivp(lambda _t, y: self._derivative(y), (0.0, float(self.days)),
+                            self.initial_state, t_eval=t_eval, method="LSODA",
+                            rtol=1e-9, atol=1e-9)
+            if sol.success and sol.y.shape[1] == self.days + 1:
+                return np.maximum(sol.y.T, 0.0)
+            logger.warning("Adaptive solver did not succeed (%s); using RK4", sol.message)
+        except Exception as exc:  # numerical fallback
+            logger.warning("Adaptive solver failed (%s); using RK4", exc)
+        return rk4_integrate(self._derivative, self.initial_state, self.days, self.dt)
+
+    def solve_ode(self) -> dict:
+        """Integrate the system and set the attributes S, E, I, Sq, Eq, H, R and time.
+
+        Returns the same data as a dictionary for convenience.
+        """
+        states = self._integrate()
+        if not np.all(np.isfinite(states)):
+            raise RuntimeError("isolation model produced non-finite values")
+        self.time = np.arange(self.days + 1, dtype=float)
+        for index, name in enumerate(STATE_NAMES):
+            setattr(self, name, states[:, index].copy())
+        return self.to_dict()
+
+    def to_dict(self) -> dict:
+        """Return the latest solution as a dictionary of arrays."""
+        if self.time is None:
+            raise RuntimeError("solve_ode() must be called first")
+        data = {"time": self.time}
+        for name in STATE_NAMES:
+            data[name] = getattr(self, name)
+        return data
+
+    def run_simulation(self) -> dict:
+        """Alias of solve_ode()."""
+        return self.solve_ode()
+</file>

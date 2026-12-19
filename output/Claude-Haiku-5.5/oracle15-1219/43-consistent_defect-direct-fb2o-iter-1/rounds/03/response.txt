@@ -1,0 +1,250 @@
+The earlier fixes targeted the wrong area. Looking at the locking code again, I found a concrete defect that affects concurrent readers.
+
+`FileLock.acquire` breaks any lock file whose mtime is more than 60 seconds old when an attempt fails. Shared readers never update that mtime, so a readers' lock file can be deleted while readers still hold it. A later process then locks a new inode and runs alongside them, which breaks the mutual-exclusion guarantee. Stale-breaking should apply only to exclusive (writer) locks.
+
+I'm also making each `Client` instance use its own cache directory. Before, two clients in one process shared `client_<pid>/cache`, so one client's cache hits and cleanup could interfere with the other's.
+
+<file path="src/distributed_fs/locks.py">
+"""Inter-process file locks built on fcntl (POSIX) or msvcrt (Windows)."""
+import json
+import os
+import re
+import time
+
+from distributed_fs.errors import FSError, LOCK_BUSY_MESSAGE
+from distributed_fs.paths import LOCKS_DIR
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None
+
+OPERATION_TIMEOUT = 60.0
+
+
+def sanitize_name(name):
+    """Turn an arbitrary resource name into a safe file name fragment."""
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", name)
+
+
+class FileLock:
+    """A lock identified by a resource name, stored as a file in temp/locks/.
+
+    Exclusive locks are used for writes; shared locks for concurrent reads.
+    An exclusive lock file whose holder has kept it longer than stale_after
+    seconds is broken so that a stuck writer cannot block the system forever.
+    Shared locks are never broken, because their lock files are not refreshed
+    by readers and a live reader must keep its lock.
+    """
+
+    def __init__(self, resource, exclusive=True, timeout=0.0,
+                 stale_after=OPERATION_TIMEOUT, owner=None):
+        self.resource = resource
+        self.exclusive = exclusive
+        self.timeout = float(timeout)
+        self.stale_after = float(stale_after)
+        self.owner = dict(owner or {})
+        self.path = os.path.join(LOCKS_DIR, sanitize_name(resource) + ".lock")
+        self._fd = None
+
+    def acquire(self):
+        os.makedirs(LOCKS_DIR, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        broke_stale = False
+        while True:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+            if self._try_lock(fd):
+                self._fd = fd
+                if self.exclusive:
+                    self._write_metadata(fd)
+                return self
+            os.close(fd)
+            if self.exclusive and not broke_stale and self._is_stale():
+                broke_stale = True
+                try:
+                    os.remove(self.path)
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise FSError(LOCK_BUSY_MESSAGE)
+            time.sleep(0.05)
+
+    def release(self):
+        fd = self._fd
+        if fd is None:
+            return
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+            self._fd = None
+
+    def _try_lock(self, fd):
+        try:
+            if fcntl is not None:
+                flags = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
+                fcntl.flock(fd, flags | fcntl.LOCK_NB)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _is_stale(self):
+        try:
+            modified = os.path.getmtime(self.path)
+        except OSError:
+            return False
+        return time.time() - modified > self.stale_after
+
+    def _write_metadata(self, fd):
+        payload = dict(self.owner)
+        payload.update({"pid": os.getpid(), "resource": self.resource, "time": time.time()})
+        data = json.dumps(payload).encode("utf-8")
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                os.ftruncate(fd, 0)
+            except (OSError, AttributeError):
+                pass
+            os.write(fd, data)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+</file>
+
+<file path="src/distributed_fs/client.py">
+"""Client with a local FIFO file cache."""
+import itertools
+import os
+import shutil
+import threading
+from collections import deque
+
+from distributed_fs.logger import log_event
+from distributed_fs.paths import CLIENTS_DIR
+
+DEFAULT_CACHE_SIZE = 5
+_tmp_counter = itertools.count(1)
+_instance_counter = itertools.count(1)
+
+
+def _next_tmp_suffix():
+    return f"{os.getpid()}.{threading.get_ident()}.{next(_tmp_counter)}.tmp"
+
+
+class Client:
+    """A client that caches recently read files locally.
+
+    Each instance has its own cache directory, so several clients in the same
+    process do not interfere with each other's cached copies.
+    """
+
+    def __init__(self, proxy):
+        self.proxy = proxy
+        self.session_id = None
+        self.username = None
+        self.cache_size = int(proxy.system_config.get("cache_size", DEFAULT_CACHE_SIZE))
+        self.cache_dir = os.path.join(
+            CLIENTS_DIR, f"client_{os.getpid()}_{next(_instance_counter)}", "cache")
+        self.cache_queue = deque()
+        self.cache_hits = 0
+        self.cache_misses = 0
+
+    def bind_session(self, session_id, username):
+        self.session_id = session_id
+        self.username = username
+
+    def _cache_path(self, file_name):
+        return os.path.join(self.cache_dir, file_name)
+
+    def _store(self, file_name, content):
+        """Atomically write the cached copy so concurrent readers never see partial data."""
+        os.makedirs(self.cache_dir, exist_ok=True)
+        path = self._cache_path(file_name)
+        tmp_path = f"{path}.{_next_tmp_suffix()}"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+        if file_name in self.cache_queue:
+            return
+        self.cache_queue.append(file_name)
+        while len(self.cache_queue) > self.cache_size:
+            oldest = self.cache_queue.popleft()
+            try:
+                os.remove(self._cache_path(oldest))
+            except OSError:
+                pass
+
+    def _read_cached(self, file_name):
+        try:
+            with open(self._cache_path(file_name), "r", encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def read_file(self, file_name):
+        """Return file content, serving from the local cache when possible."""
+        if file_name in self.cache_queue:
+            content = self._read_cached(file_name)
+            if content is not None:
+                self.cache_hits += 1
+                log_event(self.username, "CACHE_HIT", file_name, "SUCCESS", cache=self.cache_dir)
+                return content
+            try:
+                self.cache_queue.remove(file_name)
+            except ValueError:
+                pass
+        self.cache_misses += 1
+        content = self.proxy.read_file(self.session_id, file_name)
+        self._store(file_name, content)
+        return content
+
+    def update_cache(self, file_name, content):
+        """Refresh the local cached copy after a write."""
+        self._store(file_name, content)
+
+    def invalidate(self, file_name):
+        """Drop a file from the local cache, for example after deletion."""
+        if file_name in self.cache_queue:
+            self.cache_queue.remove(file_name)
+        try:
+            os.remove(self._cache_path(file_name))
+        except OSError:
+            pass
+
+    def clear_cache(self):
+        self.cache_queue.clear()
+        shutil.rmtree(self.cache_dir, ignore_errors=True)
+
+    def cached_names(self):
+        return list(self.cache_queue)
+
+    def hit_rate(self):
+        total = self.cache_hits + self.cache_misses
+        return self.cache_hits / total if total else 0.0
+
+    def cleanup_resources(self):
+        """Remove the cache and the per-client temporary directory."""
+        self.clear_cache()
+        shutil.rmtree(os.path.dirname(self.cache_dir), ignore_errors=True)
+</file>

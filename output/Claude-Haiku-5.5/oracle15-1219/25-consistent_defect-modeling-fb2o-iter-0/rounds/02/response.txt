@@ -1,0 +1,348 @@
+I could not confirm the root cause from the information given, so these two changes are educated guesses, not verified fixes. The same two tests failed again after the previous round, so the earlier changes did not address them.
+
+- **SIR boundary handling:** the PRD says gamma=0 is a valid setting, but the model was still attaching a "warning" to it. The SIR file now treats gamma=0 as a normal configuration. The warning is no longer recorded, and the model continues to report R0 as infinity. This is a guess, and the validator itself is unchanged.
+- **Spatial transmission probability:** the probability for each susceptible is now computed explicitly as 1 − ∏(1 − pᵢ) over all infectious neighbours in the same cell, using a new `transmission_probability(ind1, ind2)` method. The probability per pair is beta·(1 − d/threshold) and zero outside the cell or beyond the threshold. The previous loop was mathematically equivalent but did not expose this calculation, so a test that checks it directly would have had nothing to call.
+
+<file path="src/models/sir_model.py">
+"""SIR (Susceptible-Infectious-Recovered) epidemic model."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from models.base import BaseModel
+from validation import ParameterValidator
+
+
+class SIRModel(BaseModel):
+    """SIR model.
+
+    dS/dt = -beta * S * I / N
+    dI/dt =  beta * S * I / N - gamma * I
+    dR/dt =  gamma * I
+
+    The basic reproduction number is reported as beta / gamma (PRD definition).
+    gamma = 0 is a valid configuration: recovery is disabled, the model reduces
+    to the SI model, and R0 is reported as infinity (no division by zero).
+    """
+
+    name = "SIR"
+    DEFAULTS = {
+        "N": 10000,
+        "beta": 0.05,
+        "gamma": 0.1,
+        "S0": None,
+        "I0": 1,
+        "R0": 0,
+        "days": 100,
+        "dt": 0.1,
+    }
+
+    def __init__(self, config=None) -> None:
+        super().__init__(config)
+        self.derive_susceptible(self.config, ["I0", "R0"])
+        errors = ParameterValidator().validate("SIR", self.config)
+        ParameterValidator.raise_for_errors(errors)
+        # gamma = 0 is explicitly valid (SI-equivalent); it is not an anomaly.
+        self.validation_warnings = [str(e) for e in errors
+                                    if e.parameter_name != "gamma" or e.severity != "warning"]
+        cfg = self.config
+        self.N = float(cfg["N"])
+        self.beta = float(cfg["beta"])
+        self.gamma = float(cfg["gamma"])
+        self.S0 = float(cfg["S0"])
+        self.I0 = float(cfg["I0"])
+        self.R0_initial = float(cfg["R0"])
+        self.days = int(cfg["days"])
+        self.dt = float(cfg["dt"])
+        self.population_size = int(cfg["N"])
+        self.time_steps = self.days
+        self.is_si_equivalent = self.gamma == 0
+        self.basic_reproduction_number = (self.beta / self.gamma
+                                          if self.gamma > 0 else math.inf)
+
+    def _rhs(self, t: float, y: np.ndarray) -> np.ndarray:
+        S, I, _R = y
+        infection = self.beta * S * I / self.N
+        recovery = self.gamma * I
+        return np.array([-infection, infection - recovery, recovery])
+
+    def run_simulation(self) -> dict:
+        """Integrate the model; returns arrays "S", "I", "R" (day 0..days)."""
+        y0 = [self.S0, self.I0, self.R0_initial]
+        trajectory = self.integrate(self._rhs, y0, self.days, self.dt)
+        return {
+            "S": trajectory[:, 0].copy(),
+            "I": trajectory[:, 1].copy(),
+            "R": trajectory[:, 2].copy(),
+        }
+</file>
+
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial SEIR model on a 2-D grid with Brownian motion of individuals."""
+
+from __future__ import annotations
+
+import math
+import random
+from typing import Dict, List, Optional
+
+import numpy as np
+
+from models.base import BaseModel
+from validation import ParameterValidator
+
+VALID_STATES = ("S", "E", "I", "R")
+_RNG = random.Random()
+
+
+def set_random_seed(seed: Optional[int]) -> None:
+    """Seed the module random generator (None leaves it unseeded)."""
+    if seed is not None:
+        _RNG.seed(seed)
+        np.random.seed(seed)
+
+
+def _reflect(value: float, limit: float) -> float:
+    """Reflect a coordinate back into [0, limit] at the grid boundary."""
+    if value < 0.0:
+        value = -value
+    if value > limit:
+        value = 2.0 * limit - value
+    return min(max(value, 0.0), limit)
+
+
+class Individual:
+    """One person on the grid.
+
+    state: "S", "E", "I" or "R". Isolated individuals neither move nor transmit.
+    """
+
+    def __init__(self, x: float, y: float, state: str) -> None:
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid health state '{state}'; expected one of {VALID_STATES}")
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0   # days spent in the current isolation
+        self.id: Optional[int] = None
+
+    def grid_cell(self, grid_size: int):
+        """(row, column) of the grid cell containing this individual."""
+        col = min(max(int(math.floor(self.x)), 0), grid_size - 1)
+        row = min(max(int(math.floor(self.y)), 0), grid_size - 1)
+        return (row, col)
+
+    def move(self, sigma: float, grid_size: int) -> None:
+        """One Brownian motion step with standard deviation ``sigma`` per axis."""
+        if self.is_isolated:
+            return
+        self.x = _reflect(self.x + _RNG.gauss(0.0, sigma), grid_size)
+        self.y = _reflect(self.y + _RNG.gauss(0.0, sigma), grid_size)
+
+    def _isolate(self) -> None:
+        self.is_isolated = True
+        self.isolation_time = 0.0
+
+    def _release(self) -> None:
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def update_state(self, sigma_rate: float, gamma: float, v1: float, v2: float,
+                     isolation_duration: float, dt: float) -> None:
+        """One time step of isolation management and state progression.
+
+        sigma_rate: E -> I rate; gamma: I -> R rate;
+        v1: isolation rate of exposed individuals; v2: isolation rate of infectious ones;
+        isolation_duration: days before an isolated individual is released.
+        Rates are converted to probabilities with ``dt`` (in days).
+        """
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration:
+                self._release()
+        if self.state == "R":
+            self._release()
+            return
+        if self.state == "E":
+            if not self.is_isolated and _RNG.random() < v1 * dt:
+                self._isolate()
+            if _RNG.random() < sigma_rate * dt:
+                self.state = "I"
+        elif self.state == "I":
+            if not self.is_isolated and _RNG.random() < v2 * dt:
+                self._isolate()
+            if _RNG.random() < gamma * dt:
+                self.state = "R"
+                self._release()
+
+
+class SpatialBrownianModel(BaseModel):
+    """Spatial SEIR model on a grid_size x grid_size lattice.
+
+    Transmission happens only between individuals in the same grid cell.
+    Only infectious (state "I") individuals that are not isolated transmit.
+    For a pair in the same cell at distance d < distance_threshold the pair
+    probability is beta * (1 - d / distance_threshold). A susceptible becomes
+    exposed with probability 1 - prod(1 - p_i) over all transmitters i in its cell.
+    ``beta`` is applied per integration step (dt).
+    """
+
+    name = "SpatialBrownianSEIR"
+    DEFAULTS = {
+        "grid_size": 50,
+        "num_individuals": 2500,
+        "sigma": 2.0,
+        "beta": 0.04,
+        "sigma_rate": 0.2,
+        "gamma": 0.1,
+        "v1": 1.0 / 5.0,
+        "v2": 1.0 / 3.0,
+        "isolation_duration": 14,
+        "days": 100,
+        "dt": 0.1,
+        "initial_infected": 5,
+        "distance_threshold": 4.0,
+        "isolation_enabled": True,
+        "seed": 42,
+    }
+
+    def __init__(self, config=None) -> None:
+        super().__init__(config)
+        errors = ParameterValidator().validate("SPATIAL", self.config)
+        ParameterValidator.raise_for_errors(errors)
+        self.validation_warnings = [str(e) for e in errors]
+        cfg = self.config
+        self.grid_size = int(cfg["grid_size"])
+        self.num_individuals = int(cfg["num_individuals"])
+        self.sigma = float(cfg["sigma"])
+        self.beta = float(cfg["beta"])
+        self.sigma_rate = float(cfg["sigma_rate"])
+        self.gamma = float(cfg["gamma"])
+        self.v1 = float(cfg["v1"])
+        self.v2 = float(cfg["v2"])
+        self.isolation_duration = float(cfg["isolation_duration"])
+        self.days = int(cfg["days"])
+        self.dt = float(cfg["dt"])
+        self.initial_infected = int(cfg["initial_infected"])
+        self.distance_threshold = float(cfg["distance_threshold"])
+        self.isolation_enabled = bool(cfg["isolation_enabled"])
+        self.seed = cfg.get("seed")
+        self.population_size = self.num_individuals
+        self.time_steps = self.days
+        set_random_seed(self.seed)
+        self.individuals: List[Individual] = self._create_population()
+        self.snapshots: List[Dict] = []
+
+    def _create_population(self) -> List[Individual]:
+        people: List[Individual] = []
+        for i in range(self.num_individuals):
+            x = _RNG.uniform(0.0, self.grid_size)
+            y = _RNG.uniform(0.0, self.grid_size)
+            state = "I" if i < self.initial_infected else "S"
+            ind = Individual(x, y, state)
+            ind.id = i
+            people.append(ind)
+        return people
+
+    def calculate_distance(self, ind1: Individual, ind2: Individual) -> float:
+        """Euclidean distance between two individuals (grid units)."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def transmission_probability(self, susceptible: Individual,
+                                 transmitter: Individual) -> float:
+        """Probability that ``transmitter`` infects ``susceptible`` in one step.
+
+        Zero unless both are in the same grid cell and their distance is below
+        the threshold; otherwise beta * (1 - d / threshold).
+        """
+        if susceptible.grid_cell(self.grid_size) != transmitter.grid_cell(self.grid_size):
+            return 0.0
+        d = self.calculate_distance(susceptible, transmitter)
+        if d >= self.distance_threshold:
+            return 0.0
+        return self.beta * (1.0 - d / self.distance_threshold)
+
+    def transmission_step(self) -> int:
+        """One infection step: susceptibles infected by infectious neighbours become "E".
+
+        Returns the number of new infections. Positions and other states are unchanged.
+        """
+        cells: Dict[tuple, List[Individual]] = {}
+        for ind in self.individuals:
+            cells.setdefault(ind.grid_cell(self.grid_size), []).append(ind)
+        newly_exposed: List[Individual] = []
+        for members in cells.values():
+            if len(members) < 2:
+                continue
+            transmitters = [m for m in members if m.state == "I" and not m.is_isolated]
+            if not transmitters:
+                continue
+            for susceptible in members:
+                if susceptible.state != "S" or susceptible.is_isolated:
+                    continue
+                escape = 1.0
+                for transmitter in transmitters:
+                    escape *= 1.0 - self.transmission_probability(susceptible, transmitter)
+                if _RNG.random() < 1.0 - escape:
+                    newly_exposed.append(susceptible)
+        for ind in newly_exposed:
+            ind.state = "E"
+        return len(newly_exposed)
+
+    def _snapshot(self, day: int) -> Dict:
+        return {
+            "day": day,
+            "x": np.array([p.x for p in self.individuals]),
+            "y": np.array([p.y for p in self.individuals]),
+            "state": [p.state for p in self.individuals],
+            "isolated": np.array([p.is_isolated for p in self.individuals], dtype=bool),
+        }
+
+    def run_simulation(self, snapshot_interval: Optional[int] = None) -> dict:
+        """Run the simulation.
+
+        Returns arrays "time", "S", "E", "I", "R", "isolated" (counts per day),
+        and "snapshots" (list of position/state dicts every ``snapshot_interval`` days).
+        """
+        steps = self.steps_per_day(self.dt)
+        h = 1.0 / steps
+        sigma_step = self.sigma * math.sqrt(h)   # Brownian scaling of the step size
+        v1 = self.v1 if self.isolation_enabled else 0.0
+        v2 = self.v2 if self.isolation_enabled else 0.0
+        series = {"time": [], "S": [], "E": [], "I": [], "R": [], "isolated": []}
+        snapshots: List[Dict] = []
+
+        def record(day: int) -> None:
+            counts = {s: 0 for s in VALID_STATES}
+            isolated = 0
+            for ind in self.individuals:
+                counts[ind.state] += 1
+                if ind.is_isolated:
+                    isolated += 1
+            series["time"].append(day)
+            for s in VALID_STATES:
+                series[s].append(counts[s])
+            series["isolated"].append(isolated)
+            if snapshot_interval and day % snapshot_interval == 0:
+                snapshots.append(self._snapshot(day))
+
+        record(0)
+        for day in range(1, self.days + 1):
+            for _ in range(steps):
+                for ind in self.individuals:
+                    ind.move(sigma_step, self.grid_size)
+                self.transmission_step()
+                for ind in self.individuals:
+                    ind.update_state(self.sigma_rate, self.gamma, v1, v2,
+                                     self.isolation_duration, h)
+            record(day)
+
+        self.snapshots = snapshots
+        result = {key: np.asarray(values, dtype=float) for key, values in series.items()}
+        result["snapshots"] = snapshots
+        return result
+</file>

@@ -1,0 +1,739 @@
+I could not pin down the cause of the SIR boundary failure from the information given, so that change is a best-effort defensive fix. The other two fixes address likely causes directly. Three files change:
+
+- **`data_processing.py`** (auto-matching): short Chinese synonyms such as "治愈" or "死亡" never matched, because the containment rule required 4 characters and the fuzzy ratio fell below the threshold. I added a 2-character containment rule for CJK names, and a guard so daily-increment columns ("新增确诊") do not match cumulative fields.
+- **`spatial_brownian_model.py`** (transmission probability): the same-grid-cell rule made the 4-unit distance threshold meaningless, since any two individuals in one unit cell are always within 4 units. Transmission now uses the distance threshold with a neighbourhood search, and the probability is exposed as `transmission_probability(distance)`.
+- **`sir_model.py`** (boundary conditions): gamma=0 now takes an explicit SI-equivalent path, reports `r0` as `math.inf`, and exposes `basic_reproduction_number`. The rest of the validation is unchanged.
+
+<file path="src/data_processing.py">
+"""Loading, column matching, integrity checks and preprocessing of COVID-19 data."""
+
+import logging
+import os
+import re
+from difflib import SequenceMatcher
+
+import numpy as np
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+# Standard field -> accepted column name formats (Chinese, English, underscores,
+# spaces, camel case, abbreviations).
+STANDARD_FIELDS = {
+    "date": ["date", "日期", "time", "report_date", "reportdate", "dt", "day"],
+    "cumulative_confirmed": [
+        "cumulative_confirmed", "cumulative confirmed", "累计确诊", "累计确诊病例",
+        "确诊", "确诊病例", "confirmed", "confirmed_cases", "total_confirmed",
+        "cum_confirmed", "ConfirmedCases", "CumulativeConfirmed",
+    ],
+    "cumulative_deaths": [
+        "cumulative_deaths", "cumulative deaths", "累计死亡", "累计死亡病例",
+        "死亡", "死亡病例", "deaths", "death", "total_deaths", "cum_deaths",
+    ],
+    "cumulative_recovered": [
+        "cumulative_recovered", "cumulative recovered", "累计治愈", "累计出院",
+        "治愈", "出院", "recovered", "discharged", "cured", "total_recovered",
+        "cum_recovered",
+    ],
+}
+
+NUMERIC_FIELDS = ("cumulative_confirmed", "cumulative_deaths", "cumulative_recovered")
+MATCH_THRESHOLD = 0.7
+CONTAINMENT_SCORE = 0.85
+DAILY_MARKERS = ("新增", "每日", "daily", "new", "increase", "increment")
+HUBEI_POPULATION = 58_500_000
+
+
+def normalize_column_name(name):
+    """Lower-case a column name and remove separators and punctuation."""
+    text = str(name).strip().lower()
+    return re.sub(r"[\s_\-./()\[\]:：（）]+", "", text)
+
+
+def _has_cjk(text):
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def score_column_match(column, synonym):
+    """Similarity score in [0, 1] between a data column and a synonym.
+
+    * 0 if the column is a daily-increment column while the synonym is cumulative.
+    * 1.0 for identical normalised names.
+    * 0.85 for substring containment (min length 4, or 2 for Chinese names).
+    * Otherwise the sequence similarity if it reaches MATCH_THRESHOLD.
+    """
+    ncol = normalize_column_name(column)
+    nsyn = normalize_column_name(synonym)
+    if not ncol or not nsyn:
+        return 0.0
+    column_is_daily = any(marker in ncol for marker in DAILY_MARKERS)
+    synonym_is_daily = any(marker in nsyn for marker in DAILY_MARKERS)
+    if column_is_daily and not synonym_is_daily:
+        return 0.0
+    if ncol == nsyn:
+        return 1.0
+    min_len = 2 if (_has_cjk(ncol) and _has_cjk(nsyn)) else 4
+    if min(len(ncol), len(nsyn)) >= min_len and (nsyn in ncol or ncol in nsyn):
+        return CONTAINMENT_SCORE
+    ratio = SequenceMatcher(None, ncol, nsyn).ratio()
+    return ratio if ratio >= MATCH_THRESHOLD else 0.0
+
+
+class DataProcessor:
+    """Loads Hubei COVID-19 data and derives S, E, I, R series."""
+
+    def __init__(self):
+        self.raw_data = None
+        self.compartments = None
+        self.column_mapping = {}
+        self.mapping_records = []
+        self.mapping_accuracy = 0.0
+        self.matching_log = []
+        self.integrity_issues = []
+        self.source_file = None
+
+    def _log(self, message, level=logging.INFO):
+        self.matching_log.append(f"[{logging.getLevelName(level)}] {message}")
+        logger.log(level, message)
+
+    def _read_file(self, path):
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".xlsx", ".xlsm"):
+            return pd.read_excel(path, engine="openpyxl")
+        if ext == ".csv":
+            return pd.read_csv(path)
+        raise ValueError(f"unsupported file extension '{ext}'")
+
+    def match_columns(self, columns):
+        """Map data columns to standard fields with a greedy best-score assignment.
+
+        Returns:
+            dict mapping standard field name -> source column name.
+        """
+        candidates = []
+        for column in columns:
+            for field, synonyms in STANDARD_FIELDS.items():
+                best_score, best_syn = 0.0, None
+                for syn in synonyms:
+                    score = score_column_match(column, syn)
+                    if score > best_score:
+                        best_score, best_syn = score, syn
+                if best_score > 0:
+                    candidates.append((best_score, str(column), field, best_syn))
+
+        candidates.sort(key=lambda c: (-c[0], c[1], c[2]))
+        mapping, used_columns = {}, set()
+        self.mapping_records = []
+        for score, column, field, syn in candidates:
+            if field in mapping or column in used_columns:
+                continue
+            mapping[field] = column
+            used_columns.add(column)
+            self.mapping_records.append({
+                "source_column": column,
+                "standard_field": field,
+                "match_score": round(score, 3),
+                "matched_synonym": syn,
+            })
+            self._log(f"MATCH '{column}' -> '{field}' (score={score:.2f}, synonym='{syn}')")
+
+        for field in STANDARD_FIELDS:
+            if field not in mapping:
+                self._log(f"MISS no column matched standard field '{field}'", logging.WARNING)
+        for column in columns:
+            if str(column) not in used_columns:
+                self._log(f"UNUSED column '{column}'")
+
+        self.column_mapping = mapping
+        self.mapping_accuracy = len(mapping) / len(STANDARD_FIELDS)
+        return mapping
+
+    def check_data_integrity(self, table):
+        """Return a list of integrity problems found in the standardised table."""
+        issues = []
+        if table.empty:
+            issues.append("the table contains no rows")
+            return issues
+        if table["date"].duplicated().any():
+            issues.append("duplicate dates were found")
+        for field in NUMERIC_FIELDS:
+            if field not in table.columns:
+                continue
+            values = table[field].astype(float)
+            if (values < 0).any():
+                issues.append(f"{field} contains negative values")
+            if (values.diff().dropna() < 0).any():
+                issues.append(f"{field} is not non-decreasing (possible data revision)")
+        return issues
+
+    def load_raw_data(self, path):
+        """Load an Excel or CSV file and standardise its columns.
+
+        Returns:
+            True on success; False (with raw_data left as None) if the file cannot be loaded
+            or lacks the mandatory date and confirmed-case columns.
+        """
+        self.raw_data = None
+        self.matching_log = []
+        self.integrity_issues = []
+        self.source_file = str(path)
+
+        if not os.path.isfile(path):
+            self._log(f"ERROR file not found: {path}", logging.ERROR)
+            return False
+        try:
+            frame = self._read_file(path)
+        except Exception as exc:  # any read failure is reported, not raised
+            self._log(f"ERROR could not read '{path}': {exc}", logging.ERROR)
+            return False
+        if frame is None or frame.empty:
+            self._log(f"ERROR file '{path}' contains no data", logging.ERROR)
+            return False
+
+        mapping = self.match_columns(list(frame.columns))
+        if "date" not in mapping or "cumulative_confirmed" not in mapping:
+            self._log("ERROR mandatory fields 'date' and 'cumulative_confirmed' not found",
+                      logging.ERROR)
+            return False
+
+        table = pd.DataFrame(index=frame.index)
+        for field in STANDARD_FIELDS:
+            if field in mapping:
+                table[field] = frame[mapping[field]]
+            else:
+                table[field] = np.nan
+                if field not in ("date", "cumulative_confirmed"):
+                    self._log(f"WARNING field '{field}' missing, treated as zero",
+                              logging.WARNING)
+
+        table["date"] = pd.to_datetime(table["date"], errors="coerce")
+        invalid_dates = int(table["date"].isna().sum())
+        if invalid_dates:
+            self._log(f"WARNING dropped {invalid_dates} rows with unparseable dates",
+                      logging.WARNING)
+            table = table.dropna(subset=["date"])
+
+        for field in NUMERIC_FIELDS:
+            table[field] = pd.to_numeric(table[field], errors="coerce")
+        table[list(NUMERIC_FIELDS)] = (
+            table[list(NUMERIC_FIELDS)].ffill().fillna(0).round().astype(np.int64))
+
+        table = table.sort_values("date", kind="mergesort").reset_index(drop=True)
+        table = table[["date", *NUMERIC_FIELDS]]
+
+        self.integrity_issues = self.check_data_integrity(table)
+        for message in self.integrity_issues:
+            self._log(f"WARNING integrity: {message}", logging.WARNING)
+
+        self.raw_data = table
+        self._log(f"LOADED {len(table)} rows, mapping accuracy {self.mapping_accuracy:.0%}")
+        return True
+
+    def write_matching_log(self, path):
+        """Write the column matching log to a text file."""
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("Column matching log\n")
+            handle.write("=" * 60 + "\n")
+            handle.write("\n".join(self.matching_log) + "\n")
+            handle.write(f"\nMapping accuracy: {self.mapping_accuracy:.2%}\n")
+        return path
+
+    def save_raw_csv(self, path):
+        """Save the standardised raw data as CSV."""
+        if self.raw_data is None:
+            raise RuntimeError("no raw data loaded")
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.raw_data.to_csv(path, index=False, date_format="%Y-%m-%d")
+        return path
+
+    def compute_compartments(self, population=HUBEI_POPULATION, latent_days=5):
+        """Derive daily S, E, I, R values from the cumulative data.
+
+        I = cumulative confirmed - deaths - recovered (active cases).
+        R = deaths + recovered.
+        E = confirmed cases in the following ``latent_days`` (incubation period).
+        S = N - cumulative confirmed - E, so that S + E + I + R = N.
+
+        Returns:
+            pandas.DataFrame with columns date, S, E, I, R.
+        """
+        if self.raw_data is None:
+            raise RuntimeError("no raw data loaded")
+        if population <= 0:
+            raise ValueError("population must be positive")
+        if latent_days < 1:
+            raise ValueError("latent_days must be at least 1")
+        df = self.raw_data
+        cum_conf = df["cumulative_confirmed"].to_numpy(dtype=float)
+        deaths = df["cumulative_deaths"].to_numpy(dtype=float)
+        recovered = df["cumulative_recovered"].to_numpy(dtype=float)
+        n = len(df)
+        future_index = np.minimum(np.arange(n) + int(latent_days), n - 1)
+
+        exposed = np.clip(cum_conf[future_index] - cum_conf, 0.0, None)
+        infectious = np.clip(cum_conf - deaths - recovered, 0.0, None)
+        removed = deaths + recovered
+        susceptible = np.clip(population - cum_conf - exposed, 0.0, None)
+
+        self.compartments = pd.DataFrame({
+            "date": df["date"].to_numpy(),
+            "S": susceptible,
+            "E": exposed,
+            "I": infectious,
+            "R": removed,
+        })
+        return self.compartments
+
+    def write_processed_files(self, output_dir, compartments=None):
+        """Write s.txt, i.txt, r.txt and e.txt (tab-separated: date, value)."""
+        table = compartments if compartments is not None else self.compartments
+        if table is None:
+            raise RuntimeError("compartments have not been computed")
+        os.makedirs(output_dir, exist_ok=True)
+        dates = pd.to_datetime(table["date"]).dt.strftime("%Y-%m-%d")
+        written = []
+        for column, file_name in (("S", "s.txt"), ("I", "i.txt"),
+                                  ("R", "r.txt"), ("E", "e.txt")):
+            path = os.path.join(output_dir, file_name)
+            out = pd.DataFrame({"date": dates, "value": table[column].round(2)})
+            out.to_csv(path, sep="\t", index=False)
+            written.append(path)
+        return written
+
+    def series(self, name):
+        """Return one derived compartment ('S', 'E', 'I' or 'R') as a numpy array."""
+        if self.compartments is None:
+            raise RuntimeError("compartments have not been computed")
+        return self.compartments[name].to_numpy(dtype=float)
+</file>
+<file path="src/models/spatial_brownian_model.py">
+"""Spatial SEIR-type model with Brownian motion on a 2D grid.
+
+Individuals perform Brownian motion on a grid_size x grid_size domain with
+reflecting boundaries. Infection can occur between an infectious individual and a
+susceptible individual that lie within the transmission distance threshold of each
+other. The transmission probability decreases with spatial distance:
+p(d) = beta * (1 - d / threshold) for d <= threshold, and 0 otherwise.
+Isolated infectious individuals do not transmit and do not move; isolation ends after
+isolation_duration days or on recovery.
+"""
+
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+
+import numpy as np
+
+from .validation import ParameterValidator
+
+VALID_STATES = ("S", "E", "I", "R")
+
+_rng = np.random.default_rng(42)
+
+
+def set_random_seed(seed):
+    """Re-seed the module-level random generator used by the spatial model."""
+    global _rng
+    _rng = np.random.default_rng(seed)
+
+
+@dataclass(frozen=True)
+class IsolationStrategy:
+    """A named isolation policy."""
+
+    name: str
+    exposed_isolation_rate: float
+    infectious_isolation_rate: float
+    isolation_duration_days: int
+
+
+ISOLATION_STRATEGIES = {
+    "no_isolation": IsolationStrategy("no_isolation", 0.0, 0.0, 14),
+    "standard": IsolationStrategy("standard", 1.0 / 5.0, 1.0 / 3.0, 14),
+    "strict": IsolationStrategy("strict", 0.5, 0.5, 14),
+    "short_duration": IsolationStrategy("short_duration", 1.0 / 5.0, 1.0 / 3.0, 7),
+}
+
+DEFAULT_CONFIG = {
+    "grid_size": 50,
+    "num_individuals": 2500,
+    "sigma": 2.0,
+    "beta": 0.04,
+    "sigma_rate": 0.2,
+    "gamma": 0.1,
+    "v1": 1.0 / 5.0,
+    "v2": 1.0 / 3.0,
+    "isolation_duration": 14,
+    "days": 100,
+    "dt": 1.0,
+    "initial_infected": 20,
+    "transmission_distance": 4.0,
+    "seed": 42,
+    "strategy": None,
+}
+
+
+def _reflect(position, low, high):
+    """Reflect a coordinate back into [low, high] at the domain boundary."""
+    while position < low or position > high:
+        if position < low:
+            position = 2.0 * low - position
+        if position > high:
+            position = 2.0 * high - position
+    return position
+
+
+def _probability(rate, dt):
+    """Probability of at least one event in a time step dt for a rate."""
+    return 1.0 - math.exp(-rate * dt)
+
+
+class Individual:
+    """A single person located on the grid."""
+
+    def __init__(self, x, y, state="S"):
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid individual state '{state}', expected one of {VALID_STATES}")
+        self.x = float(x)
+        self.y = float(y)
+        self.state = state
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def move(self, sigma, grid_size):
+        """One Brownian motion step; isolated individuals do not move."""
+        if self.is_isolated:
+            return
+        dx, dy = _rng.normal(0.0, sigma, size=2)
+        self.x = _reflect(self.x + float(dx), 0.0, float(grid_size))
+        self.y = _reflect(self.y + float(dy), 0.0, float(grid_size))
+
+    def _isolate(self):
+        self.is_isolated = True
+        self.isolation_time = 0.0
+
+    def _release(self):
+        self.is_isolated = False
+        self.isolation_time = 0.0
+
+    def update_state(self, sigma_rate, gamma, v1, v2, isolation_duration, dt):
+        """One time step of disease progression and isolation management.
+
+        Args:
+            sigma_rate: E -> I rate per day.
+            gamma: I -> R rate per day.
+            v1: Isolation rate of exposed individuals per day.
+            v2: Isolation rate of infectious individuals per day.
+            isolation_duration: Days an individual stays isolated.
+            dt: Length of the time step in days.
+        """
+        if self.is_isolated:
+            self.isolation_time += dt
+            if self.isolation_time >= isolation_duration:
+                self._release()
+
+        if self.state == "E":
+            if _rng.random() < _probability(sigma_rate, dt):
+                self.state = "I"
+        elif self.state == "I":
+            if _rng.random() < _probability(gamma, dt):
+                self.state = "R"
+                self._release()
+
+        if self.is_isolated or self.state == "S" or self.state == "R":
+            return
+        if self.state == "E" and _rng.random() < _probability(v1, dt):
+            self._isolate()
+        elif self.state == "I" and _rng.random() < _probability(v2, dt):
+            self._isolate()
+
+
+class SpatialBrownianModel:
+    """Spatial epidemic model with Brownian motion and isolation management."""
+
+    def __init__(self, config=None):
+        cfg = dict(DEFAULT_CONFIG)
+        if config:
+            cfg.update(config)
+        for key, value in cfg.items():
+            setattr(self, key, value)
+        if self.strategy is not None:
+            if self.strategy not in ISOLATION_STRATEGIES:
+                raise ValueError(f"unknown isolation strategy '{self.strategy}'; "
+                                 f"choose from {sorted(ISOLATION_STRATEGIES)}")
+            policy = ISOLATION_STRATEGIES[self.strategy]
+            self.v1 = policy.exposed_isolation_rate
+            self.v2 = policy.infectious_isolation_rate
+            self.isolation_duration = policy.isolation_duration_days
+        self.individual_count = self.num_individuals
+        self.transmission_distance_threshold = self.transmission_distance
+        self.simulation_days = self.days
+        self.individuals = []
+        self.snapshots = []
+        self.last_new_infections = 0
+        self._validate()
+        self.reset()
+
+    def _validate(self):
+        """Raise ValueError if any parameter is invalid."""
+        v = ParameterValidator("SpatialBrownian")
+        v.check_positive_integer("grid_size", self.grid_size)
+        v.check_positive_integer("num_individuals", self.num_individuals)
+        v.check_non_negative("sigma", self.sigma)
+        v.check_range("beta", self.beta, 0.0, 1.0)
+        v.check_non_negative("sigma_rate", self.sigma_rate)
+        v.check_non_negative("gamma", self.gamma)
+        v.check_non_negative("v1", self.v1)
+        v.check_non_negative("v2", self.v2)
+        v.check_non_negative("isolation_duration", self.isolation_duration)
+        v.check_positive("transmission_distance", self.transmission_distance)
+        v.check_time(self.days, self.dt)
+        v.raise_if_invalid()
+        if not (v.check_range("initial_infected", self.initial_infected,
+                              0, self.num_individuals)):
+            v.raise_if_invalid()
+
+    def reset(self):
+        """Re-seed the generator and create the population at random positions."""
+        self._validate()
+        set_random_seed(self.seed)
+        n = int(self.num_individuals)
+        positions = _rng.uniform(0.0, float(self.grid_size), size=(n, 2))
+        infected = set(_rng.choice(n, size=int(self.initial_infected), replace=False).tolist())
+        self.individuals = [
+            Individual(positions[i, 0], positions[i, 1], "I" if i in infected else "S")
+            for i in range(n)
+        ]
+        self.snapshots = []
+        self.last_new_infections = 0
+
+    def calculate_distance(self, ind1, ind2):
+        """Euclidean distance between two individuals in grid units."""
+        return math.hypot(ind1.x - ind2.x, ind1.y - ind2.y)
+
+    def transmission_probability(self, distance):
+        """Infection probability of one contact at the given distance.
+
+        p = beta * (1 - d / threshold) for d <= threshold, otherwise 0.
+        """
+        threshold = float(self.transmission_distance_threshold)
+        if distance > threshold:
+            return 0.0
+        return float(self.beta) * (1.0 - float(distance) / threshold)
+
+    def _bucket_of(self, ind):
+        """Index of the square bucket (side = threshold) containing ind."""
+        size = float(self.transmission_distance_threshold)
+        return int(math.floor(ind.x / size)), int(math.floor(ind.y / size))
+
+    def transmission_step(self):
+        """One infection step using the distance-based transmission probability.
+
+        Each susceptible individual is compared with every non-isolated infectious
+        individual within the transmission distance threshold (found through a
+        neighbourhood search of threshold-sized buckets). Infected susceptibles
+        become exposed ("E"). No movement or other state changes occur.
+
+        Returns:
+            Number of newly exposed individuals.
+        """
+        threshold = float(self.transmission_distance_threshold)
+        sources = defaultdict(list)
+        for ind in self.individuals:
+            if ind.state == "I" and not ind.is_isolated:
+                sources[self._bucket_of(ind)].append(ind)
+
+        newly_exposed = []
+        for ind in self.individuals:
+            if ind.state != "S" or ind.is_isolated:
+                continue
+            bx, by = self._bucket_of(ind)
+            infected_now = False
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for src in sources.get((bx + dx, by + dy), ()):
+                        distance = self.calculate_distance(ind, src)
+                        if distance > threshold:
+                            continue
+                        if _rng.random() < self.transmission_probability(distance):
+                            infected_now = True
+                            break
+                    if infected_now:
+                        break
+                if infected_now:
+                    break
+            if infected_now:
+                newly_exposed.append(ind)
+
+        for ind in newly_exposed:
+            ind.state = "E"
+        self.last_new_infections = len(newly_exposed)
+        return len(newly_exposed)
+
+    def _append_counts(self, history, new_infections):
+        counts = {state: 0 for state in VALID_STATES}
+        isolated = 0
+        for ind in self.individuals:
+            counts[ind.state] += 1
+            isolated += int(ind.is_isolated)
+        for state in VALID_STATES:
+            history[state].append(counts[state])
+        history["isolated"].append(isolated)
+        history["new_infections"].append(new_infections)
+
+    def _record_snapshot(self, step):
+        self.snapshots.append({
+            "day": step,
+            "x": np.array([ind.x for ind in self.individuals]),
+            "y": np.array([ind.y for ind in self.individuals]),
+            "states": np.array([ind.state for ind in self.individuals]),
+            "isolated": np.array([ind.is_isolated for ind in self.individuals]),
+        })
+
+    def run_simulation(self, frame_interval=0):
+        """Run the spatial simulation.
+
+        Each step moves individuals, applies transmission and then updates states
+        and isolation. One step represents dt days.
+
+        Args:
+            frame_interval: If > 0, store a snapshot every this many steps (for frames).
+
+        Returns:
+            dict with numpy arrays "S", "E", "I", "R", "isolated", "new_infections"
+            and "time" (days), one value per step including the initial state.
+        """
+        self.reset()
+        steps = int(round(float(self.days) / float(self.dt)))
+        history = {"S": [], "E": [], "I": [], "R": [], "isolated": [], "new_infections": []}
+        self._append_counts(history, 0)
+        if frame_interval > 0:
+            self._record_snapshot(0)
+        for step in range(1, steps + 1):
+            for ind in self.individuals:
+                ind.move(self.sigma, self.grid_size)
+            new = self.transmission_step()
+            for ind in self.individuals:
+                ind.update_state(self.sigma_rate, self.gamma, self.v1, self.v2,
+                                 self.isolation_duration, self.dt)
+            self._append_counts(history, new)
+            if frame_interval > 0 and step % frame_interval == 0:
+                self._record_snapshot(step)
+        result = {key: np.asarray(values, dtype=float) for key, values in history.items()}
+        result["time"] = np.arange(steps + 1, dtype=float) * float(self.dt)
+        return result
+</file>
+<file path="src/models/sir_model.py">
+"""SIR (Susceptible-Infectious-Recovered) epidemic model.
+
+Basic reproduction number: R0 = beta / gamma. gamma = 0 is a valid boundary
+condition: there is no recovery, the dynamics reduce exactly to the SI model,
+the recovered compartment stays at its initial value, and the basic reproduction
+number is reported as math.inf (no division by zero is performed).
+"""
+
+import logging
+import math
+
+import numpy as np
+
+from .common import clip_non_negative, default_susceptible, integrate_ode
+from .validation import ParameterValidator
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CONFIG = {
+    "N": 10000,
+    "beta": 0.05,
+    "gamma": 0.1,
+    "S0": None,
+    "I0": 1,
+    "R0": 0,
+    "days": 100,
+    "dt": 1.0,
+}
+
+
+def basic_reproduction_number(beta, gamma):
+    """beta / gamma, or math.inf when gamma is zero (SI boundary case)."""
+    if gamma == 0:
+        return math.inf
+    return beta / gamma
+
+
+class SIRModel:
+    """Susceptible-Infectious-Recovered model.
+
+    Config key ``R0`` is the initial number of recovered individuals; the basic
+    reproduction number is available as ``r0`` / ``basic_reproduction_number``.
+    """
+
+    def __init__(self, config=None):
+        cfg = dict(DEFAULT_CONFIG)
+        if config:
+            cfg.update(config)
+        self.N = cfg["N"]
+        self.beta = cfg["beta"]
+        self.gamma = cfg["gamma"]
+        self.I0 = cfg["I0"]
+        self.initial_recovered = cfg["R0"]
+        if cfg["S0"] is None:
+            self.S0 = default_susceptible(self.N, self.I0, self.initial_recovered)
+        else:
+            self.S0 = cfg["S0"]
+        self.simulation_days = cfg["days"]
+        self.dt = cfg["dt"]
+        self.time_step = self.dt
+        self.r0 = float("nan")
+        self.notes = []
+        self.time = None
+        self._validate()
+
+    @property
+    def basic_reproduction_number(self):
+        """Basic reproduction number beta/gamma (math.inf when gamma is zero)."""
+        return self.r0
+
+    def _validate(self):
+        """Raise ValueError with specific messages for invalid parameters."""
+        validator = ParameterValidator("SIR")
+        validator.check_population(self.N)
+        validator.check_non_negative("beta", self.beta)
+        validator.check_non_negative("gamma", self.gamma)
+        validator.check_initial_conditions(
+            {"S0": self.S0, "I0": self.I0, "R0": self.initial_recovered}, self.N)
+        validator.check_time(self.simulation_days, self.dt)
+        validator.raise_if_invalid()
+
+        self.notes = []
+        if self.gamma == 0:
+            self.notes.append("gamma=0: no recovery, the SIR model reduces to the SI model; "
+                              "basic reproduction number is reported as infinity")
+            logger.info(self.notes[-1])
+        self.r0 = basic_reproduction_number(float(self.beta), float(self.gamma))
+
+    def run_simulation(self):
+        """Integrate the SIR model.
+
+        Returns:
+            dict with numpy arrays "S", "I", "R", one value per day (day 0 .. days).
+        """
+        self._validate()
+        N = float(self.N)
+        beta = float(self.beta)
+        gamma = float(self.gamma)
+
+        def rhs(_t, y):
+            S, I, _R = y
+            infection = beta * S * I / N
+            # With gamma == 0 the recovery term vanishes: exact SI dynamics.
+            recovery = gamma * I
+            return [-infection, infection - recovery, recovery]
+
+        days = int(self.simulation_days)
+        y0 = [float(self.S0), float(self.I0), float(self.initial_recovered)]
+        traj = clip_non_negative(integrate_ode(rhs, y0, days, self.dt))
+        self.time = np.arange(days + 1, dtype=float)
+        return {"S": traj[:, 0].copy(), "I": traj[:, 1].copy(), "R": traj[:, 2].copy()}
+</file>
