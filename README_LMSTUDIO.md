@@ -1,23 +1,23 @@
 # LM Studio 실험 안내
 
-이 문서는 `feat/project-provenance-kg` 브랜치에서 **Qwen3-Coder-30B-A3B-Instruct와
-gpt-oss-20b로 PRDBench의 37·44·29·6·11·18번을 실행하는 방법**을 설명한다.
-공통 초기 코드로 네 단계를 비교하려면 아래 안내를 따른다. 기존 단일 배치의 기본값과 설정은 1절부터 설명한다.
+Qwen3-Coder-30B-A3B-Instruct와 gpt-oss-20b로 PRDBench **37·44·29·11·18번**을 실험했다.
+[L0~L3 본실험 결과](results/lmstudio/study6v4-s42r5/README.md)와
+[RQ2 분석](results/lmstudio/study6v4-s42r5/rq2/README.md)에서 6번은 제외했다.
 
-## 여섯 프로젝트를 한 개씩 완료하는 본실험
+## 다섯 프로젝트를 순서대로 실행하는 본실험
 
-아래 명령은 37 → 44 → 29 → 6 → 11 → 18 순서로 진행한다. 처음에는 `--dry-run`으로 계획을 확인하고 다음 명령으로 실행한다.
+아래 명령은 37 → 44 → 29 → 11 → 18 순서로 진행한다. 처음에는 `--dry-run`으로 계획을 확인하고 다음 명령으로 실행한다.
 
 ```bash
 cd /home/kg/qus-domain-modeling
-./run_lmstudio.sh --study --project-first --projects 37 44 29 6 11 18 --dry-run
-./run_lmstudio.sh --study --project-first --projects 37 44 29 6 11 18
+./run_lmstudio.sh --study --project-first --projects 37 44 29 11 18 --dry-run
+./run_lmstudio.sh --study --project-first --projects 37 44 29 11 18
 ```
 
 - `--project-first`는 `--study`에서만 사용한다. 프로젝트 하나에서 PRD 4종 × L0~L3의 16개 배치를 모두 마치고 결과표를 저장한 후 다음 프로젝트를 시작한다. 각 배치 안에서 모델 2개 × 방식 2개를 순서대로 실행한다.
-- seed 42 한 번, 초기 코드 96개, 프로젝트당 64건씩 총 **384건**이다. L0은 수정 없이 평가하고 L1~L3는 같은 L0 코드로 각각 최대 5회 수정한다. 전체 수정 예산은 최대 1,440회다. 빈 응답과 형식 오류에 대한 추가 요청은 단계당 최대 3회다.
+- seed 42 한 번, 초기 코드 80개, 프로젝트당 64건씩 총 **320건**이다. L0은 수정 없이 평가하고 L1~L3는 같은 L0 코드로 각각 최대 5회 수정한다. 전체 수정 예산은 최대 1,200회다. 빈 응답과 형식 오류에 대한 추가 요청은 단계당 최대 3회다.
 - 진행 상태는 `output/studies/<이름>/status.json`의 `current`, `completed`(완료 배치), `completed_projects`(결과표 작성까지 끝난 프로젝트)에서 확인한다. 배치별 로그는 `output/batches/<배치명>/run.log`에 남는다.
-- 완료된 프로젝트의 CSV와 JSON은 `output/studies/<이름>/projects/<번호>/`에 있다. 여섯 프로젝트의 통합 결과는 전부 끝나면 `output/studies/<이름>/`에 저장한다. 프로젝트 하나만 다시 집계하려면 `python eval/study_report.py output/studies/<이름> --project 37`처럼 실행한다.
+- 완료된 프로젝트의 CSV와 JSON은 `output/studies/<이름>/projects/<번호>/`에 있다. 다섯 프로젝트가 모두 끝나면 통합 결과를 `output/studies/<이름>/`에 저장한다. 프로젝트 하나만 다시 집계하려면 `python eval/study_report.py output/studies/<이름> --project 37`처럼 실행한다.
 - `--projects`를 생략하면 기존 37·44·29번을 실행한다. `--project-first`를 생략하면 같은 PRD와 단계에 해당하는 모든 프로젝트를 한 배치로 묶는다.
 
 ### 완료한 L0만 유지하고 L1~L3 다시 비교하기
@@ -26,7 +26,7 @@ cd /home/kg/qus-domain-modeling
 아래 명령은 실행 계획과 재사용할 초기 코드의 무결성을 검사한다. 실제 실행은 `--dry-run`을 빼고 진행한다.
 
 ```bash
-./run_lmstudio.sh --study --project-first --projects 37 44 29 6 11 18 \
+./run_lmstudio.sh --study --project-first --projects 37 44 29 11 18 \
   --reuse-l0-from previous_study --dry-run
 ```
 
@@ -43,7 +43,7 @@ cd /home/kg/qus-domain-modeling
 계획을 확인한 뒤 `--dry-run`을 빼면 실행된다.
 
 ```bash
-./run_lmstudio.sh --study --project-first --projects 37 44 29 6 11 18 \
+./run_lmstudio.sh --study --project-first --projects 37 44 29 11 18 \
   --reuse-baselines-from previous_study --dry-run
 ```
 
@@ -55,9 +55,9 @@ cd /home/kg/qus-domain-modeling
   진행 순서에 따라 참조한 배치도 들어가므로 두 개수를 합산하지 않는다. 결과표는 이전 L0~L2와 새 결과를
   조건별로 한 번씩 집계한다. 시간·토큰 합계에는 참조한 배치를 처음 실행했을 때의 사용량도 포함한다.
 
-## L0~L3 공통 초기 코드 비교 실험
+## 기본 세 프로젝트의 L0~L3 공통 초기 코드 비교
 
-팀의 4단계 비교에는 `--study`를 사용한다. 인자를 붙이지 않은 `./run_lmstudio.sh`는 기존 단일 배치 설정으로 동작한다.
+`--study`에서 `--projects`를 생략하면 37·44·29번만 실행한다. 위 다섯 프로젝트를 모두 비교하려면 `--projects 37 44 29 11 18`을 지정한다.
 
 ```bash
 cd /home/kg/qus-domain-modeling
@@ -91,7 +91,7 @@ cd /home/kg/qus-domain-modeling
 
 ### 본실험의 파일 접수와 재요청
 
-`--study`의 `initial_policy`는 `neutral-initial-v2`다. 두 모델과 여섯 프로젝트에 같은 규칙을 적용한다.
+`--study`의 `initial_policy`는 `neutral-initial-v2`다. 두 모델과 다섯 프로젝트에 같은 규칙을 적용했다.
 기존 단일 배치의 접수 규칙은 유지한다. 이전 버전의 본실험 결과는 따로 재집계할 수 있다.
 새 본실험에서는 이전 버전의 L0를 가져오지 않는다.
 
@@ -151,11 +151,10 @@ cd /home/kg/qus-domain-modeling
 | 37 | 회사 행사 추첨 시스템 | 15개 지표 / 15개 테스트 명령 |
 | 44 | 베이징 지하철 요금 계산 시스템 | 11개 지표 / 15개 테스트 명령 |
 | 29 | 음식 배달 주문 배정 시스템 | 9개 지표 / 9개 테스트 명령 |
-| 6 | 데이터 전처리 및 분석 | 8개 지표 / 8개 테스트 명령 |
 | 11 | 로컬 데이터 처리 및 자동 테스트 | 6개 지표 / 6개 테스트 명령 |
 | 18 | 행렬 분해 | 15개 지표 / 15개 테스트 명령 |
 
-6·11·18번은 `prdbench`의 커밋 `548e31f`에서 PRD, 결함 기록, 테스트, 인터페이스를 가져왔다.
+11·18번은 `prdbench`의 커밋 `548e31f`에서 PRD, 결함 기록, 테스트, 인터페이스를 가져왔다.
 KG는 11번의 굵은 번호 목록을 2장의 소제목으로 읽고, 18번은 2.3절 뒤의 인터페이스와 비기능 요구사항을 2장 순위에서 제외한다.
 
 PRD를 읽어 Python 코드를 만들고, 저장소의 단위 테스트로 검증한 뒤 실패 내용을
@@ -224,7 +223,7 @@ cd /home/kg/qus-domain-modeling
 macOS/Windows나 원격 GPU 서버에서 그대로 동작하는 구성으로 검증하지 않았다.
 
 확인한 개발 환경은 Python **3.12.3**, Node.js **18.19.1**, LM Studio JS SDK **2.1.0**이다.
-생성 모델에는 Python 3.10 문법을 요청한다. 6번은 표준 라이브러리와 pandas·NumPy·openpyxl, 18번은 표준 라이브러리와 NumPy를 허용한다. 나머지는 표준 라이브러리만 사용하도록 요청한다.
+생성 모델에는 Python 3.10 문법을 요청한다. 본실험에서 18번은 표준 라이브러리와 NumPy를 허용하고, 37·44·29·11번은 표준 라이브러리만 사용하도록 요청한다.
 선택된 프로젝트의 외부 패키지는 실험 시작 전 불러올 수 있는지 확인한다. 버전은 배치의 `manifest.json`, 허용 목록은 해당 프로젝트의 `inputs.json`에 남는다.
 현재 연구 서버는 RTX 2070 SUPER 8 GiB와 약 62 GiB RAM을 사용하며, 모델 가중치 일부는
 CPU/RAM에 둔다. 이 사양은 확인 환경이며 모든 프로젝트의 성공이나 실행 시간을 보장하지 않는다.
@@ -791,7 +790,7 @@ modeling은 도메인 모델 요청 1회가 별도다. 실제로는 통과 또�
 | 옵션 | 기본값 | 의미 |
 |---|---|---|
 | `--models MODEL ...` | `Qwen3-Coder-30B gpt-oss-20b` | 선택한 모델만 지정 순서대로 실행 |
-| `--projects ID ...` | `37 44 29` | 37, 44, 29, 6, 11, 18 중 선택. 중복 지정 불가 |
+| `--projects ID ...` | `37 44 29` | 본실험은 `37 44 29 11 18`을 지정한다. 6번은 별도로 선택할 수 있다. 중복 지정 불가 |
 | `--pipeline direct\|modeling\|both` | `both` | 도메인 모델 없이 / 경유 / 두 방식 모두 |
 | `--prd NAME` | `vanilla` | `vanilla`, `unambiguous_defect`, `complete_defect`, `consistent_defect` 중 하나 |
 | `--iters N` | `3` | 모델·프로젝트·방식별 독립 실험 횟수. 1 이상 |
